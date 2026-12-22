@@ -17,8 +17,20 @@ struct ControlPlaneConfig {
     uint16_t grpcPort = 50081;
 
     std::string dataDir = "./vision_data";
-    std::string dbPath;      // defaults to <dataDir>/vision.db
-    std::string jwtKeyPath;  // defaults to <dataDir>/jwt_ed25519.pem
+    std::string dbPath;            // defaults to <dataDir>/vision.db
+    std::string jwtKeyPath;        // defaults to <dataDir>/jwt_ed25519.pem
+    std::string credentialKeyPath; // defaults to <dataDir>/device_master.key
+
+    // GB/T 28181 native SIP server
+    bool gb28181Enabled = true;
+    std::string gb28181Host = "127.0.0.1";
+    uint16_t gb28181Port = 5060;
+    std::string gb28181SipId = "34020000002000000001";
+    std::string gb28181Realm = "3402000000";
+    std::string gb28181Password = "vision28181";
+    int gb28181KeepaliveTimeoutSec = 180;
+    bool gb28181AutoAdopt = false;
+    bool gb28181ExplicitPort = false;
 
     std::string jwtIssuer = "visionflow-control-plane";
     std::string jwtAudience = "visionflow-studio";

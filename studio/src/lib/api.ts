@@ -7,6 +7,11 @@ import type {
   DagSpec,
   DebugFrameResponse,
   DeploymentInfo,
+  DeviceChannelInfo,
+  DeviceInfo,
+  DeviceScanSession,
+  DiscoveredDevice,
+  Gb28181Info,
   HardExampleInfo,
   ModelBenchmark,
   ModelInfo,
@@ -460,4 +465,116 @@ export async function revokeApiKey(id: string): Promise<void> {
 export async function fetchAuditLogs(limit = 100): Promise<AuditLogEntry[]> {
   const d = await requestJson<{ logs: AuditLogEntry[] }>(`/v1/audit-logs?limit=${limit}`)
   return d.logs
+}
+
+// Device Management
+export async function fetchDevices(protocol?: string): Promise<DeviceInfo[]> {
+  const qs = protocol && protocol !== 'all' ? `?protocol=${encodeURIComponent(protocol)}` : ''
+  const d = await requestJson<{ devices: DeviceInfo[] }>(`/v1/devices${qs}`)
+  return d.devices
+}
+
+export async function fetchDevice(id: string): Promise<DeviceInfo> {
+  return requestJson(`/v1/devices/${encodeURIComponent(id)}`)
+}
+
+export async function createDevice(payload: Record<string, unknown>): Promise<DeviceInfo> {
+  return requestJson('/v1/devices', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateDevice(
+  id: string,
+  payload: Record<string, unknown>,
+): Promise<DeviceInfo & { syncedStreams?: number }> {
+  return requestJson(`/v1/devices/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteDevice(id: string, cascadeStreams = false): Promise<void> {
+  await requestJson(
+    `/v1/devices/${encodeURIComponent(id)}?cascadeStreams=${cascadeStreams ? 'true' : 'false'}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function scanDevices(payload: {
+  workerId?: string
+  protocols: string[]
+  cidr?: string
+  timeoutMs?: number
+}): Promise<DeviceScanSession> {
+  return requestJson('/v1/devices/scan', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function batchAdoptDevices(payload: {
+  devices: DiscoveredDevice[]
+  auth?: { username?: string; password?: string }
+  workerId?: string
+  createMainStream?: boolean
+}): Promise<{ adopted: DeviceInfo[]; count: number }> {
+  return requestJson('/v1/devices/batch-adopt', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchGb28181Info(): Promise<Gb28181Info> {
+  return requestJson('/v1/devices/gb28181/info')
+}
+
+export async function syncDeviceChannels(
+  id: string,
+): Promise<{ ok: boolean; error?: string; channels: DeviceChannelInfo[] }> {
+  return requestJson(`/v1/devices/${encodeURIComponent(id)}/sync-channels`, {
+    method: 'POST',
+    body: '{}',
+  })
+}
+
+export async function createStreamFromChannel(
+  deviceId: string,
+  channelId: string,
+  profile: 'main' | 'sub' | 'third' = 'main',
+): Promise<StreamInfo> {
+  return requestJson(
+    `/v1/devices/${encodeURIComponent(deviceId)}/channels/${encodeURIComponent(channelId)}/create-stream`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ profile }),
+    },
+  )
+}
+
+export async function controlDevicePtz(
+  deviceId: string,
+  payload: {
+    action: 'up' | 'down' | 'left' | 'right' | 'zoom_in' | 'zoom_out' | 'stop' | 'preset_goto'
+    speed?: number
+    presetId?: number
+    channelExternalId?: string
+    channelNo?: number
+  },
+): Promise<{ ok: boolean; message: string }> {
+  return requestJson(`/v1/devices/${encodeURIComponent(deviceId)}/ptz`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deviceMaintenance(
+  deviceId: string,
+  action: 'sync_time' | 'reboot' | 'test_connection',
+): Promise<{ ok: boolean; message: string }> {
+  return requestJson(`/v1/devices/${encodeURIComponent(deviceId)}/maintenance`, {
+    method: 'POST',
+    body: JSON.stringify({ action }),
+  })
 }

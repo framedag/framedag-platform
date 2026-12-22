@@ -40,6 +40,15 @@ void ControlPlaneConfig::finalizeDefaults() {
     if (jwtKeyPath.empty()) {
         jwtKeyPath = (std::filesystem::path(dataDir) / "jwt_ed25519.pem").string();
     }
+    if (credentialKeyPath.empty()) {
+        credentialKeyPath = (std::filesystem::path(dataDir) / "device_master.key").string();
+    }
+    if (const char* envGbPwd = getEnv("VISION_GB28181_PASSWORD")) {
+        gb28181Password = envGbPwd;
+    }
+    if (const char* envGbId = getEnv("VISION_GB28181_SIP_ID")) {
+        gb28181SipId = envGbId;
+    }
     if (oidcAudience.empty()) {
         oidcAudience = oidcClientId;
     }
@@ -118,6 +127,35 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             staticJwksJson = v;
         } else if (arg == "--cookie-secure") {
             cookieSecure = true;
+        } else if (arg == "--credential-key") {
+            const char* v = needVal(arg);
+            if (!v) return false;
+            credentialKeyPath = v;
+        } else if (arg == "--gb28181-disable") {
+            gb28181Enabled = false;
+        } else if (arg == "--gb28181-host") {
+            const char* v = needVal(arg);
+            if (!v) return false;
+            gb28181Host = v;
+        } else if (arg == "--gb28181-port") {
+            const char* v = needVal(arg);
+            if (!v) return false;
+            gb28181Port = static_cast<uint16_t>(std::stoi(v));
+            gb28181ExplicitPort = true;
+        } else if (arg == "--gb28181-sip-id") {
+            const char* v = needVal(arg);
+            if (!v) return false;
+            gb28181SipId = v;
+        } else if (arg == "--gb28181-realm") {
+            const char* v = needVal(arg);
+            if (!v) return false;
+            gb28181Realm = v;
+        } else if (arg == "--gb28181-password") {
+            const char* v = needVal(arg);
+            if (!v) return false;
+            gb28181Password = v;
+        } else if (arg == "--gb28181-auto-adopt") {
+            gb28181AutoAdopt = true;
         } else {
             errorOut = "Unknown argument: " + arg;
             return false;

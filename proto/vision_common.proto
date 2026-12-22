@@ -93,3 +93,30 @@ message StreamStatusEvent {
   string last_error = 9;
   int64 timestamp_ms = 10;
 }
+
+message DiscoveredDevice {
+  string protocol = 1;          // hik_sadp | onvif | gb28181 | dahua_dhip | mdns | v4l2 | cidr
+  string vendor = 2;
+  string model = 3;
+  string serial_number = 4;
+  string mac_address = 5;
+  string host = 6;
+  int32 port = 7;
+  int32 rtsp_port = 8;
+  string xaddr = 9;
+  string endpoint_uuid = 10;
+  string firmware_version = 11;
+  bool activated = 12;
+  int32 channel_count = 13;
+  string extra_json = 14;
+}
+
+message DeviceChannelProto {
+  int32 channel_no = 1;
+  string external_id = 2;
+  string name = 3;
+  string status = 4;            // online | offline
+  bool ptz_supported = 5;
+  string profiles_json = 6;     // JSON array: [{profile, codec, width, height, fps, uri, snapshot_uri, token}]
+  string extra_json = 7;
+}

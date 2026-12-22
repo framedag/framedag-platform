@@ -12,6 +12,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "CredentialVault.h"
+
 struct sqlite3;
 
 namespace vision_cp {
@@ -74,7 +76,8 @@ public:
 
     bool init(const std::string& seedAdminUser,
               const std::string& seedAdminPassword,
-              std::string& errorOut);
+              std::string& errorOut,
+              const std::string& credentialKeyPath = "");
 
     // Auth users & refresh sessions
     std::optional<AdminUserRecord> findUserByUsername(const std::string& username);
@@ -195,16 +198,46 @@ public:
     nlohmann::json listHardExamples(const std::string& status = "", int limit = 200);
     bool updateHardExampleStatus(const std::string& id, const std::string& status);
 
+    // Devices & Channels
+    bool insertDevice(const nlohmann::json& d);
+    bool updateDevice(const std::string& id, const nlohmann::json& patch);
+    bool updateDeviceStatus(const std::string& id,
+                            const std::string& status,
+                            int64_t lastSeenMs,
+                            const std::string& lastError = "");
+    std::optional<nlohmann::json> findDevice(const std::string& id, bool includeSecrets = false);
+    std::optional<nlohmann::json> findDeviceByFingerprint(const std::string& mac,
+                                                          const std::string& sn,
+                                                          const std::string& gbDeviceId,
+                                                          bool includeSecrets = false);
+    nlohmann::json listDevices(bool includeSecrets = false);
+    bool deleteDevice(const std::string& id, bool cascadeStreams = false);
+    bool replaceDeviceChannels(const std::string& deviceId, const nlohmann::json& channels);
+    nlohmann::json listDeviceChannels(const std::string& deviceId);
+    std::optional<nlohmann::json> findDeviceChannel(const std::string& deviceId,
+                                                    const std::string& channelId);
+    nlohmann::json listStreamsByDevice(const std::string& deviceId, bool includeSecrets = false);
+    int syncDeviceHostToStreams(const std::string& deviceId,
+                                const std::string& oldHost,
+                                const std::string& newHost);
+    nlohmann::json getEffectiveStreamAuth(const nlohmann::json& streamDocWithSecrets);
+
     // Summary counters
     nlohmann::json getStats();
+
+    const vision_auth::CredentialVault& vault() const { return m_vault; }
 
 private:
     bool execSql(const char* sql, std::string& errorOut);
     void seedDemoPipelinesIfEmpty();
     void seedDemoStreamsAndPoliciesIfEmpty();
+    void seedDemoDevicesIfEmpty();
+    std::string encryptJsonAuth(const nlohmann::json& authObj) const;
+    nlohmann::json decryptJsonAuth(const std::string& stored) const;
 
     std::string m_dbPath;
     sqlite3* m_db = nullptr;
+    vision_auth::CredentialVault m_vault;
     mutable std::mutex m_mutex;
 };
 

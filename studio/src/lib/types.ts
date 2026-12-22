@@ -275,6 +275,12 @@ export interface StreamInfo {
   lastError: string
   lastFrameMs: number
   boundDeployments: number
+  deviceId?: string
+  channelId?: string
+  streamProfile?: string
+  inheritDeviceAuth?: boolean
+  deviceName?: string
+  ptzSupported?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -386,6 +392,9 @@ export interface HardExampleInfo {
 export interface OverviewStats {
   models: number
   pipelines: number
+  devices?: number
+  onlineDevices?: number
+  deviceChannels?: number
   streams?: number
   onlineStreams?: number
   policies?: number
@@ -395,4 +404,109 @@ export interface OverviewStats {
   events: number
   hardExamples: number
   apiKeys: number
+}
+
+export interface DeviceChannelProfile {
+  profile: string
+  token?: string
+  name?: string
+  codec?: string
+  width?: number
+  height?: number
+  fps?: number
+  uri?: string
+}
+
+export interface DeviceChannelInfo {
+  id: string
+  deviceId: string
+  channelNo: number
+  externalId: string
+  name: string
+  status: string
+  ptzSupported: boolean
+  profiles: DeviceChannelProfile[]
+  streams?: Array<{ id: string; name: string; streamProfile: string; status: string }>
+}
+
+export interface DeviceInfo {
+  id: string
+  name: string
+  protocol: string
+  vendor: string
+  model: string
+  serialNumber: string
+  macAddress: string
+  gbDeviceId: string
+  host: string
+  port: number
+  rtspPort: number
+  xaddr: string
+  endpointUuid: string
+  firmwareVersion: string
+  hasAuth: boolean
+  workerId: string
+  status: string
+  activated: boolean
+  capabilities: Record<string, unknown>
+  lastError: string
+  lastSeenMs: number
+  channelCount: number
+  streamCount: number
+  channels?: DeviceChannelInfo[]
+  streams?: StreamInfo[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface DiscoveredDevice {
+  protocol: string
+  vendor: string
+  model: string
+  serialNumber: string
+  macAddress: string
+  gbDeviceId?: string
+  host: string
+  port: number
+  rtspPort: number
+  xaddr: string
+  endpointUuid: string
+  firmwareVersion: string
+  activated: boolean
+  channelCount: number
+  extra?: Record<string, unknown>
+  workerId?: string
+  matchStatus?: 'new' | 'adopted' | 'ip_changed' | 'unactivated'
+  matchedDeviceId?: string
+  matchedDeviceName?: string
+  previousHost?: string
+}
+
+export interface DeviceScanSession {
+  scanId: string
+  workerId: string
+  status: string
+  devices: DiscoveredDevice[]
+  finishedAtMs: number
+}
+
+export interface Gb28181Info {
+  enabled: boolean
+  sipId: string
+  realm: string
+  host: string
+  port: number
+  autoAdopt: boolean
+  registeredDevices: Array<{
+    gbDeviceId: string
+    remoteIp: string
+    remotePort: number
+    status: string
+    lastRegisterMs: number
+    lastKeepaliveMs: number
+    channelCount: number
+    channels: Array<{ deviceId: string; name: string; status: string; ptzSupported: boolean }>
+    adopted: boolean
+    matchedDeviceId: string
+  }>
 }

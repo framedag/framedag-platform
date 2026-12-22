@@ -5,6 +5,7 @@ import {
   CalendarClock,
   Cpu,
   GitBranch,
+  HardDrive,
   Play,
   Radio,
   RefreshCw,
@@ -84,6 +85,12 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
 
   const kpis = [
     {
+      label: '纳管设备',
+      value: stats ? `${stats.onlineDevices ?? 0} / ${stats.devices ?? 0}` : '—',
+      icon: HardDrive,
+      hint: `${stats?.deviceChannels ?? 0} 个已同步通道`,
+    },
+    {
       label: '在线视频流',
       value: stats ? `${stats.onlineStreams ?? 0} / ${stats.streams ?? 0}` : '—',
       icon: Radio,
@@ -142,7 +149,7 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
         {kpis.map((k) => {
           const Icon = k.icon
           return (

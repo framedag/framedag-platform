@@ -50,6 +50,21 @@ target_link_libraries(test_policy_engine PRIVATE vision_control_plane_lib vision
 set_target_properties(test_policy_engine PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
 add_test(NAME policy_engine_and_triggers COMMAND test_policy_engine)
 
+add_executable(test_device_discovery test_device_discovery.cpp)
+target_link_libraries(test_device_discovery PRIVATE vision_engine_lib vision_auth GTest::gtest_main)
+set_target_properties(test_device_discovery PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
+add_test(NAME device_discovery_and_vault COMMAND test_device_discovery)
+
+add_executable(test_onvif_and_isapi test_onvif_and_isapi.cpp)
+target_link_libraries(test_onvif_and_isapi PRIVATE vision_engine_lib Boost::system GTest::gtest_main)
+set_target_properties(test_onvif_and_isapi PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
+add_test(NAME onvif_and_isapi_clients COMMAND test_onvif_and_isapi)
+
+add_executable(test_gb28181_native test_gb28181_native.cpp)
+target_link_libraries(test_gb28181_native PRIVATE vision_control_plane_lib vision_engine_lib GTest::gtest_main)
+set_target_properties(test_gb28181_native PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
+add_test(NAME gb28181_native_sip_and_ps COMMAND test_gb28181_native)
+
 add_executable(test_control_plane test_control_plane.cpp)
 target_link_libraries(test_control_plane PRIVATE
   vision_control_plane_lib

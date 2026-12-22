@@ -13,6 +13,7 @@ add_library(vision_control_plane_lib STATIC
   ControlPlaneConfig.cpp
   MetadataStore.cpp
   PolicyEngine.cpp
+  Gb28181SipServer.cpp
   ControlPlaneServer.cpp
 )
 

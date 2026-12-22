@@ -5,6 +5,7 @@
 
 #include <algorithm>
 
+#include "Gb28181StreamIn.h"
 #include "LiveStreamIn.h"
 #include "WhepStreamIn.h"
 
@@ -102,6 +103,9 @@ std::unique_ptr<IStreamIn> StreamHub::createIngest(const StreamConfig& cfg) {
     if (cfg.protocol == "whep" || cfg.ingestMode == "webrtc") {
         return std::make_unique<WhepStreamIn>(cfg);
     }
+    if (cfg.protocol == "gb28181") {
+        return std::make_unique<Gb28181StreamIn>(cfg);
+    }
     return std::make_unique<LiveStreamIn>(cfg);
 }
 
@@ -160,6 +164,84 @@ bool StreamHub::startStream(const StreamConfig& cfg, std::string& /*errorOut*/) 
         if (!s->running) {
             startSessionLocked(s);
         }
+    }
+    return true;
+}
+
+bool StreamHub::openGb28181Receiver(const std::string& streamId,
+                                    const std::string& bindIp,
+                                    uint16_t preferredPort,
+                                    uint32_t ssrc,
+                                    bool useTcp,
+                                    std::string& listenIpOut,
+                                    uint16_t& listenPortOut,
+                                    std::string& errorOut) {
+    std::shared_ptr<Session> oldSession;
+    StreamConfig cfg;
+    cfg.streamId = streamId;
+    cfg.protocol = "gb28181";
+    cfg.ingestMode = "push";
+    cfg.lifecycleMode = "always_on";
+    cfg.extra = {
+        {"bind_ip", bindIp.empty() ? "0.0.0.0" : bindIp},
+        {"listen_port", static_cast<int>(preferredPort)},
+        {"ssrc", ssrc},
+        {"use_tcp", useTcp},
+    };
+
+    auto gb = std::make_unique<Gb28181StreamIn>(cfg);
+    if (!gb->prepareSocket(errorOut)) {
+        return false;
+    }
+    listenIpOut = (bindIp.empty() || bindIp == "0.0.0.0") ? "127.0.0.1" : bindIp;
+    listenPortOut = gb->boundPort();
+    cfg.extra["listen_port"] = static_cast<int>(listenPortOut);
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (auto it = m_sessions.find(streamId); it != m_sessions.end()) {
+            oldSession = it->second;
+        }
+    }
+    if (oldSession && oldSession->running) {
+        stopSessionIngest(oldSession);
+    }
+
+    Gb28181StreamIn* gbRaw = nullptr;
+    std::shared_ptr<Session> s;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        s = oldSession ? oldSession : std::make_shared<Session>();
+        s->cfg = cfg;
+        gbRaw = gb.get();
+        s->ingest = std::move(gb);
+        s->ingest->setFrameCallback(
+            [this, s](std::shared_ptr<const vision_core::ImageBuffer> img, uint64_t seq) {
+                onFrame(s, std::move(img), seq);
+            });
+        s->ingest->setStateCallback([this, s](const StreamStatusUpdate& upd) {
+            StatusCallback cb;
+            {
+                std::lock_guard<std::mutex> l(m_mutex);
+                s->status = upd.status;
+                if (upd.fps > 0) s->fps = upd.fps;
+                if (upd.width > 0) s->width = upd.width;
+                if (upd.height > 0) s->height = upd.height;
+                if (!upd.codec.empty()) s->codec = upd.codec;
+                cb = m_onStatus;
+            }
+            if (cb) cb(upd);
+        });
+        s->running = true;
+        s->status = "connecting";
+        m_sessions[streamId] = s;
+    }
+    if (!gbRaw->start()) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        s->running = false;
+        s->status = "error";
+        errorOut = "Failed to start GB28181 media receiver";
+        return false;
     }
     return true;
 }

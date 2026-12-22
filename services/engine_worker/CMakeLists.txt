@@ -19,14 +19,22 @@ add_library(vision_engine_lib STATIC
   stream/FFmpegVideoDecoder.cpp
   stream/LiveStreamIn.cpp
   stream/WhepStreamIn.cpp
+  stream/Gb28181StreamIn.cpp
   stream/MotionDetector.cpp
   stream/StreamHub.cpp
+  device/SADPScanner.cpp
+  device/IsapiClient.cpp
+  device/OnvifClient.cpp
+  device/DhipScanner.cpp
+  device/MdnsAndLocalScanner.cpp
+  device/DeviceScannerHub.cpp
 )
 
 target_include_directories(vision_engine_lib
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/stream"
+    "${CMAKE_CURRENT_SOURCE_DIR}/device"
     "${VISION_ORT_DIR}/include"
     ${Boost_INCLUDE_DIRS}
 )

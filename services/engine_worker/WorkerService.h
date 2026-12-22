@@ -102,6 +102,31 @@ public:
         const vision::worker::ActivationUpdateRequest* request,
         vision::common::StatusReply* response) override;
 
+    grpc::Status ScanDevices(
+        grpc::ServerContext* context,
+        const vision::worker::ScanDevicesRequest* request,
+        grpc::ServerWriter<vision::common::DiscoveredDevice>* writer) override;
+
+    grpc::Status ProbeDevice(
+        grpc::ServerContext* context,
+        const vision::worker::ProbeDeviceRequest* request,
+        vision::worker::ProbeDeviceReply* response) override;
+
+    grpc::Status ControlDevicePtz(
+        grpc::ServerContext* context,
+        const vision::worker::PtzControlRequest* request,
+        vision::common::StatusReply* response) override;
+
+    grpc::Status DeviceMaintenance(
+        grpc::ServerContext* context,
+        const vision::worker::DeviceMaintenanceRequest* request,
+        vision::common::StatusReply* response) override;
+
+    grpc::Status OpenGb28181Receiver(
+        grpc::ServerContext* context,
+        const vision::worker::Gb28181ReceiverRequest* request,
+        vision::worker::Gb28181ReceiverReply* response) override;
+
 private:
     void fillOperators(google::protobuf::RepeatedPtrField<vision::common::OperatorDescriptor>* out) const;
     void reportEventAsync(const vision::common::VisionEvent& ev);

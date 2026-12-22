@@ -50,6 +50,7 @@ import {
   createDeployment,
   createStream,
   deleteStream,
+  fetchDevices,
   fetchPipelines,
   fetchPolicies,
   fetchStreams,
@@ -60,6 +61,7 @@ import {
 } from '@/lib/api'
 import type {
   ActivationPolicyInfo,
+  DeviceInfo,
   PipelineInfo,
   StreamInfo,
   StreamPreviewMessage,
@@ -67,6 +69,7 @@ import type {
 } from '@/lib/types'
 
 interface Props {
+  initialDeviceId?: string
   onNavigate?: (tab: string) => void
   onOpenMonitor?: (depId: string) => void
 }
@@ -208,13 +211,23 @@ const EMPTY_FORM: FormState = {
   fileLoop: true,
 }
 
-export function StreamsPage({ onOpenMonitor }: Props) {
+export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
   const [streams, setStreams] = useState<StreamInfo[]>([])
+  const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [pipelines, setPipelines] = useState<PipelineInfo[]>([])
   const [policies, setPolicies] = useState<ActivationPolicyInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [protoFilter, setProtoFilter] = useState<string>('all')
+  const [deviceFilter, setDeviceFilter] = useState<string>(initialDeviceId || 'all')
   const [search, setSearch] = useState('')
+
+  useEffect(() => {
+    if (initialDeviceId) {
+      setDeviceFilter(initialDeviceId)
+    } else if (initialDeviceId === undefined) {
+      setDeviceFilter('all')
+    }
+  }, [initialDeviceId])
 
   // Create / Edit Dialog
   const [editOpen, setEditOpen] = useState(false)
@@ -239,12 +252,14 @@ export function StreamsPage({ onOpenMonitor }: Props) {
 
   const load = useCallback(async () => {
     try {
-      const [sList, pList, polList] = await Promise.all([
+      const [sList, dList, pList, polList] = await Promise.all([
         fetchStreams(),
+        fetchDevices().catch(() => [] as DeviceInfo[]),
         fetchPipelines().catch(() => [] as PipelineInfo[]),
         fetchPolicies().catch(() => [] as ActivationPolicyInfo[]),
       ])
       setStreams(sList)
+      setDevices(dList)
       setPipelines(pList)
       setPolicies(polList)
       if (pList.length > 0 && !mountPipeId) setMountPipeId(pList[0].id)
@@ -311,15 +326,17 @@ export function StreamsPage({ onOpenMonitor }: Props) {
     const q = search.trim().toLowerCase()
     return streams.filter((s) => {
       if (protoFilter !== 'all' && s.protocol !== protoFilter) return false
+      if (deviceFilter !== 'all' && s.deviceId !== deviceFilter) return false
       if (!q) return true
       return (
         s.name.toLowerCase().includes(q) ||
         s.id.toLowerCase().includes(q) ||
         s.uri.toLowerCase().includes(q) ||
+        (s.deviceName ?? '').toLowerCase().includes(q) ||
         s.tags.some((t) => t.toLowerCase().includes(q))
       )
     })
-  }, [streams, protoFilter, search])
+  }, [streams, protoFilter, deviceFilter, search])
 
   const kpis = useMemo(() => {
     const total = streams.length
@@ -567,14 +584,29 @@ export function StreamsPage({ onOpenMonitor }: Props) {
             )
           })}
         </div>
-        <div className="relative w-64">
-          <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索名称、ID、地址或标签"
-            className="h-8 pl-8 text-xs"
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={deviceFilter} onValueChange={setDeviceFilter}>
+            <SelectTrigger className="h-8 w-44 text-xs">
+              <SelectValue placeholder="全部设备" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部设备</SelectItem>
+              {devices.map((d) => (
+                <SelectItem key={d.id} value={d.id}>
+                  {d.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <div className="relative w-60">
+            <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索名称、ID、设备或标签"
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
         </div>
       </div>
 
@@ -585,6 +617,7 @@ export function StreamsPage({ onOpenMonitor }: Props) {
             <TableHeader>
               <TableRow>
                 <TableHead>视频流名称</TableHead>
+                <TableHead>所属设备 / 通道</TableHead>
                 <TableHead>协议</TableHead>
                 <TableHead>流地址（已脱敏）</TableHead>
                 <TableHead>生命周期</TableHead>
@@ -597,7 +630,7 @@ export function StreamsPage({ onOpenMonitor }: Props) {
             <TableBody>
               {filtered.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={8} className="text-center text-muted-foreground py-10">
+                  <TableCell colSpan={9} className="text-center text-muted-foreground py-10">
                     暂无匹配的视频流，点击「新增视频流」接入摄像机或合成测试源。
                   </TableCell>
                 </TableRow>
@@ -621,6 +654,29 @@ export function StreamsPage({ onOpenMonitor }: Props) {
                             </Badge>
                           ))}
                         </div>
+                      </TableCell>
+                      <TableCell>
+                        {s.deviceId ? (
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-medium truncate max-w-[160px]" title={s.deviceName || s.deviceId}>
+                              {s.deviceName || s.deviceId}
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <Badge variant="outline" className="text-[10px] font-mono px-1 py-0">
+                                {s.streamProfile || 'main'}
+                              </Badge>
+                              {s.channelId && (
+                                <span className="text-[10px] font-mono text-muted-foreground truncate max-w-[96px]">
+                                  {s.channelId}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                            独立流
+                          </Badge>
+                        )}
                       </TableCell>
                       <TableCell>
                         <Badge variant="secondary" className="font-mono text-[11px]">

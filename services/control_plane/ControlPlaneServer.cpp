@@ -31,10 +31,11 @@ namespace vision_cp {
 namespace {
 
 const std::vector<std::string> kAllAdminScopes = {
-    "pipelines:read",   "pipelines:write", "models:read",    "models:write",
-    "streams:read",     "streams:write",   "policies:read",  "policies:write",
-    "triggers:fire",    "deployments:read","deployments:write", "events:read",
-    "events:write",     "datasets:export", "workers:read",   "keys:manage",
+    "pipelines:read",   "pipelines:write",  "models:read",       "models:write",
+    "devices:read",     "devices:write",    "devices:control",
+    "streams:read",     "streams:write",    "policies:read",     "policies:write",
+    "triggers:fire",    "deployments:read", "deployments:write", "events:read",
+    "events:write",     "datasets:export",  "workers:read",      "keys:manage",
     "audit:read",
 };
 
@@ -232,7 +233,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     std::filesystem::create_directories(std::filesystem::path(m_cfg.dataDir) / "snapshots");
     std::filesystem::create_directories(std::filesystem::path(m_cfg.dataDir) / "hard_examples");
 
-    if (!m_store.init(m_cfg.adminUser, m_cfg.adminPassword, errorOut)) {
+    if (!m_store.init(m_cfg.adminUser, m_cfg.adminPassword, errorOut, m_cfg.credentialKeyPath)) {
         return false;
     }
 
@@ -281,6 +282,93 @@ bool ControlPlaneServer::start(std::string& errorOut) {
         return false;
     }
 
+    // Start native C++20 GB/T 28181 SIP server
+    if (m_cfg.gb28181Enabled) {
+        Gb28181Config gbCfg;
+        gbCfg.bindHost = m_cfg.gb28181Host;
+        gbCfg.port = m_cfg.gb28181Port;
+        gbCfg.sipId = m_cfg.gb28181SipId;
+        gbCfg.realm = m_cfg.gb28181Realm;
+        gbCfg.password = m_cfg.gb28181Password;
+        gbCfg.keepaliveTimeoutSec = m_cfg.gb28181KeepaliveTimeoutSec;
+        m_gbServer = std::make_unique<Gb28181SipServer>(gbCfg);
+        m_gbServer->setRegisterCallback([this](const Gb28181DeviceSession& sess) {
+            auto existing = m_store.findDeviceByFingerprint("", "", sess.gbDeviceId, false);
+            if (existing) {
+                m_store.updateDeviceStatus(existing->value("id", ""), "online", sess.lastRegisterMs);
+                if (existing->value("host", "") != sess.remoteIp) {
+                    m_store.updateDevice(existing->value("id", ""), {{"host", sess.remoteIp}, {"port", sess.remotePort}});
+                }
+            } else if (m_cfg.gb28181AutoAdopt) {
+                const std::string devId = "dev_gb_" + vision_auth::randomHex(4);
+                m_store.insertDevice({
+                    {"id", devId},
+                    {"name", "国标设备 " + sess.gbDeviceId},
+                    {"protocol", "gb28181"},
+                    {"vendor", "GB28181"},
+                    {"model", "GB/T 28181"},
+                    {"gbDeviceId", sess.gbDeviceId},
+                    {"host", sess.remoteIp},
+                    {"port", sess.remotePort},
+                    {"rtspPort", 0},
+                    {"status", "online"},
+                    {"activated", true},
+                    {"capabilities", {{"gb28181", true}, {"ptz", true}}},
+                    {"lastSeenMs", sess.lastRegisterMs},
+                });
+            }
+            if (m_gbServer) {
+                std::string qerr;
+                m_gbServer->queryCatalog(sess.gbDeviceId, qerr);
+            }
+        });
+        m_gbServer->setCatalogCallback(
+            [this](const std::string& gbId, const std::vector<Gb28181Channel>& chs) {
+                auto dev = m_store.findDeviceByFingerprint("", "", gbId, false);
+                if (!dev) return;
+                nlohmann::json arr = nlohmann::json::array();
+                int idx = 1;
+                for (const auto& c : chs) {
+                    arr.push_back({
+                        {"channelNo", idx++},
+                        {"externalId", c.deviceId},
+                        {"name", c.name},
+                        {"status", c.status},
+                        {"ptzSupported", c.ptzSupported},
+                        {"profiles", nlohmann::json::array({{
+                            {"profile", "main"},
+                            {"token", c.deviceId},
+                            {"codec", "h264"},
+                            {"width", 1920},
+                            {"height", 1080},
+                            {"fps", 25},
+                            {"uri", "gb28181://" + gbId + "/" + c.deviceId},
+                        }})},
+                    });
+                }
+                m_store.replaceDeviceChannels(dev->value("id", ""), arr);
+            });
+        m_gbServer->setOfflineCallback([this](const std::string& gbId) {
+            auto dev = m_store.findDeviceByFingerprint("", "", gbId, false);
+            if (dev) handleDeviceOfflineCascade(dev->value("id", ""), "gb28181_offline");
+        });
+
+        std::string gbErr;
+        if (!m_gbServer->start(gbErr)) {
+            if (!m_cfg.gb28181ExplicitPort && m_cfg.gb28181Port != 0) {
+                gbCfg.port = 0;
+                m_gbServer = std::make_unique<Gb28181SipServer>(gbCfg);
+                if (!m_gbServer->start(gbErr)) {
+                    spdlog::warn("GB28181 SIP server disabled: {}", gbErr);
+                    m_gbServer.reset();
+                }
+            } else {
+                spdlog::warn("GB28181 SIP server failed to bind: {}", gbErr);
+                m_gbServer.reset();
+            }
+        }
+    }
+
     m_running.store(true);
     m_acceptThread = std::thread([this]() { acceptLoop(); });
     m_policyThread = std::thread([this]() { policyLoop(); });
@@ -293,6 +381,10 @@ bool ControlPlaneServer::start(std::string& errorOut) {
 
 void ControlPlaneServer::stop() {
     if (!m_running.exchange(false)) return;
+    if (m_gbServer) {
+        m_gbServer->stop();
+        m_gbServer.reset();
+    }
     if (m_policyThread.joinable()) {
         m_policyThread.join();
     }
@@ -328,13 +420,154 @@ void ControlPlaneServer::fillStreamConfigProto(const nlohmann::json& s,
     out->set_stream_id(s.value("id", ""));
     out->set_protocol(s.value("protocol", "test_pattern"));
     out->set_uri(s.value("uri", ""));
-    out->set_auth_json(s.value("auth", nlohmann::json::object()).dump());
+    out->set_auth_json(m_store.getEffectiveStreamAuth(s).dump());
     out->set_ingest_mode(s.value("ingestMode", "pull"));
     out->set_lifecycle_mode(s.value("lifecycleMode", "on_demand"));
     out->set_idle_timeout_sec(s.value("idleTimeoutSec", 30));
     out->set_pre_roll_sec(s.value("preRollSec", 0));
     out->set_reconnect_json(s.value("reconnect", nlohmann::json::object()).dump());
     out->set_extra_json(s.value("extra", nlohmann::json::object()).dump());
+}
+
+bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
+                                             std::string& errorOut) {
+    const std::string sid = streamDoc.value("id", "");
+    const std::string proto = streamDoc.value("protocol", "");
+    auto waddr = resolveWorkerAddress(streamDoc.value("workerId", ""));
+    if (waddr.empty()) {
+        errorOut = "no_worker_available";
+        return false;
+    }
+    auto stub = getWorkerStub(waddr);
+
+    if (proto == "gb28181") {
+        if (!m_gbServer) {
+            errorOut = "gb28181_server_disabled";
+            return false;
+        }
+        const std::string devId = streamDoc.value("deviceId", "");
+        auto dev = m_store.findDevice(devId, false);
+        const std::string gbDevId = dev ? dev->value("gbDeviceId", "") : "";
+        std::string chExt;
+        if (auto ch = m_store.findDeviceChannel(devId, streamDoc.value("channelId", ""))) {
+            chExt = ch->value("externalId", "");
+        }
+        if (gbDevId.empty()) {
+            errorOut = "gb28181_device_missing";
+            return false;
+        }
+        const uint32_t ssrc = static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() & 0x0FFFFFFF);
+        grpc::ClientContext rctx;
+        vision::worker::Gb28181ReceiverRequest rreq;
+        rreq.set_stream_id(sid);
+        rreq.set_bind_ip("127.0.0.1");
+        rreq.set_ssrc(ssrc);
+        vision::worker::Gb28181ReceiverReply rrep;
+        auto rst = stub->OpenGb28181Receiver(&rctx, rreq, &rrep);
+        if (!rst.ok() || !rrep.ok()) {
+            errorOut = rst.ok() ? rrep.error() : rst.error_message();
+            return false;
+        }
+        std::string callId;
+        if (!m_gbServer->sendInvite(gbDevId, chExt, rrep.listen_ip(),
+                                    static_cast<uint16_t>(rrep.listen_port()), ssrc, false,
+                                    callId, errorOut)) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_gbMutex);
+            m_streamGbCallIds[sid] = callId;
+        }
+        m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "mpeg-ps", "", 0);
+        return true;
+    }
+
+    grpc::ClientContext ctx;
+    vision::worker::StreamConfigRequest sreq;
+    fillStreamConfigProto(streamDoc, &sreq);
+    vision::common::StatusReply rep;
+    auto st = stub->StartStream(&ctx, sreq, &rep);
+    if (!st.ok() || !rep.ok()) {
+        errorOut = st.ok() ? rep.message() : st.error_message();
+        return false;
+    }
+    m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "", "", 0);
+    return true;
+}
+
+bool ControlPlaneServer::stopStreamInternal(const std::string& streamId, std::string& errorOut) {
+    auto s = m_store.findStream(streamId, false);
+    if (!s) {
+        errorOut = "not_found";
+        return false;
+    }
+    {
+        std::string callId;
+        {
+            std::lock_guard<std::mutex> lock(m_gbMutex);
+            if (auto it = m_streamGbCallIds.find(streamId); it != m_streamGbCallIds.end()) {
+                callId = it->second;
+                m_streamGbCallIds.erase(it);
+            }
+        }
+        if (!callId.empty() && m_gbServer) {
+            std::string berr;
+            m_gbServer->sendBye(callId, berr);
+        }
+    }
+    auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+    if (!waddr.empty()) {
+        auto stub = getWorkerStub(waddr);
+        grpc::ClientContext ctx;
+        vision::worker::StreamIdRequest sr;
+        sr.set_stream_id(streamId);
+        vision::common::StatusReply rep;
+        stub->StopStream(&ctx, sr, &rep);
+    }
+    m_store.updateStreamStatus(streamId, "stopped", 0, 0, 0, 0, "", "", 0);
+    return true;
+}
+
+nlohmann::json ControlPlaneServer::annotateDiscoveredDevice(const nlohmann::json& dev) {
+    nlohmann::json out = dev;
+    const std::string mac = dev.value("macAddress", "");
+    const std::string sn = dev.value("serialNumber", "");
+    const std::string gbId = dev.value("gbDeviceId", "");
+    auto existing = m_store.findDeviceByFingerprint(mac, sn, gbId, false);
+    if (existing) {
+        const std::string curHost = existing->value("host", "");
+        const std::string foundHost = dev.value("host", "");
+        out["matchedDeviceId"] = existing->value("id", "");
+        out["matchedDeviceName"] = existing->value("name", "");
+        out["previousHost"] = curHost;
+        if (!foundHost.empty() && !curHost.empty() && foundHost != curHost) {
+            out["matchStatus"] = "ip_changed";
+        } else {
+            out["matchStatus"] = "adopted";
+        }
+    } else if (!dev.value("activated", true)) {
+        out["matchStatus"] = "unactivated";
+    } else {
+        out["matchStatus"] = "new";
+    }
+    return out;
+}
+
+void ControlPlaneServer::handleDeviceOfflineCascade(const std::string& deviceId,
+                                                    const std::string& reason) {
+    m_store.updateDeviceStatus(deviceId, "offline", 0, reason);
+    auto streams = m_store.listStreamsByDevice(deviceId, false);
+    auto deps = m_store.listDeployments();
+    for (const auto& s : streams) {
+        const std::string sid = s.value("id", "");
+        m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", reason, 0);
+        for (const auto& d : deps) {
+            if (d.value("streamId", "") == sid && d.value("status", "") == "running") {
+                reconcileDeployment(d, true);
+            }
+        }
+    }
 }
 
 void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool forcePush) {
@@ -2206,36 +2439,12 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
                 }
-                auto waddr = resolveWorkerAddress(s->value("workerId", ""));
-                if (waddr.empty()) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                grpc::ClientContext ctx;
-                vision::common::StatusReply rep;
-                grpc::Status st;
-                if (act == "start") {
-                    vision::worker::StreamConfigRequest sreq;
-                    fillStreamConfigProto(*s, &sreq);
-                    st = stub->StartStream(&ctx, sreq, &rep);
-                    if (st.ok() && rep.ok()) {
-                        m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "", "", 0);
-                    }
-                } else {
-                    vision::worker::StreamIdRequest sr;
-                    sr.set_stream_id(sid);
-                    st = stub->StopStream(&ctx, sr, &rep);
-                    if (st.ok()) {
-                        m_store.updateStreamStatus(sid, "stopped", 0, 0, 0, 0, "", "", 0);
-                    }
-                }
-                if (!st.ok() || !rep.ok()) {
+                std::string aerr;
+                const bool ok = (act == "start") ? startStreamInternal(*s, aerr)
+                                                 : stopStreamInternal(sid, aerr);
+                if (!ok) {
                     send(makeJsonResp(http::status::bad_gateway,
-                                      {{"error", act + "_failed"},
-                                       {"detail", st.ok() ? rep.message() : st.error_message()}},
-                                      cors));
+                                      {{"error", act + "_failed"}, {"detail", aerr}}, cors));
                     return;
                 }
                 send(makeJsonResp(http::status::ok, *m_store.findStream(sid, false), cors));
@@ -2439,6 +2648,577 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             send(makeJsonResp(http::status::ok, {{"triggers", m_store.listTriggerLogs(limit)}},
                               cors));
             return;
+        }
+
+        // Device Management APIs
+        if (req.method() == http::verb::get && path == "/v1/devices/gb28181/info") {
+            if (!requireScope("devices:read")) return;
+            nlohmann::json regArr = nlohmann::json::array();
+            if (m_gbServer) {
+                for (const auto& s : m_gbServer->listRegisteredDevices()) {
+                    auto existing = m_store.findDeviceByFingerprint("", "", s.gbDeviceId, false);
+                    nlohmann::json chs = nlohmann::json::array();
+                    for (const auto& c : s.channels) {
+                        chs.push_back({
+                            {"deviceId", c.deviceId},
+                            {"name", c.name},
+                            {"status", c.status},
+                            {"ptzSupported", c.ptzSupported},
+                        });
+                    }
+                    regArr.push_back({
+                        {"gbDeviceId", s.gbDeviceId},
+                        {"remoteIp", s.remoteIp},
+                        {"remotePort", s.remotePort},
+                        {"status", s.status},
+                        {"lastRegisterMs", s.lastRegisterMs},
+                        {"lastKeepaliveMs", s.lastKeepaliveMs},
+                        {"channelCount", s.channels.size()},
+                        {"channels", std::move(chs)},
+                        {"adopted", existing.has_value()},
+                        {"matchedDeviceId", existing ? existing->value("id", "") : ""},
+                    });
+                }
+            }
+            send(makeJsonResp(http::status::ok,
+                              {{"enabled", m_gbServer != nullptr},
+                               {"sipId", m_cfg.gb28181SipId},
+                               {"realm", m_cfg.gb28181Realm},
+                               {"host", m_cfg.gb28181Host},
+                               {"port", m_gbServer ? m_gbServer->boundPort() : m_cfg.gb28181Port},
+                               {"autoAdopt", m_cfg.gb28181AutoAdopt},
+                               {"registeredDevices", std::move(regArr)}},
+                              cors));
+            return;
+        }
+
+        if (req.method() == http::verb::post && path == "/v1/devices/scan") {
+            if (!requireScope("devices:read")) return;
+            auto body = parseJsonSafe(req.body());
+            const std::string workerId = body.value("workerId", "");
+            const std::string waddr = resolveWorkerAddress(workerId);
+            if (waddr.empty()) {
+                send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, cors));
+                return;
+            }
+            const std::string scanId = "scan_" + vision_auth::randomHex(5);
+            auto stub = getWorkerStub(waddr);
+            grpc::ClientContext ctx;
+            const int timeoutMs = body.value("timeoutMs", 2000);
+            ctx.set_deadline(std::chrono::system_clock::now() +
+                             std::chrono::milliseconds(timeoutMs + 4000));
+            vision::worker::ScanDevicesRequest sreq;
+            if (body.contains("protocols") && body["protocols"].is_array()) {
+                for (const auto& p : body["protocols"]) {
+                    if (p.is_string()) sreq.add_protocols(p.get<std::string>());
+                }
+            }
+            sreq.set_cidr(body.value("cidr", ""));
+            sreq.set_timeout_ms(timeoutMs);
+            if (body.contains("extra") && body["extra"].is_object()) {
+                sreq.set_extra_json(body["extra"].dump());
+            }
+
+            nlohmann::json items = nlohmann::json::array();
+            auto reader = stub->ScanDevices(&ctx, sreq);
+            vision::common::DiscoveredDevice d;
+            while (reader->Read(&d)) {
+                nlohmann::json item = {
+                    {"protocol", d.protocol()},
+                    {"vendor", d.vendor()},
+                    {"model", d.model()},
+                    {"serialNumber", d.serial_number()},
+                    {"macAddress", d.mac_address()},
+                    {"host", d.host()},
+                    {"port", d.port()},
+                    {"rtspPort", d.rtsp_port()},
+                    {"xaddr", d.xaddr()},
+                    {"endpointUuid", d.endpoint_uuid()},
+                    {"firmwareVersion", d.firmware_version()},
+                    {"activated", d.activated()},
+                    {"channelCount", d.channel_count()},
+                    {"extra", parseJsonSafe(d.extra_json(), nlohmann::json::object())},
+                    {"workerId", workerId},
+                };
+                items.push_back(annotateDiscoveredDevice(item));
+            }
+            nlohmann::json session = {
+                {"scanId", scanId},
+                {"workerId", workerId},
+                {"status", "completed"},
+                {"devices", items},
+                {"finishedAtMs", nowMs()},
+            };
+            {
+                std::lock_guard<std::mutex> lock(m_scanMutex);
+                m_scanSessions[scanId] = session;
+            }
+            send(makeJsonResp(http::status::ok, session, cors));
+            return;
+        }
+
+        if (req.method() == http::verb::get && path == "/v1/devices") {
+            if (!requireScope("devices:read")) return;
+            auto list = m_store.listDevices(false);
+            if (query.count("protocol") && !query["protocol"].empty()) {
+                nlohmann::json filtered = nlohmann::json::array();
+                for (auto& d : list) {
+                    if (d.value("protocol", "") == query["protocol"]) filtered.push_back(std::move(d));
+                }
+                list = std::move(filtered);
+            }
+            send(makeJsonResp(http::status::ok, {{"devices", std::move(list)}}, cors));
+            return;
+        }
+
+        if (req.method() == http::verb::post && path == "/v1/devices") {
+            if (!requireScope("devices:write")) return;
+            auto body = parseJsonSafe(req.body());
+            const std::string id = body.value("id", "dev_" + vision_auth::randomHex(5));
+            body["id"] = id;
+            if (!body.contains("name") || body.value("name", "").empty()) {
+                body["name"] = body.value("host", body.value("gbDeviceId", id));
+            }
+            if (!m_store.insertDevice(body)) {
+                send(makeJsonResp(http::status::conflict, {{"error", "device_create_failed"}}, cors));
+                return;
+            }
+            // Insert initial default channel so device can immediately map to streams
+            const std::string proto = body.value("protocol", "onvif");
+            const std::string host = body.value("host", "");
+            const int rtspPort = body.value("rtspPort", 554);
+            std::string mainUri;
+            std::string subUri;
+            if (proto == "hik_sadp") {
+                mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/101";
+                subUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/102";
+            } else if (proto == "dahua_dhip") {
+                mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0";
+                subUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=1";
+            } else if (proto == "gb28181") {
+                const std::string gid = body.value("gbDeviceId", "");
+                mainUri = "gb28181://" + gid + "/" + gid;
+            } else if (proto == "v4l2") {
+                mainUri = host;
+            } else {
+                mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/stream1";
+            }
+            nlohmann::json profs = nlohmann::json::array({
+                {{"profile", "main"}, {"token", "main"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25}, {"uri", mainUri}},
+            });
+            if (!subUri.empty()) {
+                profs.push_back({{"profile", "sub"}, {"token", "sub"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15}, {"uri", subUri}});
+            }
+            m_store.replaceDeviceChannels(id, nlohmann::json::array({{
+                {"channelNo", 1},
+                {"externalId", proto == "gb28181" ? body.value("gbDeviceId", "1") : "1"},
+                {"name", body.value("name", id) + " 通道 1"},
+                {"status", "online"},
+                {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
+                {"profiles", profs},
+            }}));
+            m_store.appendAuditLog(principal.subject, principal.actorType, "device.create", id, "ok");
+            auto created = *m_store.findDevice(id, false);
+            created["channels"] = m_store.listDeviceChannels(id);
+            send(makeJsonResp(http::status::created, created, cors));
+            return;
+        }
+
+        if (req.method() == http::verb::post && path == "/v1/devices/batch-adopt") {
+            if (!requireScope("devices:write")) return;
+            auto body = parseJsonSafe(req.body());
+            const auto defaultAuth = body.value("auth", nlohmann::json::object());
+            const bool createMainStream = body.value("createMainStream", true);
+            const std::string workerId = body.value("workerId", "");
+            nlohmann::json adopted = nlohmann::json::array();
+
+            if (body.contains("devices") && body["devices"].is_array()) {
+                for (const auto& item : body["devices"]) {
+                    const std::string mac = item.value("macAddress", "");
+                    const std::string sn = item.value("serialNumber", "");
+                    const std::string gbId = item.value("gbDeviceId", "");
+                    auto existing = m_store.findDeviceByFingerprint(mac, sn, gbId, false);
+                    std::string devId;
+                    if (existing) {
+                        devId = existing->value("id", "");
+                        const std::string oldHost = existing->value("host", "");
+                        const std::string newHost = item.value("host", oldHost);
+                        nlohmann::json patch = {{"host", newHost}, {"port", item.value("port", existing->value("port", 80))}};
+                        if (defaultAuth.is_object() && !defaultAuth.empty()) patch["auth"] = defaultAuth;
+                        m_store.updateDevice(devId, patch);
+                        if (!oldHost.empty() && !newHost.empty() && oldHost != newHost) {
+                            m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
+                        }
+                    } else {
+                        devId = "dev_" + vision_auth::randomHex(5);
+                        nlohmann::json doc = item;
+                        doc["id"] = devId;
+                        if (!doc.contains("name") || doc.value("name", "").empty()) {
+                            const std::string mdl = doc.value("model", "");
+                            const std::string h = doc.value("host", "");
+                            doc["name"] = mdl.empty() ? h : (mdl + " (" + h + ")");
+                        }
+                        if (!workerId.empty() && doc.value("workerId", "").empty()) {
+                            doc["workerId"] = workerId;
+                        }
+                        doc["auth"] = item.contains("auth") && item["auth"].is_object() && !item["auth"].empty()
+                                          ? item["auth"]
+                                          : defaultAuth;
+                        m_store.insertDevice(doc);
+
+                        const std::string proto = doc.value("protocol", "onvif");
+                        const std::string host = doc.value("host", "");
+                        const int rtspPort = doc.value("rtspPort", 554);
+                        std::string uri = proto == "hik_sadp"
+                                              ? ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/101")
+                                              : proto == "dahua_dhip"
+                                                    ? ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0")
+                                                    : proto == "gb28181"
+                                                          ? ("gb28181://" + gbId + "/" + gbId)
+                                                          : proto == "v4l2"
+                                                                ? host
+                                                                : ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/stream1");
+                        m_store.replaceDeviceChannels(devId, nlohmann::json::array({{
+                            {"channelNo", 1},
+                            {"externalId", proto == "gb28181" ? gbId : "1"},
+                            {"name", doc.value("name", devId) + " 通道 1"},
+                            {"status", "online"},
+                            {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
+                            {"profiles", nlohmann::json::array({{
+                                {"profile", "main"}, {"token", "main"}, {"codec", "h264"},
+                                {"width", 1920}, {"height", 1080}, {"fps", 25}, {"uri", uri},
+                            }})},
+                        }}));
+                    }
+
+                    if (createMainStream) {
+                        auto chs = m_store.listDeviceChannels(devId);
+                        if (!chs.empty()) {
+                            const auto& ch = chs[0];
+                            if (ch["streams"].empty() && !ch["profiles"].empty()) {
+                                const auto& prof = ch["profiles"][0];
+                                const std::string sid = "str_" + vision_auth::randomHex(5);
+                                const std::string proto = item.value("protocol", "rtsp");
+                                const std::string sProto = (proto == "v4l2") ? "v4l2"
+                                                           : (proto == "gb28181") ? "gb28181"
+                                                                                  : "rtsp";
+                                m_store.insertStream({
+                                    {"id", sid},
+                                    {"name", ch.value("name", sid) + " (主码流)"},
+                                    {"protocol", sProto},
+                                    {"uri", prof.value("uri", "")},
+                                    {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
+                                    {"lifecycleMode", "on_demand"},
+                                    {"workerId", workerId},
+                                    {"deviceId", devId},
+                                    {"channelId", ch.value("id", "")},
+                                    {"streamProfile", "main"},
+                                    {"inheritDeviceAuth", true},
+                                });
+                            }
+                        }
+                    }
+                    if (auto d = m_store.findDevice(devId, false)) adopted.push_back(*d);
+                }
+            }
+            send(makeJsonResp(http::status::ok, {{"adopted", adopted}, {"count", adopted.size()}}, cors));
+            return;
+        }
+
+        {
+            static const std::regex scanGetRe("^/v1/devices/scan/([^/]+)$");
+            static const std::regex devItemRe("^/v1/devices/([^/]+)$");
+            static const std::regex devSyncChRe("^/v1/devices/([^/]+)/sync-channels$");
+            static const std::regex devSyncStRe("^/v1/devices/([^/]+)/sync-streams$");
+            static const std::regex devChCreateRe("^/v1/devices/([^/]+)/channels/([^/]+)/create-stream$");
+            static const std::regex devPtzRe("^/v1/devices/([^/]+)/ptz$");
+            static const std::regex devMaintRe("^/v1/devices/([^/]+)/maintenance$");
+            std::smatch m;
+
+            if (req.method() == http::verb::get && std::regex_match(path, m, scanGetRe)) {
+                if (!requireScope("devices:read")) return;
+                std::lock_guard<std::mutex> lock(m_scanMutex);
+                auto it = m_scanSessions.find(m[1].str());
+                if (it == m_scanSessions.end()) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "scan_not_found"}}, cors));
+                    return;
+                }
+                send(makeJsonResp(http::status::ok, it->second, cors));
+                return;
+            }
+            if (req.method() == http::verb::get && std::regex_match(path, m, devItemRe)) {
+                if (!requireScope("devices:read")) return;
+                const std::string devId = m[1].str();
+                auto dev = m_store.findDevice(devId, false);
+                if (!dev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                (*dev)["channels"] = m_store.listDeviceChannels(devId);
+                (*dev)["streams"] = m_store.listStreamsByDevice(devId, false);
+                send(makeJsonResp(http::status::ok, *dev, cors));
+                return;
+            }
+            if (req.method() == http::verb::put && std::regex_match(path, m, devItemRe)) {
+                if (!requireScope("devices:write")) return;
+                const std::string devId = m[1].str();
+                auto existing = m_store.findDevice(devId, false);
+                if (!existing) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                auto body = parseJsonSafe(req.body());
+                const std::string oldHost = existing->value("host", "");
+                m_store.updateDevice(devId, body);
+                const std::string newHost = body.value("host", oldHost);
+                int syncedStreams = 0;
+                if (!oldHost.empty() && !newHost.empty() && oldHost != newHost) {
+                    syncedStreams = m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
+                }
+                auto updated = *m_store.findDevice(devId, false);
+                updated["syncedStreams"] = syncedStreams;
+                send(makeJsonResp(http::status::ok, updated, cors));
+                return;
+            }
+            if (req.method() == http::verb::delete_ && std::regex_match(path, m, devItemRe)) {
+                if (!requireScope("devices:write")) return;
+                const std::string devId = m[1].str();
+                const bool cascade = query.count("cascadeStreams") && query["cascadeStreams"] == "true";
+                auto devStreams = m_store.listStreamsByDevice(devId, false);
+                auto deps = m_store.listDeployments();
+                for (const auto& s : devStreams) {
+                    for (const auto& d : deps) {
+                        if (d.value("streamId", "") == s.value("id", "") && d.value("status", "") == "running") {
+                            send(makeJsonResp(http::status::conflict,
+                                              {{"error", "device_has_running_deployment"},
+                                               {"deploymentId", d.value("id", "")}},
+                                              cors));
+                            return;
+                        }
+                    }
+                }
+                if (!m_store.deleteDevice(devId, cascade)) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                m_store.appendAuditLog(principal.subject, principal.actorType, "device.delete", devId, "ok");
+                send(makeJsonResp(http::status::ok, {{"deleted", true}, {"cascadeStreams", cascade}}, cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, devSyncChRe)) {
+                if (!requireScope("devices:write")) return;
+                const std::string devId = m[1].str();
+                auto dev = m_store.findDevice(devId, true);
+                if (!dev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                const std::string proto = dev->value("protocol", "onvif");
+                if (proto == "gb28181") {
+                    if (!m_gbServer) {
+                        send(makeJsonResp(http::status::service_unavailable,
+                                          {{"error", "gb28181_disabled"}}, cors));
+                        return;
+                    }
+                    std::string err;
+                    const bool ok = m_gbServer->queryCatalog(dev->value("gbDeviceId", ""), err);
+                    send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                                      {{"ok", ok}, {"error", err}, {"channels", m_store.listDeviceChannels(devId)}},
+                                      cors));
+                    return;
+                }
+                const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
+                if (waddr.empty()) {
+                    send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "no_worker_available"}}, cors));
+                    return;
+                }
+                auto stub = getWorkerStub(waddr);
+                grpc::ClientContext ctx;
+                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(8));
+                vision::worker::ProbeDeviceRequest preq;
+                preq.set_protocol(proto);
+                preq.set_host(dev->value("host", ""));
+                preq.set_port(dev->value("port", 80));
+                preq.set_rtsp_port(dev->value("rtspPort", 554));
+                preq.set_xaddr(dev->value("xaddr", ""));
+                preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
+                preq.set_timeout_ms(5000);
+                vision::worker::ProbeDeviceReply prep;
+                auto st = stub->ProbeDevice(&ctx, preq, &prep);
+                if (!st.ok() || !prep.ok()) {
+                    send(makeJsonResp(http::status::bad_gateway,
+                                      {{"ok", false},
+                                       {"error", st.ok() ? prep.error() : st.error_message()}},
+                                      cors));
+                    return;
+                }
+                nlohmann::json chArr = nlohmann::json::array();
+                for (const auto& c : prep.channels()) {
+                    chArr.push_back({
+                        {"channelNo", c.channel_no()},
+                        {"externalId", c.external_id()},
+                        {"name", c.name()},
+                        {"status", c.status()},
+                        {"ptzSupported", c.ptz_supported()},
+                        {"profiles", parseJsonSafe(c.profiles_json(), nlohmann::json::array())},
+                        {"extra", parseJsonSafe(c.extra_json(), nlohmann::json::object())},
+                    });
+                }
+                m_store.replaceDeviceChannels(devId, chArr);
+                m_store.updateDevice(devId, {
+                    {"vendor", prep.vendor().empty() ? dev->value("vendor", "") : prep.vendor()},
+                    {"model", prep.model().empty() ? dev->value("model", "") : prep.model()},
+                    {"serialNumber", prep.serial_number().empty() ? dev->value("serialNumber", "") : prep.serial_number()},
+                    {"macAddress", prep.mac_address().empty() ? dev->value("macAddress", "") : prep.mac_address()},
+                    {"firmwareVersion", prep.firmware_version().empty() ? dev->value("firmwareVersion", "") : prep.firmware_version()},
+                    {"capabilities", parseJsonSafe(prep.capabilities_json(), dev->value("capabilities", nlohmann::json::object()))},
+                    {"status", "online"},
+                    {"lastError", ""},
+                });
+                send(makeJsonResp(http::status::ok,
+                                  {{"ok", true}, {"channels", m_store.listDeviceChannels(devId)}},
+                                  cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, devChCreateRe)) {
+                if (!requireScope("streams:write")) return;
+                const std::string devId = m[1].str();
+                const std::string chId = m[2].str();
+                auto dev = m_store.findDevice(devId, false);
+                auto ch = m_store.findDeviceChannel(devId, chId);
+                if (!dev || !ch) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "device_or_channel_not_found"}}, cors));
+                    return;
+                }
+                auto body = parseJsonSafe(req.body());
+                const std::string wantProfile = body.value("profile", "main");
+                std::string uri;
+                for (const auto& p : ch->value("profiles", nlohmann::json::array())) {
+                    if (p.value("profile", "") == wantProfile) {
+                        uri = p.value("uri", "");
+                        break;
+                    }
+                }
+                if (uri.empty() && !ch->value("profiles", nlohmann::json::array()).empty()) {
+                    uri = (*ch)["profiles"][0].value("uri", "");
+                }
+                const std::string devProto = dev->value("protocol", "rtsp");
+                const std::string sProto = (devProto == "gb28181") ? "gb28181"
+                                           : (devProto == "v4l2") ? "v4l2"
+                                                                  : "rtsp";
+                const std::string sid = body.value("id", "str_" + vision_auth::randomHex(5));
+                const std::string sName = body.value(
+                    "name", ch->value("name", sid) + (wantProfile == "sub" ? " (子码流)" : " (主码流)"));
+                m_store.insertStream({
+                    {"id", sid},
+                    {"name", sName},
+                    {"protocol", sProto},
+                    {"uri", uri},
+                    {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
+                    {"lifecycleMode", body.value("lifecycleMode", "on_demand")},
+                    {"preRollSec", body.value("preRollSec", 2)},
+                    {"workerId", dev->value("workerId", "")},
+                    {"deviceId", devId},
+                    {"channelId", ch->value("id", "")},
+                    {"streamProfile", wantProfile},
+                    {"inheritDeviceAuth", true},
+                });
+                send(makeJsonResp(http::status::created, *m_store.findStream(sid, false), cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, devPtzRe)) {
+                if (!requireScope("devices:control")) return;
+                const std::string devId = m[1].str();
+                auto dev = m_store.findDevice(devId, true);
+                if (!dev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                auto body = parseJsonSafe(req.body());
+                const std::string action = body.value("action", "stop");
+                const double speed = body.value("speed", 0.5);
+                const int presetId = body.value("presetId", 1);
+                const std::string proto = dev->value("protocol", "onvif");
+                if (proto == "gb28181") {
+                    if (!m_gbServer) {
+                        send(makeJsonResp(http::status::service_unavailable,
+                                          {{"error", "gb28181_disabled"}}, cors));
+                        return;
+                    }
+                    std::string err;
+                    const bool ok = m_gbServer->sendPtzControl(
+                        dev->value("gbDeviceId", ""), body.value("channelExternalId", ""),
+                        action, speed, presetId, err);
+                    send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                                      {{"ok", ok}, {"message", ok ? "sent" : err}}, cors));
+                    return;
+                }
+                const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
+                if (waddr.empty()) {
+                    send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "no_worker_available"}}, cors));
+                    return;
+                }
+                auto stub = getWorkerStub(waddr);
+                grpc::ClientContext ctx;
+                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
+                vision::worker::PtzControlRequest preq;
+                preq.set_protocol(proto);
+                preq.set_host(dev->value("host", ""));
+                preq.set_port(dev->value("port", 80));
+                preq.set_xaddr(dev->value("capabilities", nlohmann::json::object()).value("ptzXAddr", dev->value("xaddr", "")));
+                preq.set_channel_external_id(body.value("channelExternalId", "Profile_1"));
+                preq.set_channel_no(body.value("channelNo", 1));
+                preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
+                preq.set_action(action);
+                preq.set_speed(speed);
+                preq.set_preset_id(presetId);
+                vision::common::StatusReply rep;
+                auto st = stub->ControlDevicePtz(&ctx, preq, &rep);
+                const bool ok = st.ok() && rep.ok();
+                send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                                  {{"ok", ok}, {"message", st.ok() ? rep.message() : st.error_message()}},
+                                  cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, devMaintRe)) {
+                if (!requireScope("devices:control")) return;
+                const std::string devId = m[1].str();
+                auto dev = m_store.findDevice(devId, true);
+                if (!dev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                auto body = parseJsonSafe(req.body());
+                const std::string action = body.value("action", "test_connection");
+                const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
+                if (waddr.empty()) {
+                    send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "no_worker_available"}}, cors));
+                    return;
+                }
+                auto stub = getWorkerStub(waddr);
+                grpc::ClientContext ctx;
+                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+                vision::worker::DeviceMaintenanceRequest mreq;
+                mreq.set_protocol(dev->value("protocol", "onvif"));
+                mreq.set_host(dev->value("host", ""));
+                mreq.set_port(dev->value("port", 80));
+                mreq.set_xaddr(dev->value("xaddr", ""));
+                mreq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
+                mreq.set_action(action);
+                vision::common::StatusReply rep;
+                auto st = stub->DeviceMaintenance(&ctx, mreq, &rep);
+                const bool ok = st.ok() && rep.ok();
+                m_store.appendAuditLog(principal.subject, principal.actorType,
+                                       "device." + action, devId, ok ? "ok" : "error");
+                send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                                  {{"ok", ok}, {"message", st.ok() ? rep.message() : st.error_message()}},
+                                  cors));
+                return;
+            }
         }
 
         send(makeJsonResp(http::status::not_found, {{"error", "route_not_found"}, {"path", path}},

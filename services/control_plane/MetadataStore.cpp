@@ -76,15 +76,24 @@ bool MetadataStore::execSql(const char* sql, std::string& errorOut) {
 
 bool MetadataStore::init(const std::string& seedAdminUser,
                          const std::string& seedAdminPassword,
-                         std::string& errorOut) {
+                         std::string& errorOut,
+                         const std::string& credentialKeyPath) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    std::filesystem::path parent;
     try {
-        auto parent = std::filesystem::path(m_dbPath).parent_path();
+        parent = std::filesystem::path(m_dbPath).parent_path();
         if (!parent.empty()) {
             std::filesystem::create_directories(parent);
         }
     } catch (const std::exception& e) {
         errorOut = std::string("Failed to create DB directory: ") + e.what();
+        return false;
+    }
+
+    const std::string keyPath = credentialKeyPath.empty()
+                                    ? (parent / "device_master.key").string()
+                                    : credentialKeyPath;
+    if (!m_vault.init(keyPath, errorOut)) {
         return false;
     }
 
@@ -301,19 +310,61 @@ CREATE TABLE IF NOT EXISTS policy_triggers (
   matched_deployments_json TEXT NOT NULL DEFAULT '[]',
   created_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  protocol TEXT NOT NULL DEFAULT 'onvif',
+  vendor TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  serial_number TEXT NOT NULL DEFAULT '',
+  mac_address TEXT NOT NULL DEFAULT '',
+  gb_device_id TEXT NOT NULL DEFAULT '',
+  host TEXT NOT NULL DEFAULT '',
+  port INTEGER NOT NULL DEFAULT 80,
+  rtsp_port INTEGER NOT NULL DEFAULT 554,
+  xaddr TEXT NOT NULL DEFAULT '',
+  endpoint_uuid TEXT NOT NULL DEFAULT '',
+  firmware_version TEXT NOT NULL DEFAULT '',
+  auth_cipher TEXT NOT NULL DEFAULT '',
+  worker_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'online',
+  activated INTEGER NOT NULL DEFAULT 1,
+  capabilities_json TEXT NOT NULL DEFAULT '{}',
+  last_error TEXT NOT NULL DEFAULT '',
+  last_seen_ms INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS device_channels (
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  channel_no INTEGER NOT NULL DEFAULT 1,
+  external_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'online',
+  ptz_supported INTEGER NOT NULL DEFAULT 0,
+  profiles_json TEXT NOT NULL DEFAULT '[]',
+  extra_json TEXT NOT NULL DEFAULT '{}'
+);
 )SQL";
 
     if (!execSql(schema, errorOut)) {
         return false;
     }
 
-    // Idempotent column migrations for deployments table
+    // Idempotent column migrations for deployments & streams tables
     const char* alterCols[] = {
         "ALTER TABLE deployments ADD COLUMN stream_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE deployments ADD COLUMN policy_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE deployments ADD COLUMN activation_state TEXT NOT NULL DEFAULT 'ACTIVE';",
         "ALTER TABLE deployments ADD COLUMN activation_reason TEXT NOT NULL DEFAULT 'always_active';",
         "ALTER TABLE deployments ADD COLUMN manual_override_json TEXT NOT NULL DEFAULT '{}';",
+        "ALTER TABLE streams ADD COLUMN device_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE streams ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE streams ADD COLUMN stream_profile TEXT NOT NULL DEFAULT 'custom';",
+        "ALTER TABLE streams ADD COLUMN inherit_device_auth INTEGER NOT NULL DEFAULT 0;",
     };
     for (const char* sql : alterCols) {
         char* ign = nullptr;
@@ -347,6 +398,7 @@ CREATE TABLE IF NOT EXISTS policy_triggers (
 
     seedDemoPipelinesIfEmpty();
     seedDemoStreamsAndPoliciesIfEmpty();
+    seedDemoDevicesIfEmpty();
     return true;
 }
 
@@ -1747,8 +1799,9 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
             m_db,
             "INSERT INTO streams (id, name, description, protocol, uri, auth_json, ingest_mode, "
             "lifecycle_mode, idle_timeout_sec, pre_roll_sec, reconnect_json, extra_json, "
-            "probe_info_json, tags_json, worker_id, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?);",
+            "probe_info_json, tags_json, worker_id, device_id, channel_id, stream_profile, "
+            "inherit_device_auth, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?);",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
@@ -1758,7 +1811,7 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
     bindText(stmt, 3, s.value("description", ""));
     bindText(stmt, 4, s.value("protocol", "rtsp"));
     bindText(stmt, 5, s.value("uri", ""));
-    bindText(stmt, 6, s.value("auth", nlohmann::json::object()).dump());
+    bindText(stmt, 6, encryptJsonAuth(s.value("auth", nlohmann::json::object())));
     bindText(stmt, 7, s.value("ingestMode", s.value("protocol", "") == "whep" ? "webrtc" : "pull"));
     bindText(stmt, 8, s.value("lifecycleMode", "on_demand"));
     sqlite3_bind_int(stmt, 9, s.value("idleTimeoutSec", 30));
@@ -1768,8 +1821,12 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
     bindText(stmt, 13, s.value("probeInfo", nlohmann::json::object()).dump());
     bindText(stmt, 14, s.value("tags", nlohmann::json::array()).dump());
     bindText(stmt, 15, s.value("workerId", ""));
-    sqlite3_bind_int64(stmt, 16, ts);
-    sqlite3_bind_int64(stmt, 17, ts);
+    bindText(stmt, 16, s.value("deviceId", ""));
+    bindText(stmt, 17, s.value("channelId", ""));
+    bindText(stmt, 18, s.value("streamProfile", "custom"));
+    sqlite3_bind_int(stmt, 19, s.value("inheritDeviceAuth", false) ? 1 : 0);
+    sqlite3_bind_int64(stmt, 20, ts);
+    sqlite3_bind_int64(stmt, 21, ts);
     return sqlite3_step(stmt) == SQLITE_DONE;
 }
 
@@ -1790,7 +1847,8 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
             m_db,
             "UPDATE streams SET name=?, description=?, protocol=?, uri=?, auth_json=?, "
             "ingest_mode=?, lifecycle_mode=?, idle_timeout_sec=?, pre_roll_sec=?, "
-            "reconnect_json=?, extra_json=?, tags_json=?, worker_id=?, updated_at=? WHERE id=?;",
+            "reconnect_json=?, extra_json=?, tags_json=?, worker_id=?, device_id=?, channel_id=?, "
+            "stream_profile=?, inherit_device_auth=?, updated_at=? WHERE id=?;",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
@@ -1799,7 +1857,7 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
     bindText(stmt, 2, patch.value("description", existing->value("description", "")));
     bindText(stmt, 3, patch.value("protocol", existing->value("protocol", "rtsp")));
     bindText(stmt, 4, patch.value("uri", existing->value("uri", "")));
-    bindText(stmt, 5, authObj.dump());
+    bindText(stmt, 5, encryptJsonAuth(authObj));
     bindText(stmt, 6, patch.value("ingestMode", existing->value("ingestMode", "pull")));
     bindText(stmt, 7, patch.value("lifecycleMode", existing->value("lifecycleMode", "on_demand")));
     sqlite3_bind_int(stmt, 8, patch.value("idleTimeoutSec", existing->value("idleTimeoutSec", 30)));
@@ -1808,8 +1866,13 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
     bindText(stmt, 11, patch.value("extra", existing->value("extra", nlohmann::json::object())).dump());
     bindText(stmt, 12, patch.value("tags", existing->value("tags", nlohmann::json::array())).dump());
     bindText(stmt, 13, patch.value("workerId", existing->value("workerId", "")));
-    sqlite3_bind_int64(stmt, 14, nowMs());
-    bindText(stmt, 15, id);
+    bindText(stmt, 14, patch.value("deviceId", existing->value("deviceId", "")));
+    bindText(stmt, 15, patch.value("channelId", existing->value("channelId", "")));
+    bindText(stmt, 16, patch.value("streamProfile", existing->value("streamProfile", "custom")));
+    sqlite3_bind_int(stmt, 17,
+                     patch.value("inheritDeviceAuth", existing->value("inheritDeviceAuth", false)) ? 1 : 0);
+    sqlite3_bind_int64(stmt, 18, nowMs());
+    bindText(stmt, 19, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
 }
@@ -1895,10 +1958,16 @@ nlohmann::json MetadataStore::listStreams(bool includeSecrets) {
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
             m_db,
-            "SELECT id, name, description, protocol, uri, auth_json, ingest_mode, lifecycle_mode, "
-            "idle_timeout_sec, pre_roll_sec, reconnect_json, extra_json, probe_info_json, "
-            "tags_json, worker_id, status, fps, bitrate_kbps, width, height, codec, last_error, "
-            "last_frame_ms, created_at, updated_at FROM streams ORDER BY updated_at DESC;",
+            "SELECT s.id, s.name, s.description, s.protocol, s.uri, s.auth_json, s.ingest_mode, "
+            "s.lifecycle_mode, s.idle_timeout_sec, s.pre_roll_sec, s.reconnect_json, s.extra_json, "
+            "s.probe_info_json, s.tags_json, s.worker_id, s.status, s.fps, s.bitrate_kbps, "
+            "s.width, s.height, s.codec, s.last_error, s.last_frame_ms, s.created_at, s.updated_at, "
+            "s.device_id, s.channel_id, s.stream_profile, s.inherit_device_auth, "
+            "COALESCE(d.name, ''), COALESCE(c.ptz_supported, 0) "
+            "FROM streams s "
+            "LEFT JOIN devices d ON d.id = s.device_id "
+            "LEFT JOIN device_channels c ON c.id = s.channel_id "
+            "ORDER BY s.updated_at DESC;",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
@@ -1906,7 +1975,7 @@ nlohmann::json MetadataStore::listStreams(bool includeSecrets) {
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const std::string id = colText(stmt, 0);
         const std::string rawUri = colText(stmt, 4);
-        const auto authObj = parseJsonOr(colText(stmt, 5), nlohmann::json::object());
+        const auto authObj = decryptJsonAuth(colText(stmt, 5));
 
         int boundCount = 0;
         sqlite3_stmt* cs = nullptr;
@@ -1917,13 +1986,14 @@ nlohmann::json MetadataStore::listStreams(bool includeSecrets) {
             if (sqlite3_step(cs) == SQLITE_ROW) boundCount = sqlite3_column_int(cs, 0);
         }
 
+        const bool inheritAuth = sqlite3_column_int(stmt, 28) != 0;
         nlohmann::json doc = {
             {"id", id},
             {"name", colText(stmt, 1)},
             {"description", colText(stmt, 2)},
             {"protocol", colText(stmt, 3)},
             {"uri", includeSecrets ? rawUri : PolicyEngine::maskUriCredentials(rawUri)},
-            {"hasAuth", authObj.is_object() && !authObj.empty()},
+            {"hasAuth", (authObj.is_object() && !authObj.empty()) || inheritAuth},
             {"ingestMode", colText(stmt, 6)},
             {"lifecycleMode", colText(stmt, 7)},
             {"idleTimeoutSec", sqlite3_column_int(stmt, 8)},
@@ -1944,6 +2014,12 @@ nlohmann::json MetadataStore::listStreams(bool includeSecrets) {
             {"boundDeployments", boundCount},
             {"createdAt", sqlite3_column_int64(stmt, 23)},
             {"updatedAt", sqlite3_column_int64(stmt, 24)},
+            {"deviceId", colText(stmt, 25)},
+            {"channelId", colText(stmt, 26)},
+            {"streamProfile", colText(stmt, 27)},
+            {"inheritDeviceAuth", inheritAuth},
+            {"deviceName", colText(stmt, 29)},
+            {"ptzSupported", sqlite3_column_int(stmt, 30) != 0},
         };
         if (includeSecrets) doc["auth"] = authObj;
         arr.push_back(std::move(doc));
@@ -2133,6 +2209,9 @@ nlohmann::json MetadataStore::getStats() {
         {"pipelines", count("SELECT COUNT(*) FROM pipelines;")},
         {"streams", count("SELECT COUNT(*) FROM streams;")},
         {"onlineStreams", count("SELECT COUNT(*) FROM streams WHERE status='online';")},
+        {"devices", count("SELECT COUNT(*) FROM devices;")},
+        {"onlineDevices", count("SELECT COUNT(*) FROM devices WHERE status='online';")},
+        {"deviceChannels", count("SELECT COUNT(*) FROM device_channels;")},
         {"policies", count("SELECT COUNT(*) FROM activation_policies;")},
         {"deployments", count("SELECT COUNT(*) FROM deployments;")},
         {"activeDeployments", count("SELECT COUNT(*) FROM deployments WHERE status='running';")},
@@ -2141,6 +2220,533 @@ nlohmann::json MetadataStore::getStats() {
         {"hardExamples", count("SELECT COUNT(*) FROM hard_examples;")},
         {"apiKeys", count("SELECT COUNT(*) FROM api_keys WHERE revoked=0;")},
     };
+}
+
+std::string MetadataStore::encryptJsonAuth(const nlohmann::json& authObj) const {
+    if (!authObj.is_object() || authObj.empty()) return "{}";
+    return m_vault.encrypt(authObj.dump());
+}
+
+nlohmann::json MetadataStore::decryptJsonAuth(const std::string& stored) const {
+    if (stored.empty()) return nlohmann::json::object();
+    std::string plain;
+    if (!m_vault.decrypt(stored, plain)) return nlohmann::json::object();
+    return parseJsonOr(plain, nlohmann::json::object());
+}
+
+void MetadataStore::seedDemoDevicesIfEmpty() {
+    sqlite3_stmt* cnt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM devices;", -1, &cnt, nullptr) != SQLITE_OK) {
+        return;
+    }
+    StmtGuard g{cnt};
+    if (sqlite3_step(cnt) != SQLITE_ROW || sqlite3_column_int(cnt, 0) > 0) {
+        return;
+    }
+
+    const int64_t ts = nowMs();
+    auto insDev = [&](const std::string& id, const std::string& name, const std::string& proto,
+                      const std::string& vendor, const std::string& model, const std::string& sn,
+                      const std::string& mac, const std::string& host, int port, int rtspPort,
+                      const std::string& fw, const nlohmann::json& caps) {
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(
+                m_db,
+                "INSERT INTO devices (id, name, protocol, vendor, model, serial_number, mac_address, "
+                "gb_device_id, host, port, rtsp_port, xaddr, endpoint_uuid, firmware_version, "
+                "auth_cipher, worker_id, status, activated, capabilities_json, last_error, "
+                "last_seen_ms, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, '', '', 'online', 1, ?, '', ?, ?, ?);",
+                -1, &s, nullptr) == SQLITE_OK) {
+            StmtGuard gs{s};
+            bindText(s, 1, id);
+            bindText(s, 2, name);
+            bindText(s, 3, proto);
+            bindText(s, 4, vendor);
+            bindText(s, 5, model);
+            bindText(s, 6, sn);
+            bindText(s, 7, mac);
+            bindText(s, 8, host);
+            sqlite3_bind_int(s, 9, port);
+            sqlite3_bind_int(s, 10, rtspPort);
+            bindText(s, 11, proto == "onvif" ? ("http://" + host + ":" + std::to_string(port) + "/onvif/device_service") : "");
+            bindText(s, 12, fw);
+            bindText(s, 13, caps.dump());
+            sqlite3_bind_int64(s, 14, ts);
+            sqlite3_bind_int64(s, 15, ts);
+            sqlite3_bind_int64(s, 16, ts);
+            sqlite3_step(s);
+        }
+    };
+
+    insDev("dev-hik-conveyor-01", "1号产线海康枪机 (演示)", "hik_sadp", "Hikvision",
+           "DS-2CD3T47G2-LS", "DS-2CD3T47G220260101AAWR123456", "C4:2F:90:11:22:01",
+           "192.168.1.101", 80, 554, "V5.7.15",
+           {{"isapi", true}, {"ptz", false}, {"rtsp", true}});
+    insDev("dev-onvif-entrance-01", "园区大门 ONVIF 球机 (演示)", "onvif", "ONVIF-Demo",
+           "IPC-PTZ-4K", "ONV-PTZ-2026-0002", "00:1A:79:AA:BB:02",
+           "192.168.1.102", 80, 554, "V3.2.0",
+           {{"onvif", true}, {"ptz", true}, {"rtsp", true}});
+
+    auto insCh = [&](const std::string& id, const std::string& devId, int chNo,
+                     const std::string& extId, const std::string& name, bool ptz,
+                     const nlohmann::json& profiles) {
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(
+                m_db,
+                "INSERT INTO device_channels (id, device_id, channel_no, external_id, name, "
+                "status, ptz_supported, profiles_json, extra_json) "
+                "VALUES (?, ?, ?, ?, ?, 'online', ?, ?, '{}');",
+                -1, &s, nullptr) == SQLITE_OK) {
+            StmtGuard gs{s};
+            bindText(s, 1, id);
+            bindText(s, 2, devId);
+            sqlite3_bind_int(s, 3, chNo);
+            bindText(s, 4, extId);
+            bindText(s, 5, name);
+            sqlite3_bind_int(s, 6, ptz ? 1 : 0);
+            bindText(s, 7, profiles.dump());
+            sqlite3_step(s);
+        }
+    };
+
+    insCh("ch-conveyor-1", "dev-hik-conveyor-01", 1, "1", "1号传送带主视角", false,
+          nlohmann::json::array({
+              {{"profile", "main"}, {"token", "101"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25},
+               {"uri", "rtsp://192.168.1.101:554/Streaming/Channels/101"}},
+              {{"profile", "sub"}, {"token", "102"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15},
+               {"uri", "rtsp://192.168.1.101:554/Streaming/Channels/102"}},
+          }));
+    insCh("ch-entrance-1", "dev-onvif-entrance-01", 1, "Profile_1", "大门出入口云台", true,
+          nlohmann::json::array({
+              {{"profile", "main"}, {"token", "Profile_1"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25},
+               {"uri", "rtsp://192.168.1.102:554/onvif/live/main"}},
+              {{"profile", "sub"}, {"token", "Profile_2"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15},
+               {"uri", "rtsp://192.168.1.102:554/onvif/live/sub"}},
+          }));
+
+    // Link existing seeded demo streams to demo devices
+    const char* links[] = {
+        "UPDATE streams SET device_id='dev-hik-conveyor-01', channel_id='ch-conveyor-1', stream_profile='main' WHERE id='stream-conveyor-demo' AND device_id='';",
+        "UPDATE streams SET device_id='dev-onvif-entrance-01', channel_id='ch-entrance-1', stream_profile='main' WHERE id='stream-entrance-demo' AND device_id='';",
+    };
+    for (const char* sql : links) {
+        char* ign = nullptr;
+        sqlite3_exec(m_db, sql, nullptr, nullptr, &ign);
+        if (ign) sqlite3_free(ign);
+    }
+}
+
+bool MetadataStore::insertDevice(const nlohmann::json& d) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int64_t ts = nowMs();
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "INSERT INTO devices (id, name, protocol, vendor, model, serial_number, mac_address, "
+            "gb_device_id, host, port, rtsp_port, xaddr, endpoint_uuid, firmware_version, "
+            "auth_cipher, worker_id, status, activated, capabilities_json, last_error, "
+            "last_seen_ms, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, d.value("id", ""));
+    bindText(stmt, 2, d.value("name", d.value("host", d.value("id", ""))));
+    bindText(stmt, 3, d.value("protocol", "onvif"));
+    bindText(stmt, 4, d.value("vendor", ""));
+    bindText(stmt, 5, d.value("model", ""));
+    bindText(stmt, 6, d.value("serialNumber", ""));
+    bindText(stmt, 7, d.value("macAddress", ""));
+    bindText(stmt, 8, d.value("gbDeviceId", ""));
+    bindText(stmt, 9, d.value("host", ""));
+    sqlite3_bind_int(stmt, 10, d.value("port", 80));
+    sqlite3_bind_int(stmt, 11, d.value("rtspPort", 554));
+    bindText(stmt, 12, d.value("xaddr", ""));
+    bindText(stmt, 13, d.value("endpointUuid", ""));
+    bindText(stmt, 14, d.value("firmwareVersion", ""));
+    bindText(stmt, 15, encryptJsonAuth(d.value("auth", nlohmann::json::object())));
+    bindText(stmt, 16, d.value("workerId", ""));
+    bindText(stmt, 17, d.value("status", d.value("activated", true) ? "online" : "unactivated"));
+    sqlite3_bind_int(stmt, 18, d.value("activated", true) ? 1 : 0);
+    bindText(stmt, 19, d.value("capabilities", nlohmann::json::object()).dump());
+    bindText(stmt, 20, d.value("lastError", ""));
+    sqlite3_bind_int64(stmt, 21, d.value<int64_t>("lastSeenMs", ts));
+    sqlite3_bind_int64(stmt, 22, ts);
+    sqlite3_bind_int64(stmt, 23, ts);
+    return sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+bool MetadataStore::updateDevice(const std::string& id, const nlohmann::json& patch) {
+    auto existing = findDevice(id, true);
+    if (!existing) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto authObj = existing->value("auth", nlohmann::json::object());
+    if (patch.contains("auth") && patch["auth"].is_object()) {
+        for (const auto& [k, v] : patch["auth"].items()) {
+            if (!v.is_null() && !(v.is_string() && v.get<std::string>().empty())) {
+                authObj[k] = v;
+            }
+        }
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "UPDATE devices SET name=?, protocol=?, vendor=?, model=?, serial_number=?, "
+            "mac_address=?, gb_device_id=?, host=?, port=?, rtsp_port=?, xaddr=?, endpoint_uuid=?, "
+            "firmware_version=?, auth_cipher=?, worker_id=?, status=?, activated=?, "
+            "capabilities_json=?, last_error=?, updated_at=? WHERE id=?;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, patch.value("name", existing->value("name", "")));
+    bindText(stmt, 2, patch.value("protocol", existing->value("protocol", "onvif")));
+    bindText(stmt, 3, patch.value("vendor", existing->value("vendor", "")));
+    bindText(stmt, 4, patch.value("model", existing->value("model", "")));
+    bindText(stmt, 5, patch.value("serialNumber", existing->value("serialNumber", "")));
+    bindText(stmt, 6, patch.value("macAddress", existing->value("macAddress", "")));
+    bindText(stmt, 7, patch.value("gbDeviceId", existing->value("gbDeviceId", "")));
+    bindText(stmt, 8, patch.value("host", existing->value("host", "")));
+    sqlite3_bind_int(stmt, 9, patch.value("port", existing->value("port", 80)));
+    sqlite3_bind_int(stmt, 10, patch.value("rtspPort", existing->value("rtspPort", 554)));
+    bindText(stmt, 11, patch.value("xaddr", existing->value("xaddr", "")));
+    bindText(stmt, 12, patch.value("endpointUuid", existing->value("endpointUuid", "")));
+    bindText(stmt, 13, patch.value("firmwareVersion", existing->value("firmwareVersion", "")));
+    bindText(stmt, 14, encryptJsonAuth(authObj));
+    bindText(stmt, 15, patch.value("workerId", existing->value("workerId", "")));
+    bindText(stmt, 16, patch.value("status", existing->value("status", "online")));
+    sqlite3_bind_int(stmt, 17, patch.value("activated", existing->value("activated", true)) ? 1 : 0);
+    bindText(stmt, 18, patch.value("capabilities", existing->value("capabilities", nlohmann::json::object())).dump());
+    bindText(stmt, 19, patch.value("lastError", existing->value("lastError", "")));
+    sqlite3_bind_int64(stmt, 20, nowMs());
+    bindText(stmt, 21, id);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
+}
+
+bool MetadataStore::updateDeviceStatus(const std::string& id,
+                                       const std::string& status,
+                                       int64_t lastSeenMs,
+                                       const std::string& lastError) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "UPDATE devices SET status=?, last_seen_ms=CASE WHEN ?>0 THEN ? ELSE last_seen_ms END, "
+            "last_error=?, updated_at=? WHERE id=?;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, status);
+    sqlite3_bind_int64(stmt, 2, lastSeenMs);
+    sqlite3_bind_int64(stmt, 3, lastSeenMs);
+    bindText(stmt, 4, lastError);
+    sqlite3_bind_int64(stmt, 5, nowMs());
+    bindText(stmt, 6, id);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
+}
+
+std::optional<nlohmann::json> MetadataStore::findDevice(const std::string& id, bool includeSecrets) {
+    for (auto& d : listDevices(includeSecrets)) {
+        if (d.value("id", "") == id) return d;
+    }
+    return std::nullopt;
+}
+
+std::optional<nlohmann::json> MetadataStore::findDeviceByFingerprint(const std::string& mac,
+                                                                     const std::string& sn,
+                                                                     const std::string& gbDeviceId,
+                                                                     bool includeSecrets) {
+    auto norm = [](std::string s) {
+        std::string o;
+        for (unsigned char c : s) {
+            if (std::isalnum(c)) o.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return o;
+    };
+    const std::string nMac = norm(mac);
+    const std::string nSn = norm(sn);
+    const std::string nGb = norm(gbDeviceId);
+    for (auto& d : listDevices(includeSecrets)) {
+        if (!nGb.empty() && norm(d.value("gbDeviceId", "")) == nGb) return d;
+        if (!nMac.empty() && norm(d.value("macAddress", "")) == nMac) return d;
+        if (!nSn.empty() && norm(d.value("serialNumber", "")) == nSn) return d;
+    }
+    return std::nullopt;
+}
+
+nlohmann::json MetadataStore::listDevices(bool includeSecrets) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "SELECT id, name, protocol, vendor, model, serial_number, mac_address, gb_device_id, "
+            "host, port, rtsp_port, xaddr, endpoint_uuid, firmware_version, auth_cipher, "
+            "worker_id, status, activated, capabilities_json, last_error, last_seen_ms, "
+            "created_at, updated_at FROM devices ORDER BY updated_at DESC;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return arr;
+    }
+    StmtGuard g{stmt};
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const std::string id = colText(stmt, 0);
+        const std::string cipher = colText(stmt, 14);
+        const auto authObj = decryptJsonAuth(cipher);
+
+        int chCount = 0;
+        {
+            sqlite3_stmt* cs = nullptr;
+            if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM device_channels WHERE device_id=?;",
+                                   -1, &cs, nullptr) == SQLITE_OK) {
+                StmtGuard gc{cs};
+                bindText(cs, 1, id);
+                if (sqlite3_step(cs) == SQLITE_ROW) chCount = sqlite3_column_int(cs, 0);
+            }
+        }
+        int stCount = 0;
+        {
+            sqlite3_stmt* ss = nullptr;
+            if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM streams WHERE device_id=?;",
+                                   -1, &ss, nullptr) == SQLITE_OK) {
+                StmtGuard gs{ss};
+                bindText(ss, 1, id);
+                if (sqlite3_step(ss) == SQLITE_ROW) stCount = sqlite3_column_int(ss, 0);
+            }
+        }
+
+        nlohmann::json doc = {
+            {"id", id},
+            {"name", colText(stmt, 1)},
+            {"protocol", colText(stmt, 2)},
+            {"vendor", colText(stmt, 3)},
+            {"model", colText(stmt, 4)},
+            {"serialNumber", colText(stmt, 5)},
+            {"macAddress", colText(stmt, 6)},
+            {"gbDeviceId", colText(stmt, 7)},
+            {"host", colText(stmt, 8)},
+            {"port", sqlite3_column_int(stmt, 9)},
+            {"rtspPort", sqlite3_column_int(stmt, 10)},
+            {"xaddr", colText(stmt, 11)},
+            {"endpointUuid", colText(stmt, 12)},
+            {"firmwareVersion", colText(stmt, 13)},
+            {"hasAuth", authObj.is_object() && !authObj.empty()},
+            {"workerId", colText(stmt, 15)},
+            {"status", colText(stmt, 16)},
+            {"activated", sqlite3_column_int(stmt, 17) != 0},
+            {"capabilities", parseJsonOr(colText(stmt, 18), nlohmann::json::object())},
+            {"lastError", colText(stmt, 19)},
+            {"lastSeenMs", sqlite3_column_int64(stmt, 20)},
+            {"channelCount", chCount},
+            {"streamCount", stCount},
+            {"createdAt", sqlite3_column_int64(stmt, 21)},
+            {"updatedAt", sqlite3_column_int64(stmt, 22)},
+        };
+        if (includeSecrets) doc["auth"] = authObj;
+        arr.push_back(std::move(doc));
+    }
+    return arr;
+}
+
+bool MetadataStore::deleteDevice(const std::string& id, bool cascadeStreams) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (cascadeStreams) {
+        sqlite3_stmt* ds = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM streams WHERE device_id=?;", -1, &ds, nullptr) == SQLITE_OK) {
+            StmtGuard gd{ds};
+            bindText(ds, 1, id);
+            sqlite3_step(ds);
+        }
+    } else {
+        sqlite3_stmt* us = nullptr;
+        if (sqlite3_prepare_v2(m_db,
+                               "UPDATE streams SET device_id='', channel_id='', inherit_device_auth=0 WHERE device_id=?;",
+                               -1, &us, nullptr) == SQLITE_OK) {
+            StmtGuard gu{us};
+            bindText(us, 1, id);
+            sqlite3_step(us);
+        }
+    }
+    sqlite3_stmt* dc = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM device_channels WHERE device_id=?;", -1, &dc, nullptr) == SQLITE_OK) {
+        StmtGuard gdc{dc};
+        bindText(dc, 1, id);
+        sqlite3_step(dc);
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM devices WHERE id=?;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, id);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
+}
+
+bool MetadataStore::replaceDeviceChannels(const std::string& deviceId, const nlohmann::json& channels) {
+    if (!channels.is_array()) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // Keep existing channel IDs by externalId or channelNo so streams FK remains intact
+    std::map<std::string, std::string> existingByExt;
+    {
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(m_db, "SELECT id, external_id, channel_no FROM device_channels WHERE device_id=?;",
+                               -1, &s, nullptr) == SQLITE_OK) {
+            StmtGuard gs{s};
+            bindText(s, 1, deviceId);
+            while (sqlite3_step(s) == SQLITE_ROW) {
+                const std::string cid = colText(s, 0);
+                const std::string ext = colText(s, 1);
+                if (!ext.empty()) existingByExt[ext] = cid;
+                existingByExt["no:" + std::to_string(sqlite3_column_int(s, 2))] = cid;
+            }
+        }
+    }
+    {
+        sqlite3_stmt* del = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM device_channels WHERE device_id=?;", -1, &del, nullptr) == SQLITE_OK) {
+            StmtGuard gd{del};
+            bindText(del, 1, deviceId);
+            sqlite3_step(del);
+        }
+    }
+    for (const auto& ch : channels) {
+        const int chNo = ch.value("channelNo", 1);
+        const std::string ext = ch.value("externalId", std::to_string(chNo));
+        std::string cid = ch.value("id", "");
+        if (cid.empty()) {
+            if (existingByExt.count(ext)) cid = existingByExt[ext];
+            else if (existingByExt.count("no:" + std::to_string(chNo))) cid = existingByExt["no:" + std::to_string(chNo)];
+            else cid = "ch_" + vision_auth::randomHex(6);
+        }
+        sqlite3_stmt* ins = nullptr;
+        if (sqlite3_prepare_v2(
+                m_db,
+                "INSERT INTO device_channels (id, device_id, channel_no, external_id, name, "
+                "status, ptz_supported, profiles_json, extra_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                -1, &ins, nullptr) == SQLITE_OK) {
+            StmtGuard gi{ins};
+            bindText(ins, 1, cid);
+            bindText(ins, 2, deviceId);
+            sqlite3_bind_int(ins, 3, chNo);
+            bindText(ins, 4, ext);
+            bindText(ins, 5, ch.value("name", "通道 " + std::to_string(chNo)));
+            bindText(ins, 6, ch.value("status", "online"));
+            sqlite3_bind_int(ins, 7, ch.value("ptzSupported", false) ? 1 : 0);
+            bindText(ins, 8, ch.value("profiles", nlohmann::json::array()).dump());
+            bindText(ins, 9, ch.value("extra", nlohmann::json::object()).dump());
+            sqlite3_step(ins);
+        }
+    }
+    return true;
+}
+
+nlohmann::json MetadataStore::listDeviceChannels(const std::string& deviceId) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "SELECT id, device_id, channel_no, external_id, name, status, ptz_supported, "
+            "profiles_json, extra_json FROM device_channels WHERE device_id=? ORDER BY channel_no ASC;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return arr;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, deviceId);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const std::string cid = colText(stmt, 0);
+        nlohmann::json linkedStreams = nlohmann::json::array();
+        sqlite3_stmt* ss = nullptr;
+        if (sqlite3_prepare_v2(m_db, "SELECT id, name, stream_profile, status FROM streams WHERE channel_id=?;",
+                               -1, &ss, nullptr) == SQLITE_OK) {
+            StmtGuard gs{ss};
+            bindText(ss, 1, cid);
+            while (sqlite3_step(ss) == SQLITE_ROW) {
+                linkedStreams.push_back({
+                    {"id", colText(ss, 0)},
+                    {"name", colText(ss, 1)},
+                    {"streamProfile", colText(ss, 2)},
+                    {"status", colText(ss, 3)},
+                });
+            }
+        }
+        arr.push_back({
+            {"id", cid},
+            {"deviceId", colText(stmt, 1)},
+            {"channelNo", sqlite3_column_int(stmt, 2)},
+            {"externalId", colText(stmt, 3)},
+            {"name", colText(stmt, 4)},
+            {"status", colText(stmt, 5)},
+            {"ptzSupported", sqlite3_column_int(stmt, 6) != 0},
+            {"profiles", parseJsonOr(colText(stmt, 7), nlohmann::json::array())},
+            {"extra", parseJsonOr(colText(stmt, 8), nlohmann::json::object())},
+            {"streams", std::move(linkedStreams)},
+        });
+    }
+    return arr;
+}
+
+std::optional<nlohmann::json> MetadataStore::findDeviceChannel(const std::string& deviceId,
+                                                               const std::string& channelId) {
+    for (auto& ch : listDeviceChannels(deviceId)) {
+        if (ch.value("id", "") == channelId || ch.value("externalId", "") == channelId) {
+            return ch;
+        }
+    }
+    return std::nullopt;
+}
+
+nlohmann::json MetadataStore::listStreamsByDevice(const std::string& deviceId, bool includeSecrets) {
+    nlohmann::json out = nlohmann::json::array();
+    for (auto& s : listStreams(includeSecrets)) {
+        if (s.value("deviceId", "") == deviceId) out.push_back(std::move(s));
+    }
+    return out;
+}
+
+int MetadataStore::syncDeviceHostToStreams(const std::string& deviceId,
+                                           const std::string& oldHost,
+                                           const std::string& newHost) {
+    if (oldHost.empty() || newHost.empty() || oldHost == newHost) return 0;
+    auto streams = listStreamsByDevice(deviceId, true);
+    int updated = 0;
+    for (const auto& s : streams) {
+        std::string uri = s.value("uri", "");
+        const auto pos = uri.find(oldHost);
+        if (pos != std::string::npos) {
+            uri.replace(pos, oldHost.size(), newHost);
+            if (updateStream(s.value("id", ""), {{"uri", uri}})) {
+                ++updated;
+            }
+        }
+    }
+    return updated;
+}
+
+nlohmann::json MetadataStore::getEffectiveStreamAuth(const nlohmann::json& streamDocWithSecrets) {
+    auto auth = streamDocWithSecrets.value("auth", nlohmann::json::object());
+    if (streamDocWithSecrets.value("inheritDeviceAuth", false)) {
+        const std::string devId = streamDocWithSecrets.value("deviceId", "");
+        if (!devId.empty()) {
+            auto dev = findDevice(devId, true);
+            if (dev) {
+                auto devAuth = dev->value("auth", nlohmann::json::object());
+                if (devAuth.is_object()) {
+                    for (const auto& [k, v] : devAuth.items()) {
+                        if (!auth.contains(k) || (auth[k].is_string() && auth[k].get<std::string>().empty())) {
+                            auth[k] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return auth;
 }
 
 } // namespace vision_cp

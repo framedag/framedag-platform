@@ -24,6 +24,8 @@ std::string randomHex(size_t byteCount);
 std::string randomBase64Url(size_t byteCount);
 
 std::string sha256Hex(std::string_view input);
+std::string md5Hex(std::string_view input);
+std::string sha1Raw(std::string_view input);
 std::string hmacSha256Raw(std::string_view key, std::string_view message);
 bool constantTimeEquals(std::string_view a, std::string_view b);
 

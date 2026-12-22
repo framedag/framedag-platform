@@ -11,7 +11,7 @@ vision-platform/
 ├── proto/                      # gRPC / Protobuf 契约 (VisionWorkerService / VisionControlService)
 ├── libs/
 │   ├── vision_sdk/             # 稳定 C ABI v1 算子插件接口 (vision_register_operators)
-│   ├── vision_auth/            # Ed25519 JWT, scrypt, vis_sk_ API Key, OIDC/JWKS 客户端
+│   ├── vision_auth/            # Ed25519 JWT, scrypt, vis_sk_ API Key, OIDC/JWKS, CredentialVault (AES-256-GCM)
 │   └── vision_core/            # ImageBuffer, FramePacket, DagSpec (Kahn 拓扑排序), PluginLoader, ZipWriter
 ├── plugins/
 │   ├── builtin_cv/             # cv.preprocess, cv.threshold_contour, cv.geometry_measure
@@ -20,10 +20,10 @@ vision-platform/
 │   └── builtin_python_proxy/   # python.sandbox_op (UDS + /dev/shm 零拷贝代理, 超时熔断与自动拉起)
 ├── python_sandbox/             # 独立 Python 算子宿主与 SDK (@operator, edge_defect_py, color_anomaly_py)
 ├── services/
-│   ├── engine_worker/          # 高性能 C++20 DAG 执行引擎 + stream/ (StreamHub / LiveStreamIn / WhepStreamIn / MotionDetector)
-│   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + PolicyEngine 控制面
+│   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (StreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
+│   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
 ├── studio/                     # Vite + React 19 + TypeScript + Tailwind v4 + shadcn/ui + React Flow
-├── tests/                      # GTest/CTest 单元、ORT、Python 沙箱、StreamHub、原生 WHEP、策略引擎与端到端集成测试
+├── tests/                      # GTest/CTest 单元、ORT、Python 沙箱、StreamHub、WHEP、策略引擎、设备发现/ONVIF/ISAPI/GB28181 与集成测试
 └── scripts/                    # setup_deps.sh, start_vision.sh
 ```
 
@@ -44,19 +44,22 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
-包含 7 个测试套件：
+包含 10 个测试套件：
 - `vision_core_and_auth`：scrypt / `vis_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）与 `BenchmarkModel`
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
 - `stream_hub_and_ffmpeg`：FFmpeg 探测、`StreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
 - `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
 - `policy_engine_and_triggers`：跨零点时间窗 / 时区 / 排除日期 / 外部事件锁存与冷却 / 上游级联 / `MotionDetector` 静态与运动检测
-- `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / YOLO & COCO ZIP 导出
+- `device_discovery_and_vault`：`CredentialVault` AES-256-GCM 静态加解密与篡改拒绝 / 回环多协议扫描（SADP / ONVIF WS-Discovery / DHIP / CIDR）与指纹去重
+- `onvif_and_isapi_clients`：Mock 海康 ISAPI HTTP MD5 Digest 与 ONVIF SOAP `WS-UsernameToken` SHA-1 Digest（含探测、通道/Profile、PTZ 与校时/重启）
+- `gb28181_native_sip_and_ps`：内置 `Gb28181SipServer` 全链路（`REGISTER` 401 MD5 Digest / `Catalog` / `DeviceControl` PTZ / `INVITE` / `Gb28181StreamIn` RTP MPEG-PS H.264 解复用与解码 / `BYE`）
+- `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / YOLO & COCO ZIP 导出
 
 ### 3. 启动服务与 Studio
 
 ```bash
-# 启动控制面 (:4000 / gRPC :50081) 与引擎节点 (:50080)
+# 启动控制面 (:4000 / gRPC :50081 / GB28181 UDP :5060) 与引擎节点 (:50080)
 ./scripts/start_vision.sh
 
 # 启动 Web Studio (Vite + /vision-api 同源代理)
@@ -65,11 +68,17 @@ cd studio && npm install && npm run dev
 
 ## 关键特性
 
+- **多协议设备管理与局域网发现**：
+  - **海康 SADP + ISAPI**：`SADPScanner`（UDP `239.255.255.250:37020`）发现设备与未激活状态，`IsapiClient` 实现 RFC 2617 HTTP MD5 Digest 探测、通道同步、PTZ 与运维（校时/重启/测连）。
+  - **ONVIF**：`OnvifClient` 实现 WS-Discovery（UDP `239.255.255.250:3702`）与 SOAP `WS-UsernameToken` SHA-1 Digest 鉴权（自动对齐设备时钟），支持 Profile/RTSP URI 拉取、PTZ 与运维。
+  - **原生 GB/T 28181**：控制面内置纯 C++20 `Gb28181SipServer`（`REGISTER` 401 MD5 Digest、`Keepalive`、`Catalog`、`Alarm`、`INVITE`/`ACK`/`BYE`、8 字节校验和 `DeviceControl` PTZ），Worker 侧 `Gb28181StreamIn` 支持 UDP 与 TCP-Passive (RFC 4571) RTP MPEG-PS 自定义 FFmpeg `AVIOContext` 无阻塞解复用（含无 PSM 场景 Annex-B H.264/HEVC 嗅探）直入 `StreamHub`。
+  - **扩展发现协议**：支持大华 DHIP（UDP `239.255.255.251:37810`）、mDNS（`_rtsp._tcp.local` / `_onvif._tcp.local`）、本地 USB/V4L2（`/dev/video*`）与受控 CIDR 网段探测（上限 `/24` / 254 主机）。
+  - **Device → Channel → Stream 映射与凭据金库**：MAC/SN/GB-ID 指纹去重与 DHCP IP 变更自动同步关联视频流；设备离线级联挂起 `PolicyEngine`（`SUSPENDED_OFFLINE`）；所有设备密码通过 `CredentialVault`（AES-256-GCM）静态加密存储，接口绝不回显明文；实时监控页针对支持 PTZ 的绑定流自动提供快捷云台控制卡片。
 - **多协议视频流管理 (`StreamHub`)**：
   - 对齐 `owt-server` 的 `FrameSource → MediaFrameMulticaster` 架构，实现 1-to-N 零拷贝 `shared_ptr<const ImageBuffer>` 分发、独立订阅者限频队列、`pre_roll_sec` 预录缓冲与 `on_demand` 空闲自动释放。
   - **FFmpeg `LiveStreamIn`**：支持 RTSP、RTMP、HTTP-FLV、HLS、SRT、MJPEG、V4L2、本地文件与 `test_pattern` 合成测试流，内置超时中断（`TimeoutHandler`）、指数退避重连与首帧探测。
   - **原生 C++20 `WhepStreamIn`**：基于 `libnice` + OpenSSL memory-BIO DTLS-SRTP + `libsrtp2` + RFC 6184 H.264 / RFC 7741 VP8 解包 + RTCP PLI，零 `libwebrtc` 重依赖。
-  - **推流/网关钩子**：支持 `POST /v1/streams/ingest-hook` 对接推流服务或 GB28181 网关；列表/日志中所有凭据自动脱敏为 `***`。
+  - **推流/网关钩子**：支持 `POST /v1/streams/ingest-hook` 对接推流服务或外部 GB28181 网关；列表/日志中所有凭据自动脱敏为 `***`。
   - **裸流 WS 预览**：通过 `WS /v1/ws/streams/:id/preview` 在挂载算法前即可实时预览与探测。
 - **算法生效策略引擎 (`PolicyEngine`)**：
   - 支持 **7×24 跨零点时间窗**（时区 + `exclude_dates` 节假日排除）、**Webhook/PLC 外部事件**（`POST /v1/triggers/fire`，支持 `hold_sec`/`cooldown_sec`/`pre_roll_sec`）、**Worker 轻量运动侦测预触发**（`MotionDetector`）及 **跨流视觉事件级联**。
@@ -87,5 +96,8 @@ cd studio && npm install && npm run dev
 | `VISION_ADMIN_USER` | 初始管理员用户名 | `admin` |
 | `VISION_ADMIN_PASSWORD` | 初始管理员密码 | `vision-admin-change-me` |
 | `VISION_DATA_DIR` | SQLite DB、密钥、模型、快照与难例目录 | `./vision_data` |
+| `VISION_CREDENTIAL_KEY` | 可选 `CredentialVault` AES-256-GCM 主密钥（默认自动生成 `<dataDir>/device_master.key`） | — |
 | `VISION_OIDC_ISSUER` | 可选 OIDC Issuer URL | — |
 | `VISION_OIDC_CLIENT_ID` | 可选 OIDC Client ID | — |
+
+GB/T 28181 SIP 参数可通过控制面 CLI 覆盖：`--gb28181-disable`、`--gb28181-host`、`--gb28181-port`、`--gb28181-sip-id`、`--gb28181-realm`、`--gb28181-password`、`--gb28181-auto-adopt`。

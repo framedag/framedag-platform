@@ -86,6 +86,14 @@ public:
     void setStatusCallback(StatusCallback cb);
 
     bool startStream(const StreamConfig& cfg, std::string& errorOut);
+    bool openGb28181Receiver(const std::string& streamId,
+                             const std::string& bindIp,
+                             uint16_t preferredPort,
+                             uint32_t ssrc,
+                             bool useTcp,
+                             std::string& listenIpOut,
+                             uint16_t& listenPortOut,
+                             std::string& errorOut);
     void stopStream(const std::string& streamId);
     bool hasStream(const std::string& streamId) const;
     bool isStreamRunning(const std::string& streamId) const;

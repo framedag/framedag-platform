@@ -12,6 +12,10 @@
 #include <nlohmann/json.hpp>
 #include <onnxruntime_cxx_api.h>
 
+#include "device/DeviceScannerHub.h"
+#include "device/IsapiClient.h"
+#include "device/OnvifClient.h"
+
 namespace vision_engine {
 
 namespace {
@@ -695,6 +699,239 @@ grpc::Status WorkerService::SetDeploymentActivation(
     exec->setActivation(protoToActivation(*request));
     response->set_ok(true);
     response->set_message("activation_updated");
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::ScanDevices(
+    grpc::ServerContext* context,
+    const vision::worker::ScanDevicesRequest* request,
+    grpc::ServerWriter<vision::common::DiscoveredDevice>* writer)
+{
+    vision_device::DeviceScanOptions opts;
+    opts.protocols.clear();
+    for (const auto& p : request->protocols()) {
+        opts.protocols.push_back(p);
+    }
+    opts.cidr = request->cidr();
+    opts.timeoutMs = request->timeout_ms() > 0 ? request->timeout_ms() : 2500;
+    if (!request->extra_json().empty()) {
+        auto ej = json::parse(request->extra_json(), nullptr, false);
+        if (!ej.is_discarded() && ej.is_object()) {
+            opts.targetIpOverride = ej.value("target_ip_override", "");
+            opts.sadpPortOverride = ej.value("sadp_port_override", 0);
+            opts.onvifPortOverride = ej.value("onvif_port_override", 0);
+            opts.dhipPortOverride = ej.value("dhip_port_override", 0);
+            opts.mdnsPortOverride = ej.value("mdns_port_override", 0);
+            opts.loopbackOnly = ej.value("loopback_only", false);
+        }
+    }
+
+    std::mutex wMutex;
+    vision_device::DeviceScannerHub::scan(
+        opts, [&](const vision_device::DiscoveredDeviceInfo& d) {
+            if (context->IsCancelled()) return;
+            vision::common::DiscoveredDevice out;
+            out.set_protocol(d.protocol);
+            out.set_vendor(d.vendor);
+            out.set_model(d.model);
+            out.set_serial_number(d.serialNumber);
+            out.set_mac_address(d.macAddress);
+            out.set_host(d.host);
+            out.set_port(d.port);
+            out.set_rtsp_port(d.rtspPort);
+            out.set_xaddr(d.xaddr);
+            out.set_endpoint_uuid(d.endpointUuid);
+            out.set_firmware_version(d.firmwareVersion);
+            out.set_activated(d.activated);
+            out.set_channel_count(d.channelCount);
+            out.set_extra_json(d.extra.dump());
+            std::lock_guard<std::mutex> lock(wMutex);
+            writer->Write(out);
+        });
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::ProbeDevice(
+    grpc::ServerContext*,
+    const vision::worker::ProbeDeviceRequest* request,
+    vision::worker::ProbeDeviceReply* response)
+{
+    json auth = json::object();
+    if (!request->auth_json().empty()) {
+        auto parsed = json::parse(request->auth_json(), nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object()) auth = parsed;
+    }
+    const int timeoutMs = request->timeout_ms() > 0 ? request->timeout_ms() : 4000;
+    vision_device::DeviceProbeResult pr;
+
+    if (request->protocol() == "hik_sadp") {
+        pr = vision_device::IsapiClient::probeDevice(
+            request->host(), request->port() > 0 ? request->port() : 80,
+            request->rtsp_port() > 0 ? request->rtsp_port() : 554, auth, timeoutMs);
+    } else if (request->protocol() == "onvif") {
+        const std::string target = !request->xaddr().empty() ? request->xaddr() : request->host();
+        pr = vision_device::OnvifClient::probeDevice(
+            target, request->port() > 0 ? request->port() : 80, auth, timeoutMs);
+    } else if (request->protocol() == "dahua_dhip") {
+        pr.ok = true;
+        pr.vendor = "Dahua";
+        pr.model = "Dahua IPC/NVR";
+        pr.capabilities = {{"rtsp", true}, {"ptz", false}};
+        vision_device::DeviceChannelInfo ch;
+        ch.channelNo = 1;
+        ch.externalId = "1";
+        ch.name = "通道 1";
+        ch.status = "online";
+        const int rtspPort = request->rtsp_port() > 0 ? request->rtsp_port() : 554;
+        ch.profiles = json::array({
+            {{"profile", "main"}, {"token", "1_0"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25},
+             {"uri", "rtsp://" + request->host() + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0"}},
+            {{"profile", "sub"}, {"token", "1_1"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15},
+             {"uri", "rtsp://" + request->host() + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=1"}},
+        });
+        pr.channels.push_back(std::move(ch));
+    } else if (request->protocol() == "v4l2") {
+        pr.ok = true;
+        pr.vendor = "V4L2";
+        pr.model = request->host();
+        pr.capabilities = {{"v4l2", true}};
+        vision_device::DeviceChannelInfo ch;
+        ch.channelNo = 1;
+        ch.externalId = request->host();
+        ch.name = request->host();
+        ch.status = "online";
+        ch.profiles = json::array({
+            {{"profile", "main"}, {"token", "v4l2"}, {"codec", "raw"}, {"width", 640}, {"height", 480}, {"fps", 30},
+             {"uri", request->host()}},
+        });
+        pr.channels.push_back(std::move(ch));
+    } else {
+        // Generic RTSP / mDNS / CIDR / manual fallback
+        pr.ok = true;
+        pr.vendor = "Generic";
+        pr.model = "IP Camera";
+        pr.capabilities = {{"rtsp", true}};
+        vision_device::DeviceChannelInfo ch;
+        ch.channelNo = 1;
+        ch.externalId = "1";
+        ch.name = "通道 1";
+        ch.status = "online";
+        const int rtspPort = request->rtsp_port() > 0 ? request->rtsp_port() : 554;
+        ch.profiles = json::array({
+            {{"profile", "main"}, {"token", "main"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25},
+             {"uri", "rtsp://" + request->host() + ":" + std::to_string(rtspPort) + "/stream1"}},
+        });
+        pr.channels.push_back(std::move(ch));
+    }
+
+    response->set_ok(pr.ok);
+    response->set_error(pr.error);
+    response->set_vendor(pr.vendor);
+    response->set_model(pr.model);
+    response->set_serial_number(pr.serialNumber);
+    response->set_mac_address(pr.macAddress);
+    response->set_firmware_version(pr.firmwareVersion);
+    response->set_capabilities_json(pr.capabilities.dump());
+    for (const auto& ch : pr.channels) {
+        auto* out = response->add_channels();
+        out->set_channel_no(ch.channelNo);
+        out->set_external_id(ch.externalId);
+        out->set_name(ch.name);
+        out->set_status(ch.status);
+        out->set_ptz_supported(ch.ptzSupported);
+        out->set_profiles_json(ch.profiles.dump());
+        out->set_extra_json(ch.extra.dump());
+    }
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::ControlDevicePtz(
+    grpc::ServerContext*,
+    const vision::worker::PtzControlRequest* request,
+    vision::common::StatusReply* response)
+{
+    vision_device::PtzCommand cmd;
+    cmd.protocol = request->protocol();
+    cmd.host = request->host();
+    cmd.port = request->port() > 0 ? request->port() : 80;
+    cmd.xaddr = request->xaddr();
+    cmd.channelExternalId = request->channel_external_id();
+    cmd.channelNo = request->channel_no() > 0 ? request->channel_no() : 1;
+    cmd.action = request->action();
+    cmd.speed = request->speed() > 0.0 ? request->speed() : 0.5;
+    cmd.presetId = request->preset_id() > 0 ? request->preset_id() : 1;
+    if (!request->auth_json().empty()) {
+        auto parsed = json::parse(request->auth_json(), nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object()) cmd.auth = parsed;
+    }
+
+    std::string msg;
+    bool ok = false;
+    if (cmd.protocol == "hik_sadp") {
+        ok = vision_device::IsapiClient::controlPtz(cmd, msg);
+    } else if (cmd.protocol == "onvif") {
+        ok = vision_device::OnvifClient::controlPtz(cmd, msg);
+    } else {
+        msg = "PTZ not handled by worker for protocol: " + cmd.protocol;
+    }
+    response->set_ok(ok);
+    response->set_message(msg);
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::DeviceMaintenance(
+    grpc::ServerContext*,
+    const vision::worker::DeviceMaintenanceRequest* request,
+    vision::common::StatusReply* response)
+{
+    vision_device::MaintenanceRequest req;
+    req.protocol = request->protocol();
+    req.host = request->host();
+    req.port = request->port() > 0 ? request->port() : 80;
+    req.xaddr = request->xaddr();
+    req.action = request->action();
+    if (!request->auth_json().empty()) {
+        auto parsed = json::parse(request->auth_json(), nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object()) req.auth = parsed;
+    }
+
+    std::string msg;
+    bool ok = false;
+    if (req.protocol == "hik_sadp") {
+        ok = vision_device::IsapiClient::maintenance(req, msg);
+    } else if (req.protocol == "onvif") {
+        ok = vision_device::OnvifClient::maintenance(req, msg);
+    } else {
+        ok = true;
+        msg = "maintenance_not_required";
+    }
+    response->set_ok(ok);
+    response->set_message(msg);
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::OpenGb28181Receiver(
+    grpc::ServerContext*,
+    const vision::worker::Gb28181ReceiverRequest* request,
+    vision::worker::Gb28181ReceiverReply* response)
+{
+    std::string listenIp;
+    uint16_t listenPort = 0;
+    std::string err;
+    const bool ok = m_streamHub.openGb28181Receiver(
+        request->stream_id(),
+        request->bind_ip().empty() ? m_config.grpcIp : request->bind_ip(),
+        static_cast<uint16_t>(request->preferred_port()),
+        request->ssrc(),
+        request->use_tcp(),
+        listenIp,
+        listenPort,
+        err);
+    response->set_ok(ok);
+    response->set_error(err);
+    response->set_listen_ip(listenIp);
+    response->set_listen_port(static_cast<int32_t>(listenPort));
+    response->set_ssrc(request->ssrc());
     return grpc::Status::OK;
 }
 

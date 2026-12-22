@@ -5,6 +5,7 @@ find_package(Boost REQUIRED COMPONENTS system)
 
 add_library(vision_auth STATIC
   Crypto.cpp
+  CredentialVault.cpp
   Jwt.cpp
   JwksClient.cpp
 )

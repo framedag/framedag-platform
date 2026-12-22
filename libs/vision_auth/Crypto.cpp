@@ -173,6 +173,26 @@ std::string sha256Hex(std::string_view input)
     return bytesToHex(digest, SHA256_DIGEST_LENGTH);
 }
 
+std::string md5Hex(std::string_view input)
+{
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    if (EVP_Digest(input.data(), input.size(), digest, &len, EVP_md5(), nullptr) != 1) {
+        return "";
+    }
+    return bytesToHex(digest, len);
+}
+
+std::string sha1Raw(std::string_view input)
+{
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    if (EVP_Digest(input.data(), input.size(), digest, &len, EVP_sha1(), nullptr) != 1) {
+        return "";
+    }
+    return std::string(reinterpret_cast<const char*>(digest), len);
+}
+
 std::string hmacSha256Raw(std::string_view key, std::string_view message)
 {
     unsigned char digest[EVP_MAX_MD_SIZE];

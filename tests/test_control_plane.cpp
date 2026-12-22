@@ -311,6 +311,87 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     ASSERT_EQ(trgHist.status, 200);
     EXPECT_GE(nlohmann::json::parse(trgHist.body)["triggers"].size(), 1u);
 
+    // 10. Device Management CRUD + GB28181 info + Channel->Stream linkage + IP sync cascade
+    auto gbInfo = httpCall(httpPort, http::verb::get, "/v1/devices/gb28181/info", "", token);
+    ASSERT_EQ(gbInfo.status, 200) << gbInfo.body;
+    EXPECT_TRUE(nlohmann::json::parse(gbInfo.body).contains("sipId"));
+
+    auto devList = httpCall(httpPort, http::verb::get, "/v1/devices", "", token);
+    ASSERT_EQ(devList.status, 200);
+    EXPECT_GE(nlohmann::json::parse(devList.body)["devices"].size(), 2u);
+
+    // Create a Hikvision device with encrypted credentials
+    auto devCreate = httpCall(
+        httpPort, http::verb::post, "/v1/devices",
+        nlohmann::json({{"id", "dev-test-hik"},
+                        {"name", "Test Hik Cam"},
+                        {"protocol", "hik_sadp"},
+                        {"vendor", "Hikvision"},
+                        {"macAddress", "AA:11:22:33:44:55"},
+                        {"serialNumber", "HIK-TEST-99"},
+                        {"host", "192.168.10.20"},
+                        {"port", 80},
+                        {"rtspPort", 554},
+                        {"auth", {{"username", "admin"}, {"password", "hiksecret99"}}}})
+            .dump(),
+        token);
+    ASSERT_EQ(devCreate.status, 201) << devCreate.body;
+    auto devJson = nlohmann::json::parse(devCreate.body);
+    EXPECT_EQ(devJson.value("hasAuth", false), true);
+    EXPECT_FALSE(devJson.contains("auth")); // never leak password
+    ASSERT_GE(devJson["channels"].size(), 1u);
+    const std::string chId = devJson["channels"][0].value("id", "");
+
+    // Create stream from channel
+    auto chStreamRes = httpCall(
+        httpPort, http::verb::post,
+        "/v1/devices/dev-test-hik/channels/" + chId + "/create-stream",
+        nlohmann::json({{"profile", "sub"}}).dump(), token);
+    ASSERT_EQ(chStreamRes.status, 201) << chStreamRes.body;
+    auto chStream = nlohmann::json::parse(chStreamRes.body);
+    EXPECT_EQ(chStream.value("deviceId", ""), "dev-test-hik");
+    EXPECT_EQ(chStream.value("streamProfile", ""), "sub");
+    EXPECT_EQ(chStream.value("uri", ""), "rtsp://192.168.10.20:554/Streaming/Channels/102");
+    const std::string linkedSid = chStream.value("id", "");
+
+    // Update device IP -> verify linked stream URI updates automatically
+    auto devUpdate = httpCall(
+        httpPort, http::verb::put, "/v1/devices/dev-test-hik",
+        nlohmann::json({{"host", "192.168.10.88"}}).dump(), token);
+    ASSERT_EQ(devUpdate.status, 200) << devUpdate.body;
+    EXPECT_EQ(nlohmann::json::parse(devUpdate.body).value("syncedStreams", 0), 1);
+
+    auto strAfter = httpCall(httpPort, http::verb::get, "/v1/streams/" + linkedSid, "", token);
+    ASSERT_EQ(strAfter.status, 200);
+    EXPECT_EQ(nlohmann::json::parse(strAfter.body).value("uri", ""),
+              "rtsp://192.168.10.88:554/Streaming/Channels/102");
+
+    // Batch adopt deduplicates existing device by MAC
+    auto adoptRes = httpCall(
+        httpPort, http::verb::post, "/v1/devices/batch-adopt",
+        nlohmann::json({{"devices", nlohmann::json::array({{
+                            {"protocol", "hik_sadp"},
+                            {"macAddress", "aa-11-22-33-44-55"},
+                            {"host", "192.168.10.88"},
+                            {"port", 80},
+                        }})},
+                        {"createMainStream", false}})
+            .dump(),
+        token);
+    ASSERT_EQ(adoptRes.status, 200) << adoptRes.body;
+    EXPECT_EQ(nlohmann::json::parse(adoptRes.body)["adopted"][0].value("id", ""), "dev-test-hik");
+
+    // Protected delete blocked when deployment running on linked device stream
+    auto delBlocked = httpCall(httpPort, http::verb::delete_,
+                               "/v1/devices/dev-hik-conveyor-01", "", token);
+    EXPECT_EQ(delBlocked.status, 409);
+
+    // Cascade delete cleans device and linked stream
+    auto delOk = httpCall(httpPort, http::verb::delete_,
+                          "/v1/devices/dev-test-hik?cascadeStreams=true", "", token);
+    ASSERT_EQ(delOk.status, 200) << delOk.body;
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/streams/" + linkedSid, "", token).status, 404);
+
     // Cleanup
     httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/stop", "{}", token);
     wsvc.shutdown();

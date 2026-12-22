@@ -4,6 +4,7 @@ import {
   CalendarClock,
   Eye,
   GitBranch,
+  HardDrive,
   LayoutDashboard,
   LogOut,
   Moon,
@@ -17,6 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { useAuth } from '@/lib/auth-context'
 import { DashboardPage } from '@/pages/DashboardPage'
+import { DevicesPage } from '@/pages/DevicesPage'
 import { EventsAndDataPage } from '@/pages/EventsAndDataPage'
 import { LiveMonitorPage } from '@/pages/LiveMonitorPage'
 import { LoginPage } from '@/pages/LoginPage'
@@ -28,6 +30,7 @@ import { StreamsPage } from '@/pages/StreamsPage'
 
 const NAV_ITEMS = [
   { id: 'overview', label: '概览', icon: LayoutDashboard },
+  { id: 'devices', label: '设备管理', icon: HardDrive },
   { id: 'streams', label: '视频流管理', icon: Radio },
   { id: 'policies', label: '生效策略', icon: CalendarClock },
   { id: 'studio', label: '流程编排', icon: GitBranch },
@@ -41,6 +44,7 @@ export function App() {
   const { user, loading, logout } = useAuth()
   const [tab, setTab] = useState('overview')
   const [monitorDepId, setMonitorDepId] = useState<string | undefined>(undefined)
+  const [streamsFilterDeviceId, setStreamsFilterDeviceId] = useState<string | undefined>(undefined)
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
 
   useEffect(() => {
@@ -69,6 +73,11 @@ export function App() {
     setTab('monitor')
   }
 
+  const openStreamsForDevice = (deviceId: string) => {
+    setStreamsFilterDeviceId(deviceId)
+    setTab('streams')
+  }
+
   return (
     <div className="min-h-screen flex bg-background text-foreground">
       <aside className="w-56 shrink-0 border-r bg-card flex flex-col">
@@ -90,7 +99,10 @@ export function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  if (item.id === 'streams') setStreamsFilterDeviceId(undefined)
+                  setTab(item.id)
+                }}
                 className={`w-full flex items-center gap-2.5 rounded-md px-3 py-2 text-sm transition-colors ${
                   active
                     ? 'bg-accent text-accent-foreground font-medium'
@@ -132,8 +144,15 @@ export function App() {
           {tab === 'overview' && (
             <DashboardPage onOpenMonitor={openMonitor} onNavigate={setTab} />
           )}
+          {tab === 'devices' && (
+            <DevicesPage onOpenStreamsForDevice={openStreamsForDevice} />
+          )}
           {tab === 'streams' && (
-            <StreamsPage onNavigate={setTab} onOpenMonitor={openMonitor} />
+            <StreamsPage
+              initialDeviceId={streamsFilterDeviceId}
+              onNavigate={setTab}
+              onOpenMonitor={openMonitor}
+            />
           )}
           {tab === 'policies' && <PoliciesPage />}
           {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}

@@ -1,5 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Ban, Eraser, Play, Save, Send, ShieldCheck, Square, Wifi, WifiOff, Zap } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Ban,
+  Eraser,
+  Move,
+  Play,
+  Save,
+  Send,
+  ShieldCheck,
+  Square,
+  Wifi,
+  WifiOff,
+  Zap,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -15,14 +33,16 @@ import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
 import {
   buildOverlayWsUrl,
+  controlDevicePtz,
   fetchDeployments,
+  fetchStreams,
   fireTrigger,
   patchDeploymentNode,
   setDeploymentOverride,
   startDeployment,
   stopDeployment,
 } from '@/lib/api'
-import type { DeploymentInfo, OverlayFrameMessage } from '@/lib/types'
+import type { DeploymentInfo, OverlayFrameMessage, StreamInfo } from '@/lib/types'
 
 interface Props {
   initialDeploymentId?: string
@@ -30,18 +50,25 @@ interface Props {
 
 export function LiveMonitorPage({ initialDeploymentId }: Props) {
   const [deployments, setDeployments] = useState<DeploymentInfo[]>([])
+  const [streams, setStreams] = useState<StreamInfo[]>([])
   const [selectedId, setSelectedId] = useState<string>(initialDeploymentId ?? '')
   const [connected, setConnected] = useState(false)
   const [frame, setFrame] = useState<OverlayFrameMessage | null>(null)
   const [drawMode, setDrawMode] = useState(false)
   const [roiPoints, setRoiPoints] = useState<[number, number][]>([])
+  const [ptzOpen, setPtzOpen] = useState(true)
+  const [ptzBusy, setPtzBusy] = useState(false)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
 
   const loadDeps = useCallback(async () => {
     try {
-      const list = await fetchDeployments()
+      const [list, sList] = await Promise.all([
+        fetchDeployments(),
+        fetchStreams().catch(() => [] as StreamInfo[]),
+      ])
       setDeployments(list)
+      setStreams(sList)
       if (!selectedId && list.length > 0) {
         setSelectedId(initialDeploymentId || list[0].id)
       }
@@ -59,6 +86,24 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
   }, [initialDeploymentId])
 
   const selectedDep = deployments.find((d) => d.id === selectedId)
+  const boundStream = selectedDep?.streamId
+    ? streams.find((s) => s.id === selectedDep.streamId)
+    : undefined
+
+  const handlePtz = async (
+    action: 'up' | 'down' | 'left' | 'right' | 'zoom_in' | 'zoom_out' | 'stop',
+  ) => {
+    if (!boundStream?.deviceId) return
+    setPtzBusy(true)
+    try {
+      const res = await controlDevicePtz(boundStream.deviceId, { action, speed: 4 })
+      if (!res.ok) toast.error(res.message || 'PTZ 指令失败')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'PTZ 控制失败')
+    } finally {
+      setPtzBusy(false)
+    }
+  }
 
   // Connect WebSocket for live overlay frames
   useEffect(() => {
@@ -440,6 +485,65 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                   发送测试触发 (plc_trigger)
                 </Button>
               </CardContent>
+            </Card>
+          )}
+
+          {boundStream?.ptzSupported && boundStream?.deviceId && (
+            <Card>
+              <CardHeader className="pb-2">
+                <div className="flex items-center justify-between gap-2">
+                  <CardTitle className="text-sm flex items-center gap-1.5">
+                    <Move className="h-4 w-4" />
+                    云台 PTZ 快捷控制
+                  </CardTitle>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => setPtzOpen((v) => !v)}
+                  >
+                    {ptzOpen ? '收起' : '展开'}
+                  </Button>
+                </div>
+                <CardDescription className="text-[11px] font-mono truncate">
+                  {boundStream.deviceName || boundStream.deviceId}
+                </CardDescription>
+              </CardHeader>
+              {ptzOpen && (
+                <CardContent className="space-y-2.5">
+                  <div className="grid grid-cols-3 gap-1.5 w-32 mx-auto">
+                    <div />
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('up')} title="上">
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </Button>
+                    <div />
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('left')} title="左">
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button variant="secondary" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('stop')} title="停止">
+                      <Square className="h-3 w-3" />
+                    </Button>
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('right')} title="右">
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
+                    <div />
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('down')} title="下">
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </Button>
+                    <div />
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Button variant="outline" size="sm" className="h-7 text-[11px] flex-1" disabled={ptzBusy} onClick={() => void handlePtz('zoom_in')}>
+                      <ZoomIn className="h-3 w-3 mr-1" />
+                      放大
+                    </Button>
+                    <Button variant="outline" size="sm" className="h-7 text-[11px] flex-1" disabled={ptzBusy} onClick={() => void handlePtz('zoom_out')}>
+                      <ZoomOut className="h-3 w-3 mr-1" />
+                      缩小
+                    </Button>
+                  </div>
+                </CardContent>
+              )}
             </Card>
           )}
 

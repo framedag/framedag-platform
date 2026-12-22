@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ControlPlaneConfig.h"
+#include "Gb28181SipServer.h"
 #include "JwksClient.h"
 #include "Jwt.h"
 #include "MetadataStore.h"
@@ -49,6 +50,7 @@ public:
     uint16_t boundGrpcPort() const { return m_boundGrpcPort; }
     MetadataStore& store() { return m_store; }
     PolicyEngine& policyEngine() { return m_policyEngine; }
+    Gb28181SipServer* gb28181Server() { return m_gbServer.get(); }
 
 private:
     class GrpcControlImpl final : public vision::worker::VisionControlService::Service {
@@ -80,6 +82,10 @@ private:
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,
                                vision::worker::StreamConfigRequest* out);
+    bool startStreamInternal(const nlohmann::json& streamWithSecrets, std::string& errorOut);
+    bool stopStreamInternal(const std::string& streamId, std::string& errorOut);
+    nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);
+    void handleDeviceOfflineCascade(const std::string& deviceId, const std::string& reason);
     void handleConnection(boost::asio::ip::tcp::socket socket);
     void handleWsOverlay(boost::asio::ip::tcp::socket socket,
                          const std::string& deploymentId,
@@ -106,6 +112,7 @@ private:
     ControlPlaneConfig m_cfg;
     MetadataStore m_store;
     PolicyEngine m_policyEngine;
+    std::unique_ptr<Gb28181SipServer> m_gbServer;
     vision_auth::Ed25519KeyPair m_jwtKey;
     std::unique_ptr<vision_auth::JwksClient> m_oidcJwks;
 
@@ -123,6 +130,12 @@ private:
     std::mutex m_stubMutex;
     std::unordered_map<std::string, std::shared_ptr<vision::worker::VisionWorkerService::Stub>>
         m_workerStubs;
+
+    std::mutex m_gbMutex;
+    std::unordered_map<std::string, std::string> m_streamGbCallIds; // streamId -> callId
+
+    std::mutex m_scanMutex;
+    std::unordered_map<std::string, nlohmann::json> m_scanSessions; // scanId -> session json
 
     std::atomic<uint64_t> m_httpRequestsTotal{0};
     std::atomic<uint64_t> m_eventsReceivedTotal{0};
