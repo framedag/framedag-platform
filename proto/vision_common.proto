@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package vision.common;
+
+message Empty {}
+
+message StatusReply {
+  bool ok = 1;
+  string message = 2;
+}
+
+message OperatorPort {
+  string name = 1;
+  string type = 2; // "frame", "detections", "events", "any"
+}
+
+message OperatorDescriptor {
+  string type_id = 1;
+  string display_name = 2;
+  string category = 3; // source | preprocess | cv_classic | ai_infer | postprocess | logic | sink
+  string runtime = 4;  // cpp | python
+  string description = 5;
+  string config_json_schema = 6;
+  repeated OperatorPort input_ports = 7;
+  repeated OperatorPort output_ports = 8;
+}
+
+message Detection {
+  string id = 1;
+  int32 class_id = 2;
+  string label = 3;
+  float score = 4;
+  float x1 = 5;
+  float y1 = 6;
+  float x2 = 7;
+  float y2 = 8;
+  int64 track_id = 9;
+}
+
+message Measurement {
+  string name = 1;
+  double value = 2;
+  string unit = 3;
+  bool pass = 4;
+  double min_tol = 5;
+  double max_tol = 6;
+}
+
+message NodeDebugOutput {
+  string node_id = 1;
+  string node_type = 2;
+  int64 duration_us = 3;
+  bytes preview_jpeg = 4;
+  string annotations_json = 5;
+  string error = 6;
+}
+
+message VisionEvent {
+  string id = 1;
+  string deployment_id = 2;
+  string pipeline_id = 3;
+  string worker_id = 4;
+  string kind = 5; // zone_intrusion | tripwire | ng_judgement | defect | custom
+  string severity = 6; // info | warning | critical
+  string label = 7;
+  float confidence = 8;
+  string payload_json = 9;
+  bytes snapshot_jpeg = 10;
+  int64 timestamp_ms = 11;
+  bool is_hard_example = 12;
+  int32 image_width = 13;
+  int32 image_height = 14;
+}

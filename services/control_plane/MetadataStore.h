@@ -1,0 +1,177 @@
+// Copyright (C) <2026> VisionFlow Platform
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef VISION_CONTROL_PLANE_METADATA_STORE_H_
+#define VISION_CONTROL_PLANE_METADATA_STORE_H_
+
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+struct sqlite3;
+
+namespace vision_cp {
+
+struct AdminUserRecord {
+    std::string id;
+    std::string username;
+    std::string passwordHash;
+    std::string role;
+    int64_t createdAt = 0;
+};
+
+struct RefreshSessionRecord {
+    std::string id;
+    std::string userId;
+    std::string tokenHash;
+    std::string familyId;
+    bool revoked = false;
+    int64_t expiresAt = 0;
+    int64_t createdAt = 0;
+};
+
+struct ApiKeyRecord {
+    std::string id;
+    std::string name;
+    std::string prefix;
+    std::string secretHash;
+    std::vector<std::string> scopes;
+    int64_t expiresAt = 0; // 0 = never
+    bool revoked = false;
+    int64_t lastUsedAt = 0;
+    std::string createdBy;
+    int64_t createdAt = 0;
+};
+
+struct WorkerRecord {
+    std::string id;
+    std::string host;
+    uint32_t grpcPort = 0;
+    uint32_t cpuCores = 0;
+    uint64_t memoryTotalMb = 0;
+    std::string gpuInfo;
+    nlohmann::json backends = nlohmann::json::array();
+    nlohmann::json operators = nlohmann::json::array();
+    double cpuLoad = 0.0;
+    int activeDeployments = 0;
+    double totalFps = 0.0;
+    int64_t uptimeSec = 0;
+    std::string status = "online";
+    int64_t lastSeenMs = 0;
+};
+
+class MetadataStore {
+public:
+    explicit MetadataStore(std::string dbPath);
+    ~MetadataStore();
+
+    MetadataStore(const MetadataStore&) = delete;
+    MetadataStore& operator=(const MetadataStore&) = delete;
+
+    bool init(const std::string& seedAdminUser,
+              const std::string& seedAdminPassword,
+              std::string& errorOut);
+
+    // Auth users & refresh sessions
+    std::optional<AdminUserRecord> findUserByUsername(const std::string& username);
+    std::optional<AdminUserRecord> findUserById(const std::string& id);
+    bool upsertUser(const std::string& id,
+                    const std::string& username,
+                    const std::string& passwordHash,
+                    const std::string& role);
+
+    bool insertRefreshSession(const RefreshSessionRecord& rec);
+    std::optional<RefreshSessionRecord> findRefreshSessionByHash(const std::string& tokenHash);
+    bool revokeRefreshSession(const std::string& id);
+    bool revokeRefreshFamily(const std::string& familyId);
+
+    // API Keys
+    bool insertApiKey(const ApiKeyRecord& rec);
+    std::optional<ApiKeyRecord> findApiKeyById(const std::string& id);
+    std::vector<ApiKeyRecord> listApiKeys();
+    bool touchApiKeyLastUsed(const std::string& id, int64_t ts);
+    bool revokeApiKey(const std::string& id);
+
+    // Audit logs
+    bool appendAuditLog(const std::string& actor,
+                        const std::string& actorType,
+                        const std::string& action,
+                        const std::string& resource,
+                        const std::string& result,
+                        const std::string& detail = "");
+    nlohmann::json listAuditLogs(int limit = 100);
+
+    // Workers
+    bool upsertWorker(const WorkerRecord& w);
+    bool updateWorkerHeartbeat(const std::string& workerId,
+                               double cpuLoad,
+                               int activeDeployments,
+                               double totalFps,
+                               int64_t uptimeSec,
+                               int64_t nowMs);
+    std::vector<WorkerRecord> listWorkers();
+    std::optional<WorkerRecord> findWorker(const std::string& workerId);
+    std::optional<WorkerRecord> pickActiveWorker();
+
+    // Models & Benchmarks
+    bool insertModel(const nlohmann::json& m);
+    std::optional<nlohmann::json> findModel(const std::string& id);
+    nlohmann::json listModels();
+    bool deleteModel(const std::string& id);
+    bool insertModelBenchmark(const nlohmann::json& b);
+    nlohmann::json listModelBenchmarks(const std::string& modelId);
+
+    // Pipelines & Versions
+    bool insertPipeline(const nlohmann::json& p, const std::string& note = "initial");
+    bool updatePipeline(const std::string& id,
+                        const std::string& name,
+                        const std::string& description,
+                        const std::string& dagJson,
+                        const std::string& note = "update");
+    std::optional<nlohmann::json> findPipeline(const std::string& id);
+    nlohmann::json listPipelines();
+    bool deletePipeline(const std::string& id);
+
+    // Deployments
+    bool insertDeployment(const nlohmann::json& d);
+    bool updateDeploymentStatus(const std::string& id, const std::string& status);
+    bool updateDeploymentDag(const std::string& id, const std::string& dagJson);
+    std::optional<nlohmann::json> findDeployment(const std::string& id);
+    nlohmann::json listDeployments();
+    bool deleteDeployment(const std::string& id);
+
+    // Events
+    bool insertEvent(const nlohmann::json& ev);
+    std::optional<nlohmann::json> findEvent(const std::string& id);
+    nlohmann::json listEvents(const std::string& deploymentId = "",
+                              const std::string& kind = "",
+                              int limit = 100);
+    bool updateEventFeedback(const std::string& id,
+                             const std::string& feedback,
+                             bool markHardExample);
+
+    // Hard Examples
+    bool insertHardExample(const nlohmann::json& ex);
+    std::optional<nlohmann::json> findHardExample(const std::string& id);
+    nlohmann::json listHardExamples(const std::string& status = "", int limit = 200);
+    bool updateHardExampleStatus(const std::string& id, const std::string& status);
+
+    // Summary counters
+    nlohmann::json getStats();
+
+private:
+    bool execSql(const char* sql, std::string& errorOut);
+    void seedDemoPipelinesIfEmpty();
+
+    std::string m_dbPath;
+    sqlite3* m_db = nullptr;
+    mutable std::mutex m_mutex;
+};
+
+} // namespace vision_cp
+
+#endif // VISION_CONTROL_PLANE_METADATA_STORE_H_

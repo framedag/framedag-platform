@@ -1,0 +1,123 @@
+syntax = "proto3";
+
+package vision.worker;
+
+import "vision_common.proto";
+
+message WorkerInfo {
+  string worker_id = 1;
+  string host = 2;
+  uint32 grpc_port = 3;
+  uint32 cpu_cores = 4;
+  uint64 memory_total_mb = 5;
+  string gpu_info = 6;
+  repeated string backends = 7; // ort_cpu | ort_cuda | opencv | python_shm
+  repeated vision.common.OperatorDescriptor operators = 8;
+  double cpu_load = 9;
+  int32 active_deployments = 10;
+  int64 uptime_sec = 11;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  double cpu_load = 2;
+  int32 active_deployments = 3;
+  double total_fps = 4;
+  int64 uptime_sec = 5;
+}
+
+message DeployRequest {
+  string deployment_id = 1;
+  string pipeline_id = 2;
+  string pipeline_json = 3;
+  map<string, string> model_paths = 4; // model_id -> local path or download URL
+  string control_plane_token = 5;
+}
+
+message StopDeployRequest {
+  string deployment_id = 1;
+}
+
+message UpdateNodeConfigRequest {
+  string deployment_id = 1;
+  string node_id = 2;
+  string patch_json = 3;
+}
+
+message DebugFrameRequest {
+  string pipeline_json = 1;
+  bytes image_bytes = 2; // JPEG/PNG encoded
+  map<string, string> model_paths = 3;
+}
+
+message DebugFrameReply {
+  bool ok = 1;
+  string error = 2;
+  int64 total_duration_us = 3;
+  int32 image_width = 4;
+  int32 image_height = 5;
+  repeated vision.common.NodeDebugOutput nodes = 6;
+  string final_annotations_json = 7;
+}
+
+message BenchmarkModelRequest {
+  string model_id = 1;
+  string model_path = 2;
+  string backend = 3; // cpu | cuda
+  int32 input_width = 4;
+  int32 input_height = 5;
+  int32 warmup_runs = 6;
+  int32 benchmark_runs = 7;
+}
+
+message BenchmarkModelReply {
+  bool ok = 1;
+  string error = 2;
+  string backend = 3;
+  double fps = 4;
+  double p50_ms = 5;
+  double p95_ms = 6;
+  double p99_ms = 7;
+  string input_names_json = 8;
+  string output_names_json = 9;
+  string input_shapes_json = 10;
+  string output_shapes_json = 11;
+}
+
+message OverlayFrameRequest {
+  string deployment_id = 1;
+}
+
+message OverlayFrame {
+  string deployment_id = 1;
+  uint64 frame_id = 2;
+  int64 timestamp_ms = 3;
+  int32 width = 4;
+  int32 height = 5;
+  double fps = 6;
+  uint64 dropped_frames = 7;
+  bytes preview_jpeg = 8;
+  string annotations_json = 9;
+  string node_timings_json = 10;
+  repeated vision.common.VisionEvent events = 11;
+}
+
+message ListOperatorsReply {
+  repeated vision.common.OperatorDescriptor operators = 1;
+}
+
+service VisionWorkerService {
+  rpc ListOperators(vision.common.Empty) returns (ListOperatorsReply);
+  rpc DeployPipeline(DeployRequest) returns (vision.common.StatusReply);
+  rpc StopPipeline(StopDeployRequest) returns (vision.common.StatusReply);
+  rpc UpdateNodeConfig(UpdateNodeConfigRequest) returns (vision.common.StatusReply);
+  rpc DebugSingleFrame(DebugFrameRequest) returns (DebugFrameReply);
+  rpc BenchmarkModel(BenchmarkModelRequest) returns (BenchmarkModelReply);
+  rpc StreamOverlay(OverlayFrameRequest) returns (stream OverlayFrame);
+}
+
+service VisionControlService {
+  rpc RegisterWorker(WorkerInfo) returns (vision.common.StatusReply);
+  rpc Heartbeat(HeartbeatRequest) returns (vision.common.StatusReply);
+  rpc ReportEvent(vision.common.VisionEvent) returns (vision.common.StatusReply);
+}

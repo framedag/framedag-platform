@@ -1,0 +1,122 @@
+// Copyright (C) <2026> VisionFlow Platform
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef VISION_CONTROL_PLANE_SERVER_H_
+#define VISION_CONTROL_PLANE_SERVER_H_
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <grpcpp/grpcpp.h>
+#include <nlohmann/json.hpp>
+
+#include "ControlPlaneConfig.h"
+#include "JwksClient.h"
+#include "Jwt.h"
+#include "MetadataStore.h"
+#include "vision_worker.grpc.pb.h"
+
+namespace vision_cp {
+
+struct AuthPrincipal {
+    bool authenticated = false;
+    std::string subject;
+    std::string actorType; // user | oidc | api_key
+    std::string role;
+    std::vector<std::string> scopes;
+
+    bool hasScope(const std::string& scope) const;
+};
+
+class ControlPlaneServer {
+public:
+    explicit ControlPlaneServer(ControlPlaneConfig cfg);
+    ~ControlPlaneServer();
+
+    bool start(std::string& errorOut);
+    void stop();
+
+    uint16_t boundHttpPort() const { return m_boundHttpPort; }
+    uint16_t boundGrpcPort() const { return m_boundGrpcPort; }
+    MetadataStore& store() { return m_store; }
+
+private:
+    class GrpcControlImpl final : public vision::worker::VisionControlService::Service {
+    public:
+        explicit GrpcControlImpl(ControlPlaneServer* owner) : m_owner(owner) {}
+
+        grpc::Status RegisterWorker(grpc::ServerContext* context,
+                                    const vision::worker::WorkerInfo* request,
+                                    vision::common::StatusReply* response) override;
+
+        grpc::Status Heartbeat(grpc::ServerContext* context,
+                               const vision::worker::HeartbeatRequest* request,
+                               vision::common::StatusReply* response) override;
+
+        grpc::Status ReportEvent(grpc::ServerContext* context,
+                                 const vision::common::VisionEvent* request,
+                                 vision::common::StatusReply* response) override;
+
+    private:
+        ControlPlaneServer* m_owner;
+    };
+
+    void acceptLoop();
+    void handleConnection(boost::asio::ip::tcp::socket socket);
+    void handleWsOverlay(boost::asio::ip::tcp::socket socket,
+                         const std::string& deploymentId,
+                         const std::string& rawTarget,
+                         const std::string& authHeader,
+                         const std::string& cookieHeader);
+
+    std::shared_ptr<vision::worker::VisionWorkerService::Stub> getWorkerStub(
+        const std::string& address);
+    std::string resolveWorkerAddress(const std::string& workerId);
+    std::unordered_map<std::string, std::string> collectModelPaths();
+
+    AuthPrincipal authenticate(const std::string& authHeader,
+                               const std::string& queryToken = "");
+    std::string issueAccessToken(const std::string& userId,
+                                 const std::string& username,
+                                 const std::string& role,
+                                 const std::vector<std::string>& scopes);
+    std::string createRefreshCookie(const std::string& userId, const std::string& familyId = "");
+    std::string buildSetRefreshCookie(const std::string& rawToken, int maxAgeSec) const;
+
+    void handleReportEvent(const vision::common::VisionEvent& ev);
+
+    ControlPlaneConfig m_cfg;
+    MetadataStore m_store;
+    vision_auth::Ed25519KeyPair m_jwtKey;
+    std::unique_ptr<vision_auth::JwksClient> m_oidcJwks;
+
+    std::unique_ptr<boost::asio::io_context> m_ioc;
+    std::unique_ptr<boost::asio::ip::tcp::acceptor> m_acceptor;
+    std::atomic<bool> m_running{false};
+    std::thread m_acceptThread;
+    uint16_t m_boundHttpPort = 0;
+
+    std::unique_ptr<GrpcControlImpl> m_grpcImpl;
+    std::unique_ptr<grpc::Server> m_grpcServer;
+    uint16_t m_boundGrpcPort = 0;
+
+    std::mutex m_stubMutex;
+    std::unordered_map<std::string, std::shared_ptr<vision::worker::VisionWorkerService::Stub>>
+        m_workerStubs;
+
+    std::atomic<uint64_t> m_httpRequestsTotal{0};
+    std::atomic<uint64_t> m_eventsReceivedTotal{0};
+    std::atomic<uint64_t> m_wsClientsActive{0};
+};
+
+} // namespace vision_cp
+
+#endif // VISION_CONTROL_PLANE_SERVER_H_

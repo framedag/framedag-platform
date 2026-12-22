@@ -1,0 +1,13 @@
+build/
+third_party/onnxruntime/
+third_party/*.tgz
+studio/node_modules/
+studio/dist/
+*.db
+*.db-wal
+*.db-shm
+data/
+__pycache__/
+*.pyc
+.DS_Store
+*.pem

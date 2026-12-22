@@ -1,0 +1,259 @@
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <grpcpp/grpcpp.h>
+#include <thread>
+
+#include <boost/asio/connect.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <nlohmann/json.hpp>
+
+#include "ControlPlaneServer.h"
+#include "Crypto.h"
+#include "WorkerService.h"
+
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+using tcp = net::ip::tcp;
+
+namespace {
+
+struct HttpResp {
+    int status = 0;
+    std::string body;
+    std::string setCookie;
+};
+
+HttpResp httpCall(uint16_t port,
+                  http::verb method,
+                  const std::string& target,
+                  const std::string& body = "",
+                  const std::string& bearer = "",
+                  const std::string& cookie = "") {
+    net::io_context ioc;
+    tcp::resolver resolver(ioc);
+    beast::tcp_stream stream(ioc);
+    stream.connect(resolver.resolve("127.0.0.1", std::to_string(port)));
+
+    http::request<http::string_body> req{method, target, 11};
+    req.set(http::field::host, "127.0.0.1");
+    req.set(http::field::content_type, "application/json");
+    if (!bearer.empty()) req.set(http::field::authorization, "Bearer " + bearer);
+    if (!cookie.empty()) req.set(http::field::cookie, cookie);
+    req.body() = body;
+    req.prepare_payload();
+    http::write(stream, req);
+
+    beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    http::read(stream, buf, res);
+
+    HttpResp out;
+    out.status = static_cast<int>(res.result_int());
+    out.body = res.body();
+    if (res.find(http::field::set_cookie) != res.end()) {
+        out.setCookie = std::string(res[http::field::set_cookie]);
+    }
+    boost::system::error_code ec;
+    stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+    return out;
+}
+
+std::string readBytes(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport) {
+    const auto tmpDir =
+        std::filesystem::temp_directory_path() / ("vision_cp_test_" + vision_auth::randomHex(4));
+    std::filesystem::create_directories(tmpDir);
+
+    vision_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+
+    vision_cp::ControlPlaneServer cp(cfg);
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t httpPort = cp.boundHttpPort();
+    const uint16_t grpcPort = cp.boundGrpcPort();
+
+    // Start real vision_worker registering against control plane
+    vision_engine::WorkerConfig wcfg;
+    wcfg.workerId = "test-worker-1";
+    wcfg.grpcIp = "127.0.0.1";
+    wcfg.grpcPort = 0;
+    wcfg.pluginDir = VISION_PLUGINS_DIR;
+    wcfg.controlPlaneAddress = "127.0.0.1:" + std::to_string(grpcPort);
+    vision_engine::WorkerService wsvc(wcfg);
+    std::vector<std::string> werr;
+    ASSERT_TRUE(wsvc.init(werr));
+
+    int workerPort = 0;
+    grpc::ServerBuilder wb;
+    wb.SetMaxReceiveMessageSize(64 * 1024 * 1024);
+    wb.SetMaxSendMessageSize(64 * 1024 * 1024);
+    wb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &workerPort);
+    wb.RegisterService(&wsvc);
+    auto wserver = wb.BuildAndStart();
+    ASSERT_NE(wserver, nullptr);
+    wsvc.startHeartbeatLoop(static_cast<uint16_t>(workerPort));
+
+    struct CleanupGuard {
+        vision_engine::WorkerService& wsvc;
+        grpc::Server* wserver;
+        vision_cp::ControlPlaneServer& cp;
+        std::filesystem::path tmpDir;
+        ~CleanupGuard() {
+            wsvc.shutdown();
+            if (wserver) wserver->Shutdown();
+            cp.stop();
+            std::error_code ec;
+            std::filesystem::remove_all(tmpDir, ec);
+        }
+    } cleanup{wsvc, wserver.get(), cp, tmpDir};
+
+    // Wait for registration
+    for (int i = 0; i < 30; ++i) {
+        if (!cp.store().listWorkers().empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_FALSE(cp.store().listWorkers().empty());
+
+    // 1. Health & unauthorized guard
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/health").status, 200);
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/pipelines").status, 401);
+
+    // 2. Login + HttpOnly refresh cookie rotation
+    auto loginRes = httpCall(
+        httpPort, http::verb::post, "/v1/auth/login",
+        nlohmann::json({{"username", "admin"}, {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(loginRes.status, 200) << loginRes.body;
+    auto loginJson = nlohmann::json::parse(loginRes.body);
+    const std::string token = loginJson.value("accessToken", "");
+    ASSERT_FALSE(token.empty());
+    ASSERT_NE(loginRes.setCookie.find("vis_refresh="), std::string::npos);
+
+    const std::string cookiePair = loginRes.setCookie.substr(0, loginRes.setCookie.find(';'));
+    auto refreshRes = httpCall(httpPort, http::verb::post, "/v1/auth/refresh", "{}", "", cookiePair);
+    EXPECT_EQ(refreshRes.status, 200) << refreshRes.body;
+    // Reusing old rotated refresh cookie must fail with 401
+    EXPECT_EQ(httpCall(httpPort, http::verb::post, "/v1/auth/refresh", "{}", "", cookiePair).status,
+              401);
+
+    // 3. Prefixed Scoped API Key check (403 on unauthorized write)
+    auto keyRes = httpCall(httpPort, http::verb::post, "/v1/api-keys",
+                           nlohmann::json({{"name", "ro-key"},
+                                           {"scopes", nlohmann::json::array({"pipelines:read"})}})
+                               .dump(),
+                           token);
+    ASSERT_EQ(keyRes.status, 201) << keyRes.body;
+    const std::string roKey = nlohmann::json::parse(keyRes.body).value("key", "");
+    EXPECT_EQ(roKey.rfind("vis_sk_", 0), 0u);
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/pipelines", "", roKey).status, 200);
+    EXPECT_EQ(httpCall(httpPort, http::verb::post, "/v1/models", "{}", roKey).status, 403);
+
+    // 4. Operators & Seeded pipelines
+    auto opsRes = httpCall(httpPort, http::verb::get, "/v1/operators", "", token);
+    ASSERT_EQ(opsRes.status, 200);
+    EXPECT_GE(nlohmann::json::parse(opsRes.body)["operators"].size(), 8u);
+
+    auto pipesRes = httpCall(httpPort, http::verb::get, "/v1/pipelines", "", token);
+    ASSERT_EQ(pipesRes.status, 200);
+    EXPECT_GE(nlohmann::json::parse(pipesRes.body)["pipelines"].size(), 2u);
+
+    // 5. Upload ONNX model + Benchmark
+    const std::string modelBytes =
+        readBytes(std::string(VISION_TEST_MODELS_DIR) + "/test_yolo.onnx");
+    auto mdlRes = httpCall(
+        httpPort, http::verb::post, "/v1/models",
+        nlohmann::json({{"name", "test_yolo.onnx"},
+                        {"task", "detect"},
+                        {"contentBase64", vision_auth::base64Encode(modelBytes)}})
+            .dump(),
+        token);
+    ASSERT_EQ(mdlRes.status, 201) << mdlRes.body;
+    const std::string modelId = nlohmann::json::parse(mdlRes.body).value("id", "");
+
+    auto bmRes = httpCall(httpPort, http::verb::post, "/v1/models/" + modelId + "/benchmark",
+                          nlohmann::json({{"backend", "cpu"},
+                                          {"inputWidth", 64},
+                                          {"inputHeight", 64},
+                                          {"warmupRuns", 2},
+                                          {"benchmarkRuns", 5}})
+                              .dump(),
+                          token);
+    ASSERT_EQ(bmRes.status, 200) << bmRes.body;
+    EXPECT_GT(nlohmann::json::parse(bmRes.body).value("fps", 0.0), 0.0);
+
+    // 6. Single-frame debug against seeded pipeline
+    auto dbgRes = httpCall(httpPort, http::verb::post,
+                           "/v1/pipelines/industrial-defect-demo/debug-frame", "{}", token);
+    ASSERT_EQ(dbgRes.status, 200) << dbgRes.body;
+    EXPECT_GE(nlohmann::json::parse(dbgRes.body)["nodes"].size(), 6u);
+
+    // 7. Create & start deployment + hot-update node config
+    auto depRes = httpCall(
+        httpPort, http::verb::post, "/v1/deployments",
+        nlohmann::json({{"pipelineId", "industrial-defect-demo"},
+                        {"name", "E2E Line 1"},
+                        {"autoStart", true}})
+            .dump(),
+        token);
+    ASSERT_EQ(depRes.status, 201) << depRes.body;
+    auto depJson = nlohmann::json::parse(depRes.body);
+    const std::string depId = depJson.value("id", "");
+    EXPECT_EQ(depJson.value("status", ""), "running");
+
+    auto patchRes = httpCall(
+        httpPort, http::verb::patch, "/v1/deployments/" + depId + "/nodes/zone",
+        nlohmann::json({{"debounce_ms", 500},
+                        {"zones",
+                         nlohmann::json::array(
+                             {{{"name", "roi_hot"},
+                               {"points",
+                                nlohmann::json::array({{0, 0}, {640, 0}, {640, 360}, {0, 360}})}}})}})
+            .dump(),
+        token);
+    ASSERT_EQ(patchRes.status, 200) << patchRes.body;
+    EXPECT_TRUE(nlohmann::json::parse(patchRes.body).value("liveUpdated", false));
+
+    // Wait briefly for events / hard examples from running test_pattern
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+
+    auto expYolo =
+        httpCall(httpPort, http::verb::post, "/v1/hard-examples/export?format=yolo", "{}", token);
+    ASSERT_EQ(expYolo.status, 200);
+    ASSERT_GT(expYolo.body.size(), 20u);
+    EXPECT_EQ(expYolo.body[0], 'P');
+    EXPECT_EQ(expYolo.body[1], 'K');
+
+    auto expCoco =
+        httpCall(httpPort, http::verb::post, "/v1/hard-examples/export?format=coco", "{}", token);
+    ASSERT_EQ(expCoco.status, 200);
+    ASSERT_GT(expCoco.body.size(), 20u);
+    EXPECT_EQ(expCoco.body[0], 'P');
+    EXPECT_EQ(expCoco.body[1], 'K');
+
+    // Cleanup
+    httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/stop", "{}", token);
+    wsvc.shutdown();
+    wserver->Shutdown();
+    cp.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+}

@@ -1,0 +1,332 @@
+import type {
+  ApiKeyInfo,
+  AuditLogEntry,
+  AuthConfig,
+  AuthUser,
+  DagSpec,
+  DebugFrameResponse,
+  DeploymentInfo,
+  HardExampleInfo,
+  ModelBenchmark,
+  ModelInfo,
+  OperatorDescriptor,
+  OverviewStats,
+  PipelineInfo,
+  VisionEventInfo,
+  WorkerInfo,
+} from './types'
+
+const API_BASE = '/vision-api'
+
+let memoryAccessToken: string | null = null
+let onUnauthorized: (() => void) | null = null
+
+export function setAccessToken(token: string | null) {
+  memoryAccessToken = token
+}
+
+export function getAccessToken(): string | null {
+  return memoryAccessToken
+}
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorized = fn
+}
+
+export function buildOverlayWsUrl(deploymentId: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const tok = memoryAccessToken ? `?token=${encodeURIComponent(memoryAccessToken)}` : ''
+  return `${proto}//${window.location.host}${API_BASE}/v1/ws/deployments/${encodeURIComponent(deploymentId)}/overlay${tok}`
+}
+
+async function rawFetch(path: string, init: RequestInit = {}, retryRefresh = true): Promise<Response> {
+  const headers = new Headers(init.headers)
+  if (memoryAccessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${memoryAccessToken}`)
+  }
+  if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers,
+    credentials: 'include',
+  })
+  if (res.status === 401 && retryRefresh && !path.startsWith('/v1/auth/')) {
+    const refreshed = await tryRefreshToken()
+    if (refreshed) {
+      return rawFetch(path, init, false)
+    }
+    onUnauthorized?.()
+  }
+  return res
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await rawFetch(path, init)
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`
+    try {
+      const data = (await res.json()) as { error?: string; detail?: string }
+      msg = data.detail ? `${data.error ?? 'error'}: ${data.detail}` : data.error ?? msg
+    } catch {
+      // ignore parse error
+    }
+    throw new Error(msg)
+  }
+  return (await res.json()) as T
+}
+
+export async function fetchAuthConfig(): Promise<AuthConfig> {
+  return requestJson<AuthConfig>('/v1/auth/config')
+}
+
+export async function loginWithPassword(
+  username: string,
+  password: string,
+): Promise<{ accessToken: string; user: AuthUser }> {
+  const data = await requestJson<{ accessToken: string; user: AuthUser }>('/v1/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  })
+  memoryAccessToken = data.accessToken
+  return data
+}
+
+export async function tryRefreshToken(): Promise<{ accessToken: string; user: AuthUser } | null> {
+  try {
+    const res = await fetch(`${API_BASE}/v1/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { accessToken: string; user: AuthUser }
+    memoryAccessToken = data.accessToken
+    return data
+  } catch {
+    return null
+  }
+}
+
+export async function logout(): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/v1/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+    })
+  } finally {
+    memoryAccessToken = null
+  }
+}
+
+export async function fetchMe(): Promise<AuthUser> {
+  const data = await requestJson<{
+    subject: string
+    role: string
+    scopes: string[]
+  }>('/v1/auth/me')
+  return {
+    id: data.subject,
+    username: data.subject,
+    role: data.role,
+    scopes: data.scopes,
+  }
+}
+
+export async function fetchOverview(): Promise<{ stats: OverviewStats; workers: number }> {
+  return requestJson('/v1/overview')
+}
+
+export async function fetchMetricsText(): Promise<string> {
+  const res = await rawFetch('/metrics')
+  return res.text()
+}
+
+export async function fetchWorkers(): Promise<WorkerInfo[]> {
+  const d = await requestJson<{ workers: WorkerInfo[] }>('/v1/workers')
+  return d.workers
+}
+
+export async function fetchOperators(): Promise<OperatorDescriptor[]> {
+  const d = await requestJson<{ operators: OperatorDescriptor[] }>('/v1/operators')
+  return d.operators
+}
+
+export async function fetchPipelines(): Promise<PipelineInfo[]> {
+  const d = await requestJson<{ pipelines: PipelineInfo[] }>('/v1/pipelines')
+  return d.pipelines
+}
+
+export async function createPipeline(payload: {
+  id?: string
+  name: string
+  description?: string
+  dag: DagSpec
+}): Promise<PipelineInfo> {
+  return requestJson('/v1/pipelines', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updatePipeline(
+  id: string,
+  payload: { name: string; description?: string; dag: DagSpec; note?: string },
+): Promise<PipelineInfo> {
+  return requestJson(`/v1/pipelines/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deletePipeline(id: string): Promise<void> {
+  await requestJson(`/v1/pipelines/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function debugPipelineFrame(
+  pipelineId: string,
+  dag: DagSpec,
+  imageBase64?: string,
+): Promise<DebugFrameResponse> {
+  return requestJson(`/v1/pipelines/${encodeURIComponent(pipelineId)}/debug-frame`, {
+    method: 'POST',
+    body: JSON.stringify(imageBase64 ? { dag, imageBase64 } : { dag }),
+  })
+}
+
+export async function fetchModels(): Promise<ModelInfo[]> {
+  const d = await requestJson<{ models: ModelInfo[] }>('/v1/models')
+  return d.models
+}
+
+export async function uploadModel(payload: {
+  name: string
+  version?: string
+  task: string
+  labels?: string[]
+  contentBase64: string
+}): Promise<ModelInfo> {
+  return requestJson('/v1/models', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteModel(id: string): Promise<void> {
+  await requestJson(`/v1/models/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function benchmarkModel(
+  id: string,
+  params: { backend: string; inputWidth: number; inputHeight: number; warmupRuns: number; benchmarkRuns: number },
+): Promise<ModelBenchmark> {
+  return requestJson(`/v1/models/${encodeURIComponent(id)}/benchmark`, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  })
+}
+
+export async function fetchDeployments(): Promise<DeploymentInfo[]> {
+  const d = await requestJson<{ deployments: DeploymentInfo[] }>('/v1/deployments')
+  return d.deployments
+}
+
+export async function createDeployment(payload: {
+  pipelineId: string
+  name: string
+  autoStart?: boolean
+}): Promise<DeploymentInfo> {
+  return requestJson('/v1/deployments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function startDeployment(id: string): Promise<DeploymentInfo> {
+  return requestJson(`/v1/deployments/${encodeURIComponent(id)}/start`, { method: 'POST' })
+}
+
+export async function stopDeployment(id: string): Promise<DeploymentInfo> {
+  return requestJson(`/v1/deployments/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+}
+
+export async function deleteDeployment(id: string): Promise<void> {
+  await requestJson(`/v1/deployments/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function patchDeploymentNode(
+  deploymentId: string,
+  nodeId: string,
+  patch: Record<string, unknown>,
+): Promise<{ ok: boolean; liveUpdated: boolean; detail: string; deployment: DeploymentInfo }> {
+  return requestJson(
+    `/v1/deployments/${encodeURIComponent(deploymentId)}/nodes/${encodeURIComponent(nodeId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+  )
+}
+
+export async function fetchEvents(limit = 100): Promise<VisionEventInfo[]> {
+  const d = await requestJson<{ events: VisionEventInfo[] }>(`/v1/events?limit=${limit}`)
+  return d.events
+}
+
+export async function fetchAuthedBlobUrl(path: string): Promise<string> {
+  const res = await rawFetch(path)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const blob = await res.blob()
+  return URL.createObjectURL(blob)
+}
+
+export async function submitEventFeedback(
+  eventId: string,
+  feedback: 'confirm' | 'false_positive' | 'add_hard_example',
+): Promise<VisionEventInfo> {
+  return requestJson(`/v1/events/${encodeURIComponent(eventId)}/feedback`, {
+    method: 'POST',
+    body: JSON.stringify({ feedback, addHardExample: feedback === 'add_hard_example' }),
+  })
+}
+
+export async function fetchHardExamples(limit = 200): Promise<HardExampleInfo[]> {
+  const d = await requestJson<{ items: HardExampleInfo[] }>(`/v1/hard-examples?limit=${limit}`)
+  return d.items
+}
+
+export async function exportHardExamples(format: 'yolo' | 'coco'): Promise<Blob> {
+  const res = await rawFetch(`/v1/hard-examples/export?format=${format}`, {
+    method: 'POST',
+    body: '{}',
+  })
+  if (!res.ok) throw new Error(`Export failed: HTTP ${res.status}`)
+  return res.blob()
+}
+
+export async function fetchApiKeys(): Promise<ApiKeyInfo[]> {
+  const d = await requestJson<{ keys: ApiKeyInfo[] }>('/v1/api-keys')
+  return d.keys
+}
+
+export async function createApiKey(payload: {
+  name: string
+  scopes: string[]
+  expiresInDays?: number
+}): Promise<ApiKeyInfo> {
+  return requestJson('/v1/api-keys', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function revokeApiKey(id: string): Promise<void> {
+  await requestJson(`/v1/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function fetchAuditLogs(limit = 100): Promise<AuditLogEntry[]> {
+  const d = await requestJson<{ logs: AuditLogEntry[] }>(`/v1/audit-logs?limit=${limit}`)
+  return d.logs
+}
