@@ -157,6 +157,11 @@ export interface DeploymentInfo {
   workerId: string
   status: 'running' | 'stopped' | 'error'
   dag: DagSpec
+  streamId?: string
+  policyId?: string
+  activationState?: string
+  activationReason?: string
+  manualOverride?: { mode?: string; expires_at_ms?: number; actor?: string }
   createdAt: number
   updatedAt: number
 }
@@ -223,6 +228,127 @@ export interface OverlayFrameMessage {
   previewJpegBase64: string
   annotations: FrameAnnotations
   nodeTimings: Record<string, number> | Array<{ node_id: string; duration_us: number }>
+  activationState?: string
+  activationReason?: string
+  alertEnabled?: boolean
+}
+
+export interface StreamPreviewMessage {
+  streamId: string
+  frameId: number
+  timestampMs: number
+  width: number
+  height: number
+  fps: number
+  previewJpegBase64: string
+}
+
+export interface StreamInfo {
+  id: string
+  name: string
+  description: string
+  protocol: string
+  uri: string
+  hasAuth: boolean
+  ingestMode: 'pull' | 'push' | 'webrtc'
+  lifecycleMode: 'always_on' | 'on_demand'
+  idleTimeoutSec: number
+  preRollSec: number
+  reconnect?: { initial_ms?: number; max_ms?: number; max_retries?: number }
+  extra?: Record<string, unknown>
+  probeInfo?: {
+    codec?: string
+    width?: number
+    height?: number
+    fps?: number
+    bitrateKbps?: number
+    probedAtMs?: number
+  }
+  tags: string[]
+  workerId: string
+  status: string
+  fps: number
+  bitrateKbps: number
+  width: number
+  height: number
+  codec: string
+  lastError: string
+  lastFrameMs: number
+  boundDeployments: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface StreamProbeResult {
+  ok: boolean
+  info: {
+    codec: string
+    width: number
+    height: number
+    fps: number
+    bitrateKbps: number
+    probedAtMs: number
+  }
+  firstFrameJpegBase64: string
+  stream: StreamInfo
+}
+
+export interface ScheduleWindow {
+  days: number[] // 1=Mon..7=Sun
+  start: string  // HH:MM
+  end: string    // HH:MM
+}
+
+export interface PolicyRule {
+  id: string
+  type: 'time_schedule' | 'external_event' | 'motion_detect' | 'upstream_vision_event'
+  windows?: ScheduleWindow[]
+  exclude_dates?: string[]
+  event_types?: string[]
+  source_filter?: string
+  hold_sec?: number
+  cooldown_sec?: number
+  pre_roll_sec?: number
+  sensitivity?: number
+  min_area_ratio?: number
+  roi?: [number, number][]
+  source_deployment_id?: string
+  event_kinds?: string[]
+  min_confidence?: number
+}
+
+export interface ActivationPolicyInfo {
+  id: string
+  name: string
+  description: string
+  timezone: string
+  action_mode: 'compute_gate' | 'fps_profile' | 'alert_gate'
+  active_fps: number
+  standby_fps: number
+  logic: 'ANY' | 'ALL' | 'NOT'
+  rules: PolicyRule[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface PolicySimResult {
+  activationState: string
+  active: boolean
+  targetFps: number
+  alertEnabled: boolean
+  reason: string
+  matchedRules: string[]
+}
+
+export interface TriggerLogEntry {
+  id: string
+  eventType: string
+  source: string
+  streamId: string
+  deploymentId: string
+  payload: Record<string, unknown>
+  matchedDeployments: string[]
+  timestampMs: number
 }
 
 export interface VisionEventInfo {
@@ -260,6 +386,9 @@ export interface HardExampleInfo {
 export interface OverviewStats {
   models: number
   pipelines: number
+  streams?: number
+  onlineStreams?: number
+  policies?: number
   deployments: number
   activeDeployments: number
   workers: number

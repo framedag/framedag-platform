@@ -249,6 +249,68 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     EXPECT_EQ(expCoco.body[0], 'P');
     EXPECT_EQ(expCoco.body[1], 'K');
 
+    // 8. Streams CRUD + Probe + URI credential masking
+    auto strList = httpCall(httpPort, http::verb::get, "/v1/streams", "", token);
+    ASSERT_EQ(strList.status, 200);
+    EXPECT_GE(nlohmann::json::parse(strList.body)["streams"].size(), 2u);
+
+    auto strCreate = httpCall(
+        httpPort, http::verb::post, "/v1/streams",
+        nlohmann::json({{"id", "cam-secret-1"},
+                        {"name", "Secret RTSP Cam"},
+                        {"protocol", "rtsp"},
+                        {"uri", "rtsp://admin:superpass@10.0.0.99:554/stream1"},
+                        {"lifecycleMode", "on_demand"}})
+            .dump(),
+        token);
+    ASSERT_EQ(strCreate.status, 201) << strCreate.body;
+    EXPECT_EQ(nlohmann::json::parse(strCreate.body).value("uri", ""),
+              "rtsp://***:***@10.0.0.99:554/stream1");
+
+    auto probeDemo = httpCall(httpPort, http::verb::post,
+                              "/v1/streams/stream-conveyor-demo/probe", "{}", token);
+    ASSERT_EQ(probeDemo.status, 200) << probeDemo.body;
+    EXPECT_TRUE(nlohmann::json::parse(probeDemo.body).value("ok", false));
+
+    // 9. Policies CRUD + Simulate + Trigger fire + Deployment Override
+    auto polList = httpCall(httpPort, http::verb::get, "/v1/policies", "", token);
+    ASSERT_EQ(polList.status, 200);
+    EXPECT_GE(nlohmann::json::parse(polList.body)["policies"].size(), 2u);
+
+    auto simRes = httpCall(
+        httpPort, http::verb::post, "/v1/policies/pol-smart-guard/simulate",
+        nlohmann::json({{"events", nlohmann::json::array({"plc.workpiece_arrived"})}}).dump(),
+        token);
+    ASSERT_EQ(simRes.status, 200) << simRes.body;
+    EXPECT_EQ(nlohmann::json::parse(simRes.body).value("activationState", ""), "ACTIVE");
+
+    auto bindRes = httpCall(
+        httpPort, http::verb::patch, "/v1/deployments/" + depId + "/policy",
+        nlohmann::json({{"policyId", "pol-smart-guard"}, {"streamId", "stream-conveyor-demo"}})
+            .dump(),
+        token);
+    ASSERT_EQ(bindRes.status, 200) << bindRes.body;
+
+    auto trgRes = httpCall(
+        httpPort, http::verb::post, "/v1/triggers/fire",
+        nlohmann::json({{"eventType", "plc.workpiece_arrived"},
+                        {"source", "line-1"},
+                        {"streamId", "stream-conveyor-demo"}})
+            .dump(),
+        token);
+    ASSERT_EQ(trgRes.status, 200) << trgRes.body;
+    EXPECT_GE(nlohmann::json::parse(trgRes.body)["matchedDeployments"].size(), 1u);
+
+    auto ovRes = httpCall(
+        httpPort, http::verb::post, "/v1/deployments/" + depId + "/override",
+        nlohmann::json({{"mode", "suppress"}, {"durationSec", 60}}).dump(), token);
+    ASSERT_EQ(ovRes.status, 200) << ovRes.body;
+    EXPECT_EQ(nlohmann::json::parse(ovRes.body).value("activationState", ""), "MANUAL_SUPPRESSED");
+
+    auto trgHist = httpCall(httpPort, http::verb::get, "/v1/triggers/history", "", token);
+    ASSERT_EQ(trgHist.status, 200);
+    EXPECT_GE(nlohmann::json::parse(trgHist.body)["triggers"].size(), 1u);
+
     // Cleanup
     httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/stop", "{}", token);
     wsvc.shutdown();

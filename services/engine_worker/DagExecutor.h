@@ -21,6 +21,9 @@
 #include "DagSpec.h"
 #include "FramePacket.h"
 #include "PluginLoader.h"
+#include "stream/MotionDetector.h"
+#include "stream/StreamHub.h"
+#include "stream/StreamTypes.h"
 #include "vision_worker.pb.h"
 
 namespace vision_engine {
@@ -44,6 +47,9 @@ struct OverlaySnapshot {
     std::vector<uint8_t> jpeg;
     std::string annotationsJson;
     std::string nodeTimingsJson;
+    std::string activationState = "ACTIVE";
+    std::string activationReason = "always_active";
+    bool alertEnabled = true;
 };
 
 using EventCallback = std::function<void(const vision::common::VisionEvent&)>;
@@ -57,6 +63,10 @@ public:
                 EventCallback onEvent = {});
     ~DagExecutor();
 
+    void bindStream(StreamHub* hub,
+                    const std::string& streamId,
+                    const StreamConfig* autoStartCfg = nullptr);
+
     bool init(const std::string& pipelineJson,
               const std::unordered_map<std::string, std::string>& modelPaths,
               std::string& errorOut);
@@ -67,8 +77,11 @@ public:
                           const std::string& patchJson,
                           std::string& errorOut);
 
+    void setActivation(const ActivationUpdate& upd);
+
     OverlaySnapshot latestSnapshot() const;
     double currentFps() const { return m_fps.load(std::memory_order_acquire); }
+    uint64_t executedFrames() const { return m_executedFrames.load(std::memory_order_acquire); }
 
     static bool debugSingleFrame(const std::string& pipelineJson,
                                  const uint8_t* imageBytes,
@@ -91,14 +104,30 @@ private:
     vision_core::PluginLoader* m_plugins;
     EventCallback m_onEvent;
 
+    StreamHub* m_streamHub = nullptr;
+    std::string m_streamId;
+    bool m_hasAutoStartCfg = false;
+    StreamConfig m_autoStartCfg;
+    std::shared_ptr<StreamSubscriber> m_subscriber;
+
     vision_core::DagSpec m_spec;
     std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_nodes;
     std::string m_sourceType = "source.test_pattern";
     nlohmann::json m_sourceConfig = nlohmann::json::object();
 
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_active{true};
+    std::atomic<bool> m_alertEnabled{true};
+    std::atomic<int> m_targetFps{15};
     std::atomic<double> m_fps{0.0};
     std::atomic<uint64_t> m_droppedFrames{0};
+    std::atomic<uint64_t> m_executedFrames{0};
+
+    mutable std::mutex m_actMutex;
+    std::string m_activationState = "ACTIVE";
+    std::string m_activationReason = "always_active";
+    MotionDetector m_motionDetector;
+
     std::thread m_sourceThread;
     std::thread m_processThread;
 

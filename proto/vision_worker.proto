@@ -26,12 +26,58 @@ message HeartbeatRequest {
   int64 uptime_sec = 5;
 }
 
+message StreamConfigRequest {
+  string stream_id = 1;
+  string protocol = 2;       // rtsp | rtmp | http_flv | hls | srt | mjpeg | whep | v4l2 | file | test_pattern
+  string uri = 3;
+  string auth_json = 4;      // username/password/bearer_token/headers
+  string ingest_mode = 5;    // pull | push | webrtc
+  string lifecycle_mode = 6; // always_on | on_demand
+  int32 idle_timeout_sec = 7;
+  int32 pre_roll_sec = 8;
+  string reconnect_json = 9;
+  string extra_json = 10;    // transport=tcp|udp, loop=true, width, height, target_fps, include_loopback, etc.
+}
+
+message StreamIdRequest {
+  string stream_id = 1;
+}
+
+message ProbeStreamRequest {
+  string stream_id = 1;
+  string protocol = 2;
+  string uri = 3;
+  string auth_json = 4;
+  string extra_json = 5;
+  int32 timeout_ms = 6;
+}
+
+message ProbeStreamReply {
+  bool ok = 1;
+  string error = 2;
+  vision.common.StreamProbeInfo info = 3;
+}
+
+message ActivationUpdateRequest {
+  string deployment_id = 1;
+  bool active = 2;
+  int32 target_fps = 3;
+  bool alert_enabled = 4;
+  string activation_state = 5; // ACTIVE | COOLDOWN | STANDBY | MANUAL_FORCE_ON | MANUAL_SUPPRESSED | SUSPENDED_OFFLINE
+  string reason = 6;
+  bool flush_pre_roll = 7;
+  string motion_config_json = 8;
+}
+
 message DeployRequest {
   string deployment_id = 1;
   string pipeline_id = 2;
   string pipeline_json = 3;
   map<string, string> model_paths = 4; // model_id -> local path or download URL
   string control_plane_token = 5;
+  string stream_id = 6;
+  StreamConfigRequest stream_config = 7;
+  ActivationUpdateRequest initial_activation = 8;
 }
 
 message StopDeployRequest {
@@ -100,6 +146,9 @@ message OverlayFrame {
   string annotations_json = 9;
   string node_timings_json = 10;
   repeated vision.common.VisionEvent events = 11;
+  string activation_state = 12;
+  string activation_reason = 13;
+  bool alert_enabled = 14;
 }
 
 message ListOperatorsReply {
@@ -114,10 +163,16 @@ service VisionWorkerService {
   rpc DebugSingleFrame(DebugFrameRequest) returns (DebugFrameReply);
   rpc BenchmarkModel(BenchmarkModelRequest) returns (BenchmarkModelReply);
   rpc StreamOverlay(OverlayFrameRequest) returns (stream OverlayFrame);
+  rpc ProbeStream(ProbeStreamRequest) returns (ProbeStreamReply);
+  rpc StartStream(StreamConfigRequest) returns (vision.common.StatusReply);
+  rpc StopStream(StreamIdRequest) returns (vision.common.StatusReply);
+  rpc StreamPreview(StreamIdRequest) returns (stream OverlayFrame);
+  rpc SetDeploymentActivation(ActivationUpdateRequest) returns (vision.common.StatusReply);
 }
 
 service VisionControlService {
   rpc RegisterWorker(WorkerInfo) returns (vision.common.StatusReply);
   rpc Heartbeat(HeartbeatRequest) returns (vision.common.StatusReply);
   rpc ReportEvent(vision.common.VisionEvent) returns (vision.common.StatusReply);
+  rpc ReportStreamStatus(vision.common.StreamStatusEvent) returns (vision.common.StatusReply);
 }

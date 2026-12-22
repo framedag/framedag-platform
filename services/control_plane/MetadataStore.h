@@ -140,9 +140,44 @@ public:
     bool insertDeployment(const nlohmann::json& d);
     bool updateDeploymentStatus(const std::string& id, const std::string& status);
     bool updateDeploymentDag(const std::string& id, const std::string& dagJson);
+    bool updateDeploymentPolicy(const std::string& id,
+                                const std::string& policyId,
+                                const std::string& streamId);
+    bool updateDeploymentOverride(const std::string& id, const nlohmann::json& overrideJson);
+    bool updateDeploymentActivation(const std::string& id,
+                                    const std::string& state,
+                                    const std::string& reason);
     std::optional<nlohmann::json> findDeployment(const std::string& id);
     nlohmann::json listDeployments();
     bool deleteDeployment(const std::string& id);
+
+    // Streams
+    bool insertStream(const nlohmann::json& s);
+    bool updateStream(const std::string& id, const nlohmann::json& patch);
+    bool updateStreamStatus(const std::string& id,
+                            const std::string& status,
+                            double fps,
+                            int64_t bitrateKbps,
+                            int width,
+                            int height,
+                            const std::string& codec,
+                            const std::string& lastError,
+                            int64_t lastFrameMs);
+    bool updateStreamProbeInfo(const std::string& id, const nlohmann::json& probeInfo);
+    std::optional<nlohmann::json> findStream(const std::string& id, bool includeSecrets = false);
+    nlohmann::json listStreams(bool includeSecrets = false);
+    bool deleteStream(const std::string& id);
+
+    // Activation Policies
+    bool insertPolicy(const nlohmann::json& p);
+    bool updatePolicy(const std::string& id, const nlohmann::json& patch);
+    std::optional<nlohmann::json> findPolicy(const std::string& id);
+    nlohmann::json listPolicies();
+    bool deletePolicy(const std::string& id);
+
+    // Trigger History
+    bool insertTriggerLog(const nlohmann::json& t);
+    nlohmann::json listTriggerLogs(int limit = 100);
 
     // Events
     bool insertEvent(const nlohmann::json& ev);
@@ -166,6 +201,7 @@ public:
 private:
     bool execSql(const char* sql, std::string& errorOut);
     void seedDemoPipelinesIfEmpty();
+    void seedDemoStreamsAndPoliciesIfEmpty();
 
     std::string m_dbPath;
     sqlite3* m_db = nullptr;

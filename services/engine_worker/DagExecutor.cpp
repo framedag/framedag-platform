@@ -127,16 +127,74 @@ bool DagExecutor::init(const std::string& pipelineJson,
     return true;
 }
 
+void DagExecutor::bindStream(StreamHub* hub,
+                             const std::string& streamId,
+                             const StreamConfig* autoStartCfg)
+{
+    m_streamHub = hub;
+    m_streamId = streamId;
+    if (autoStartCfg) {
+        m_hasAutoStartCfg = true;
+        m_autoStartCfg = *autoStartCfg;
+    } else {
+        m_hasAutoStartCfg = false;
+    }
+}
+
+void DagExecutor::setActivation(const ActivationUpdate& upd)
+{
+    const bool wasActive = m_active.exchange(upd.active, std::memory_order_acq_rel);
+    m_alertEnabled.store(upd.alertEnabled, std::memory_order_release);
+    if (upd.targetFps > 0) {
+        m_targetFps.store(upd.targetFps, std::memory_order_release);
+        if (m_subscriber) {
+            m_subscriber->setTargetFps(upd.targetFps);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_actMutex);
+        m_activationState = upd.activationState.empty() ? (upd.active ? "ACTIVE" : "STANDBY")
+                                                        : upd.activationState;
+        m_activationReason = upd.reason;
+        m_motionDetector.configure(upd.motion);
+    }
+
+    // Flush pre-roll frames when waking up if requested
+    if (upd.flushPreRoll && !wasActive && upd.active && m_streamHub && !m_streamId.empty()) {
+        auto pre = m_streamHub->copyPreRollFrames(m_streamId);
+        if (!pre.empty()) {
+            std::lock_guard<std::mutex> lock(m_qMutex);
+            const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity)) + pre.size();
+            for (auto& hf : pre) {
+                if (!hf.image || hf.image->empty()) continue;
+                vision_core::FramePacket pkt;
+                pkt.frameId = hf.frameId;
+                pkt.timestampNs = hf.timestampMs * 1000000LL;
+                pkt.streamId = m_streamId;
+                pkt.image = *hf.image;
+                pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+                if (m_queue.size() < maxQ) m_queue.push_back(std::move(pkt));
+            }
+            m_qNotEmpty.notify_all();
+        }
+    }
+}
+
 bool DagExecutor::start(std::string& errorOut)
 {
     if (m_running.exchange(true, std::memory_order_acq_rel)) {
         return true;
     }
-    // Validate media source opens cleanly before starting threads
-    MediaSource probe;
-    if (!probe.configure(m_sourceType, m_sourceConfig, errorOut)) {
-        m_running.store(false, std::memory_order_release);
-        return false;
+    if (m_streamId.empty() && m_sourceType == "source.managed_stream") {
+        m_streamId = m_sourceConfig.value("stream_id", "");
+    }
+    if (!m_streamHub || m_streamId.empty()) {
+        // Validate inline media source opens cleanly before starting threads
+        MediaSource probe;
+        if (!probe.configure(m_sourceType, m_sourceConfig, errorOut)) {
+            m_running.store(false, std::memory_order_release);
+            return false;
+        }
     }
     m_processThread = std::thread([this] { processLoop(); });
     m_sourceThread = std::thread([this] { sourceLoop(); });
@@ -147,6 +205,10 @@ void DagExecutor::stop()
 {
     if (!m_running.exchange(false, std::memory_order_acq_rel)) {
         return;
+    }
+    if (m_subscriber && m_streamHub) {
+        m_streamHub->unsubscribe(m_subscriber);
+        m_subscriber.reset();
     }
     m_qNotEmpty.notify_all();
     m_qNotFull.notify_all();
@@ -190,6 +252,50 @@ OverlaySnapshot DagExecutor::latestSnapshot() const
 
 void DagExecutor::sourceLoop()
 {
+    const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
+    const bool dropOldest = (m_spec.executionMode == "realtime_stream");
+
+    if (m_streamHub && !m_streamId.empty()) {
+        StreamSubscriberOptions opts;
+        opts.targetFps = std::max(1, m_targetFps.load(std::memory_order_acquire));
+        opts.queueCapacity = maxQ;
+        opts.dropOldest = dropOldest;
+        m_subscriber = m_streamHub->subscribe(
+            m_streamId, opts, m_hasAutoStartCfg ? &m_autoStartCfg : nullptr);
+        if (!m_subscriber) {
+            return;
+        }
+        while (m_running.load(std::memory_order_acquire)) {
+            HubFrame hf;
+            if (!m_subscriber->pop(hf, 150)) continue;
+            if (!hf.image || hf.image->empty()) continue;
+
+            vision_core::FramePacket pkt;
+            pkt.frameId = hf.frameId;
+            pkt.timestampNs = hf.timestampMs * 1000000LL;
+            pkt.streamId = m_streamId;
+            pkt.image = *hf.image;
+            pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+            {
+                std::unique_lock<std::mutex> lock(m_qMutex);
+                if (dropOldest) {
+                    while (m_queue.size() >= maxQ) {
+                        m_queue.pop_front();
+                        m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    m_qNotFull.wait(lock, [this, maxQ] {
+                        return !m_running.load(std::memory_order_acquire) || m_queue.size() < maxQ;
+                    });
+                    if (!m_running.load(std::memory_order_acquire)) break;
+                }
+                m_queue.push_back(std::move(pkt));
+            }
+            m_qNotEmpty.notify_one();
+        }
+        return;
+    }
+
     MediaSource source;
     std::string err;
     if (!source.configure(m_sourceType, m_sourceConfig, err)) {
@@ -197,8 +303,6 @@ void DagExecutor::sourceLoop()
     }
     const int fps = std::max(1, source.targetFps());
     const auto interval = std::chrono::milliseconds(1000 / fps);
-    const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
-    const bool dropOldest = (m_spec.executionMode == "realtime_stream");
 
     while (m_running.load(std::memory_order_acquire)) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -328,43 +432,54 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
         }
     }
 
-    // Collect emitted events & hard examples
+    // Collect emitted events & hard examples (gated by alertEnabled)
     const std::vector<uint8_t> snapJpeg = pkt.image.encodeJpeg(78);
-    if (pkt.annotations.contains("events") && pkt.annotations["events"].is_array()) {
-        for (const auto& evj : pkt.annotations["events"]) {
-            if (!evj.is_object()) continue;
+    const bool alertsOn = m_alertEnabled.load(std::memory_order_acquire);
+    if (alertsOn) {
+        if (pkt.annotations.contains("events") && pkt.annotations["events"].is_array()) {
+            for (const auto& evj : pkt.annotations["events"]) {
+                if (!evj.is_object()) continue;
+                vision::common::VisionEvent ev;
+                ev.set_deployment_id(m_deploymentId);
+                ev.set_pipeline_id(m_pipelineId);
+                ev.set_worker_id(m_workerId);
+                ev.set_kind(evj.value("kind", "custom"));
+                ev.set_severity(evj.value("severity", "warning"));
+                ev.set_label(evj.value("label", ""));
+                ev.set_confidence(static_cast<float>(evj.value("confidence", 0.0)));
+                ev.set_payload_json(pkt.annotations.dump());
+                ev.set_snapshot_jpeg(snapJpeg.data(), snapJpeg.size());
+                ev.set_timestamp_ms(nowMs());
+                ev.set_is_hard_example(pkt.annotations.value("hard_example", false));
+                ev.set_image_width(pkt.image.width());
+                ev.set_image_height(pkt.image.height());
+                if (eventsOut) eventsOut->push_back(ev);
+                if (m_onEvent) m_onEvent(ev);
+            }
+        } else if (pkt.annotations.value("hard_example", false) && m_onEvent) {
             vision::common::VisionEvent ev;
             ev.set_deployment_id(m_deploymentId);
             ev.set_pipeline_id(m_pipelineId);
             ev.set_worker_id(m_workerId);
-            ev.set_kind(evj.value("kind", "custom"));
-            ev.set_severity(evj.value("severity", "warning"));
-            ev.set_label(evj.value("label", ""));
-            ev.set_confidence(static_cast<float>(evj.value("confidence", 0.0)));
+            ev.set_kind("hard_example");
+            ev.set_severity("info");
+            ev.set_label(pkt.annotations.value("hard_example_reason", "low_confidence"));
             ev.set_payload_json(pkt.annotations.dump());
             ev.set_snapshot_jpeg(snapJpeg.data(), snapJpeg.size());
             ev.set_timestamp_ms(nowMs());
-            ev.set_is_hard_example(pkt.annotations.value("hard_example", false));
+            ev.set_is_hard_example(true);
             ev.set_image_width(pkt.image.width());
             ev.set_image_height(pkt.image.height());
-            if (eventsOut) eventsOut->push_back(ev);
-            if (m_onEvent) m_onEvent(ev);
+            m_onEvent(ev);
         }
-    } else if (pkt.annotations.value("hard_example", false) && m_onEvent) {
-        vision::common::VisionEvent ev;
-        ev.set_deployment_id(m_deploymentId);
-        ev.set_pipeline_id(m_pipelineId);
-        ev.set_worker_id(m_workerId);
-        ev.set_kind("hard_example");
-        ev.set_severity("info");
-        ev.set_label(pkt.annotations.value("hard_example_reason", "low_confidence"));
-        ev.set_payload_json(pkt.annotations.dump());
-        ev.set_snapshot_jpeg(snapJpeg.data(), snapJpeg.size());
-        ev.set_timestamp_ms(nowMs());
-        ev.set_is_hard_example(true);
-        ev.set_image_width(pkt.image.width());
-        ev.set_image_height(pkt.image.height());
-        m_onEvent(ev);
+    }
+
+    std::string actState;
+    std::string actReason;
+    {
+        std::lock_guard<std::mutex> lock(m_actMutex);
+        actState = m_activationState;
+        actReason = m_activationReason;
     }
 
     // Update latest preview snapshot for WebSocket overlay stream
@@ -379,7 +494,11 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
         m_latest.jpeg = snapJpeg;
         m_latest.annotationsJson = pkt.annotations.dump();
         m_latest.nodeTimingsJson = timings.dump();
+        m_latest.activationState = actState;
+        m_latest.activationReason = actReason;
+        m_latest.alertEnabled = alertsOn;
     }
+    m_executedFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
 void DagExecutor::processLoop()
@@ -401,6 +520,41 @@ void DagExecutor::processLoop()
             m_queue.pop_front();
         }
         m_qNotFull.notify_one();
+
+        bool runFrame = m_active.load(std::memory_order_acquire);
+        std::string actState;
+        std::string actReason;
+        if (!runFrame && m_motionDetector.enabled()) {
+            bool fresh = false;
+            if (m_motionDetector.processFrame(pkt.image, nowMs(), fresh)) {
+                runFrame = true;
+                actState = "ACTIVE";
+                actReason = "motion_detect";
+            }
+        }
+
+        if (!runFrame) {
+            {
+                std::lock_guard<std::mutex> lock(m_actMutex);
+                actState = m_activationState;
+                actReason = m_activationReason;
+            }
+            const auto snapJpeg = pkt.image.encodeJpeg(70);
+            std::lock_guard<std::mutex> lock(m_snapMutex);
+            m_latest.frameId = pkt.frameId;
+            m_latest.timestampMs = nowMs();
+            m_latest.width = pkt.image.width();
+            m_latest.height = pkt.image.height();
+            m_latest.fps = 0.0;
+            m_latest.droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
+            m_latest.jpeg = snapJpeg;
+            m_latest.annotationsJson = vision_core::FramePacket::makeEmptyAnnotations().dump();
+            m_latest.nodeTimingsJson = "{}";
+            m_latest.activationState = actState;
+            m_latest.activationReason = actReason;
+            m_latest.alertEnabled = m_alertEnabled.load(std::memory_order_acquire);
+            continue;
+        }
 
         executePacket(pkt, nullptr, nullptr);
 

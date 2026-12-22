@@ -1,4 +1,5 @@
 import type {
+  ActivationPolicyInfo,
   ApiKeyInfo,
   AuditLogEntry,
   AuthConfig,
@@ -12,6 +13,10 @@ import type {
   OperatorDescriptor,
   OverviewStats,
   PipelineInfo,
+  PolicySimResult,
+  StreamInfo,
+  StreamProbeResult,
+  TriggerLogEntry,
   VisionEventInfo,
   WorkerInfo,
 } from './types'
@@ -233,9 +238,17 @@ export async function fetchDeployments(): Promise<DeploymentInfo[]> {
   return d.deployments
 }
 
+export function buildStreamPreviewWsUrl(streamId: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const tok = memoryAccessToken ? `?token=${encodeURIComponent(memoryAccessToken)}` : ''
+  return `${proto}//${window.location.host}${API_BASE}/v1/ws/streams/${encodeURIComponent(streamId)}/preview${tok}`
+}
+
 export async function createDeployment(payload: {
   pipelineId: string
   name: string
+  streamId?: string
+  policyId?: string
   autoStart?: boolean
 }): Promise<DeploymentInfo> {
   return requestJson('/v1/deployments', {
@@ -268,6 +281,124 @@ export async function patchDeploymentNode(
       body: JSON.stringify(patch),
     },
   )
+}
+
+export async function bindDeploymentPolicy(
+  deploymentId: string,
+  policyId: string,
+  streamId?: string,
+): Promise<DeploymentInfo> {
+  return requestJson(`/v1/deployments/${encodeURIComponent(deploymentId)}/policy`, {
+    method: 'PATCH',
+    body: JSON.stringify(streamId ? { policyId, streamId } : { policyId }),
+  })
+}
+
+export async function setDeploymentOverride(
+  deploymentId: string,
+  mode: 'force_on' | 'suppress' | 'clear',
+  durationSec = 1800,
+): Promise<DeploymentInfo> {
+  return requestJson(`/v1/deployments/${encodeURIComponent(deploymentId)}/override`, {
+    method: 'POST',
+    body: JSON.stringify({ mode, durationSec }),
+  })
+}
+
+// Streams Management
+export async function fetchStreams(): Promise<StreamInfo[]> {
+  const d = await requestJson<{ streams: StreamInfo[] }>('/v1/streams')
+  return d.streams
+}
+
+export async function createStream(payload: Record<string, unknown>): Promise<StreamInfo> {
+  return requestJson('/v1/streams', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateStream(id: string, payload: Record<string, unknown>): Promise<StreamInfo> {
+  return requestJson(`/v1/streams/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteStream(id: string): Promise<void> {
+  await requestJson(`/v1/streams/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function probeStream(id: string): Promise<StreamProbeResult> {
+  return requestJson(`/v1/streams/${encodeURIComponent(id)}/probe`, {
+    method: 'POST',
+    body: '{}',
+  })
+}
+
+export async function startStream(id: string): Promise<StreamInfo> {
+  return requestJson(`/v1/streams/${encodeURIComponent(id)}/start`, { method: 'POST' })
+}
+
+export async function stopStream(id: string): Promise<StreamInfo> {
+  return requestJson(`/v1/streams/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+}
+
+// Activation Policies
+export async function fetchPolicies(): Promise<ActivationPolicyInfo[]> {
+  const d = await requestJson<{ policies: ActivationPolicyInfo[] }>('/v1/policies')
+  return d.policies
+}
+
+export async function createPolicy(
+  payload: Omit<ActivationPolicyInfo, 'createdAt' | 'updatedAt'>,
+): Promise<ActivationPolicyInfo> {
+  return requestJson('/v1/policies', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updatePolicy(
+  id: string,
+  payload: Partial<ActivationPolicyInfo>,
+): Promise<ActivationPolicyInfo> {
+  return requestJson(`/v1/policies/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deletePolicy(id: string): Promise<void> {
+  await requestJson(`/v1/policies/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function simulatePolicy(
+  id: string,
+  payload: { epochMs?: number; events?: string[]; motion?: boolean; policy?: Partial<ActivationPolicyInfo> },
+): Promise<PolicySimResult> {
+  return requestJson(`/v1/policies/${encodeURIComponent(id)}/simulate`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fireTrigger(payload: {
+  eventType: string
+  source?: string
+  streamId?: string
+  deploymentId?: string
+  payload?: Record<string, unknown>
+}): Promise<{ ok: boolean; id: string; eventType: string; matchedDeployments: string[] }> {
+  return requestJson('/v1/triggers/fire', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchTriggerHistory(limit = 50): Promise<TriggerLogEntry[]> {
+  const d = await requestJson<{ triggers: TriggerLogEntry[] }>(`/v1/triggers/history?limit=${limit}`)
+  return d.triggers
 }
 
 export async function fetchEvents(limit = 100): Promise<VisionEventInfo[]> {

@@ -17,6 +17,7 @@
 
 #include "DagExecutor.h"
 #include "PluginLoader.h"
+#include "stream/StreamHub.h"
 #include "vision_worker.grpc.pb.h"
 
 namespace vision_engine {
@@ -39,6 +40,7 @@ public:
     void shutdown();
 
     vision_core::PluginLoader* plugins() { return &m_plugins; }
+    StreamHub* streamHub() { return &m_streamHub; }
 
     grpc::Status ListOperators(
         grpc::ServerContext* context,
@@ -75,12 +77,39 @@ public:
         const vision::worker::OverlayFrameRequest* request,
         grpc::ServerWriter<vision::worker::OverlayFrame>* writer) override;
 
+    grpc::Status ProbeStream(
+        grpc::ServerContext* context,
+        const vision::worker::ProbeStreamRequest* request,
+        vision::worker::ProbeStreamReply* response) override;
+
+    grpc::Status StartStream(
+        grpc::ServerContext* context,
+        const vision::worker::StreamConfigRequest* request,
+        vision::common::StatusReply* response) override;
+
+    grpc::Status StopStream(
+        grpc::ServerContext* context,
+        const vision::worker::StreamIdRequest* request,
+        vision::common::StatusReply* response) override;
+
+    grpc::Status StreamPreview(
+        grpc::ServerContext* context,
+        const vision::worker::StreamIdRequest* request,
+        grpc::ServerWriter<vision::worker::OverlayFrame>* writer) override;
+
+    grpc::Status SetDeploymentActivation(
+        grpc::ServerContext* context,
+        const vision::worker::ActivationUpdateRequest* request,
+        vision::common::StatusReply* response) override;
+
 private:
     void fillOperators(google::protobuf::RepeatedPtrField<vision::common::OperatorDescriptor>* out) const;
     void reportEventAsync(const vision::common::VisionEvent& ev);
+    void reportStreamStatusAsync(const StreamStatusUpdate& st);
 
     WorkerConfig m_config;
     vision_core::PluginLoader m_plugins;
+    StreamHub m_streamHub;
     std::chrono::steady_clock::time_point m_startTime;
     uint16_t m_boundPort = 0;
 

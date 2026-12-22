@@ -12,6 +12,7 @@ pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
 add_library(vision_control_plane_lib STATIC
   ControlPlaneConfig.cpp
   MetadataStore.cpp
+  PolicyEngine.cpp
   ControlPlaneServer.cpp
 )
 

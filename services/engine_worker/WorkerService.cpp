@@ -70,6 +70,23 @@ void addBuiltInPseudoOperators(
     }
     {
         auto* op = out->Add();
+        op->set_type_id("source.managed_stream");
+        op->set_display_name("托管视频流 (StreamHub)");
+        op->set_category("source");
+        op->set_runtime("cpp");
+        op->set_description("从平台视频流管理中心订阅 1-to-N 零拷贝帧扇出（支持 RTSP/RTMP/HLS/SRT/WHEP/File）");
+        op->set_config_json_schema(R"JSON({
+          "type": "object",
+          "properties": {
+            "stream_id": { "type": "string", "title": "视频流 ID", "default": "" }
+          }
+        })JSON");
+        auto* p = op->add_output_ports();
+        p->set_name("frame");
+        p->set_type("frame");
+    }
+    {
+        auto* op = out->Add();
         op->set_type_id("sink.whip_preview");
         op->set_display_name("实时预览输出 (WHEP/WS)");
         op->set_category("sink");
@@ -85,6 +102,49 @@ void addBuiltInPseudoOperators(
         p->set_name("frame");
         p->set_type("frame");
     }
+}
+
+StreamConfig protoToStreamConfig(const vision::worker::StreamConfigRequest& req)
+{
+    StreamConfig cfg;
+    cfg.streamId = req.stream_id();
+    cfg.protocol = req.protocol().empty() ? "test_pattern" : req.protocol();
+    cfg.uri = req.uri();
+    auto a = json::parse(req.auth_json(), nullptr, false);
+    if (!a.is_discarded() && a.is_object()) cfg.auth = std::move(a);
+    cfg.ingestMode = req.ingest_mode().empty() ? "pull" : req.ingest_mode();
+    cfg.lifecycleMode = req.lifecycle_mode().empty() ? "on_demand" : req.lifecycle_mode();
+    cfg.idleTimeoutSec = req.idle_timeout_sec() > 0 ? req.idle_timeout_sec() : 30;
+    cfg.preRollSec = std::max(0, req.pre_roll_sec());
+    auto rc = json::parse(req.reconnect_json(), nullptr, false);
+    if (!rc.is_discarded() && rc.is_object()) {
+        cfg.reconnectInitialMs = rc.value("initial_ms", 1000);
+        cfg.reconnectMaxMs = rc.value("max_ms", 30000);
+        cfg.reconnectMaxRetries = rc.value("max_retries", 0);
+    }
+    auto ex = json::parse(req.extra_json(), nullptr, false);
+    if (!ex.is_discarded() && ex.is_object()) cfg.extra = std::move(ex);
+    return cfg;
+}
+
+ActivationUpdate protoToActivation(const vision::worker::ActivationUpdateRequest& req)
+{
+    ActivationUpdate upd;
+    upd.active = req.active();
+    upd.targetFps = req.target_fps() > 0 ? req.target_fps() : 15;
+    upd.alertEnabled = req.alert_enabled();
+    upd.activationState = req.activation_state().empty()
+                              ? (req.active() ? "ACTIVE" : "STANDBY")
+                              : req.activation_state();
+    upd.reason = req.reason();
+    upd.flushPreRoll = req.flush_pre_roll();
+    if (!req.motion_config_json().empty()) {
+        auto mj = json::parse(req.motion_config_json(), nullptr, false);
+        if (!mj.is_discarded() && mj.is_object()) {
+            upd.motion = MotionConfig::fromJson(mj);
+        }
+    }
+    return upd;
 }
 
 } // namespace
@@ -110,6 +170,9 @@ bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
             m_config.controlPlaneAddress, grpc::InsecureChannelCredentials());
         m_ctrlStub = vision::worker::VisionControlService::NewStub(ch);
     }
+    m_streamHub.setStatusCallback([this](const StreamStatusUpdate& st) {
+        reportStreamStatusAsync(st);
+    });
     return true;
 }
 
@@ -211,6 +274,28 @@ void WorkerService::reportEventAsync(const vision::common::VisionEvent& ev)
     m_ctrlStub->ReportEvent(&ctx, ev, &rep);
 }
 
+void WorkerService::reportStreamStatusAsync(const StreamStatusUpdate& st)
+{
+    if (!m_ctrlStub) return;
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    if (!m_ctrlStub) return;
+    vision::common::StreamStatusEvent ev;
+    ev.set_stream_id(st.streamId);
+    ev.set_worker_id(m_config.workerId);
+    ev.set_status(st.status);
+    ev.set_fps(st.fps);
+    ev.set_bitrate_kbps(st.bitrateKbps);
+    ev.set_width(st.width);
+    ev.set_height(st.height);
+    ev.set_codec(st.codec);
+    ev.set_last_error(st.lastError);
+    ev.set_timestamp_ms(st.timestampMs);
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+    vision::common::StatusReply rep;
+    m_ctrlStub->ReportStreamStatus(&ctx, ev, &rep);
+}
+
 void WorkerService::shutdown()
 {
     if (!m_running.exchange(false, std::memory_order_acq_rel)) {
@@ -219,11 +304,14 @@ void WorkerService::shutdown()
     if (m_hbThread.joinable()) {
         m_hbThread.join();
     }
-    std::lock_guard<std::mutex> lock(m_deployMutex);
-    for (auto& [_, exec] : m_deployments) {
-        exec->stop();
+    {
+        std::lock_guard<std::mutex> lock(m_deployMutex);
+        for (auto& [_, exec] : m_deployments) {
+            exec->stop();
+        }
+        m_deployments.clear();
     }
-    m_deployments.clear();
+    m_streamHub.shutdown();
 }
 
 grpc::Status WorkerService::ListOperators(grpc::ServerContext*,
@@ -255,6 +343,17 @@ grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
         response->set_ok(false);
         response->set_message(err);
         return grpc::Status::OK;
+    }
+    if (!request->stream_id().empty()) {
+        StreamConfig sc;
+        const bool hasCfg = request->has_stream_config() && !request->stream_config().stream_id().empty();
+        if (hasCfg) {
+            sc = protoToStreamConfig(request->stream_config());
+        }
+        exec->bindStream(&m_streamHub, request->stream_id(), hasCfg ? &sc : nullptr);
+    }
+    if (request->has_initial_activation()) {
+        exec->setActivation(protoToActivation(request->initial_activation()));
     }
     if (!exec->start(err)) {
         response->set_ok(false);
@@ -471,10 +570,131 @@ grpc::Status WorkerService::StreamOverlay(
             out.set_preview_jpeg(snap.jpeg.data(), snap.jpeg.size());
             out.set_annotations_json(snap.annotationsJson);
             out.set_node_timings_json(snap.nodeTimingsJson);
+            out.set_activation_state(snap.activationState);
+            out.set_activation_reason(snap.activationReason);
+            out.set_alert_enabled(snap.alertEnabled);
             if (!writer->Write(out)) break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
     }
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::ProbeStream(grpc::ServerContext*,
+                                        const vision::worker::ProbeStreamRequest* request,
+                                        vision::worker::ProbeStreamReply* response)
+{
+    StreamConfig cfg;
+    cfg.streamId = request->stream_id();
+    cfg.protocol = request->protocol().empty() ? "test_pattern" : request->protocol();
+    cfg.uri = request->uri();
+    auto a = json::parse(request->auth_json(), nullptr, false);
+    if (!a.is_discarded() && a.is_object()) cfg.auth = std::move(a);
+    auto ex = json::parse(request->extra_json(), nullptr, false);
+    if (!ex.is_discarded() && ex.is_object()) cfg.extra = std::move(ex);
+    if (cfg.protocol == "whep") cfg.ingestMode = "webrtc";
+
+    StreamProbeInfo info;
+    std::string err;
+    const int timeoutMs = request->timeout_ms() > 0 ? request->timeout_ms() : 8000;
+    if (!StreamHub::probeStream(cfg, timeoutMs, info, err)) {
+        response->set_ok(false);
+        response->set_error(err);
+        return grpc::Status::OK;
+    }
+    response->set_ok(true);
+    auto* pi = response->mutable_info();
+    pi->set_codec(info.codec);
+    pi->set_width(info.width);
+    pi->set_height(info.height);
+    pi->set_fps(info.fps);
+    pi->set_bitrate_kbps(info.bitrateKbps);
+    if (!info.firstFrameJpeg.empty()) {
+        pi->set_first_frame_jpeg(info.firstFrameJpeg.data(), info.firstFrameJpeg.size());
+    }
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::StartStream(grpc::ServerContext*,
+                                        const vision::worker::StreamConfigRequest* request,
+                                        vision::common::StatusReply* response)
+{
+    auto cfg = protoToStreamConfig(*request);
+    std::string err;
+    const bool ok = m_streamHub.startStream(cfg, err);
+    response->set_ok(ok);
+    response->set_message(ok ? "stream_started" : err);
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::StopStream(grpc::ServerContext*,
+                                       const vision::worker::StreamIdRequest* request,
+                                       vision::common::StatusReply* response)
+{
+    m_streamHub.stopStream(request->stream_id());
+    response->set_ok(true);
+    response->set_message("stream_stopped");
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::StreamPreview(
+    grpc::ServerContext* context,
+    const vision::worker::StreamIdRequest* request,
+    grpc::ServerWriter<vision::worker::OverlayFrame>* writer)
+{
+    const std::string sid = request->stream_id();
+    auto sub = m_streamHub.subscribe(sid, StreamSubscriberOptions{10, 2, true}, nullptr);
+    if (!sub) {
+        return grpc::Status(grpc::StatusCode::NOT_FOUND, "stream not active");
+    }
+    struct UnsubGuard {
+        StreamHub* hub;
+        std::shared_ptr<StreamSubscriber> sub;
+        ~UnsubGuard() { hub->unsubscribe(sub); }
+    } guard{&m_streamHub, sub};
+
+    while (!context->IsCancelled() && m_running.load(std::memory_order_acquire)) {
+        HubFrame hf;
+        if (!sub->pop(hf, 200)) continue;
+        if (!hf.image || hf.image->empty()) continue;
+        auto jpg = hf.image->encodeJpeg(75);
+        vision::worker::OverlayFrame out;
+        out.set_deployment_id(sid);
+        out.set_frame_id(hf.frameId);
+        out.set_timestamp_ms(hf.timestampMs);
+        out.set_width(hf.image->width());
+        out.set_height(hf.image->height());
+        out.set_fps(10.0);
+        out.set_preview_jpeg(jpg.data(), jpg.size());
+        out.set_annotations_json("{}");
+        out.set_node_timings_json("{}");
+        out.set_activation_state("PREVIEW");
+        out.set_activation_reason("bare_stream");
+        out.set_alert_enabled(false);
+        if (!writer->Write(out)) break;
+    }
+    return grpc::Status::OK;
+}
+
+grpc::Status WorkerService::SetDeploymentActivation(
+    grpc::ServerContext*,
+    const vision::worker::ActivationUpdateRequest* request,
+    vision::common::StatusReply* response)
+{
+    std::shared_ptr<DagExecutor> exec;
+    {
+        std::lock_guard<std::mutex> lock(m_deployMutex);
+        auto it = m_deployments.find(request->deployment_id());
+        if (it != m_deployments.end()) exec = it->second;
+    }
+    if (!exec) {
+        response->set_ok(false);
+        response->set_message("deployment not found");
+        return grpc::Status::OK;
+    }
+    exec->setActivation(protoToActivation(*request));
+    response->set_ok(true);
+    response->set_message("activation_updated");
     return grpc::Status::OK;
 }
 

@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import {
   Box,
+  CalendarClock,
   Eye,
   GitBranch,
   LayoutDashboard,
   LogOut,
   Moon,
+  Radio,
   Settings,
   Sun,
   TriangleAlert,
@@ -20,10 +22,14 @@ import { LiveMonitorPage } from '@/pages/LiveMonitorPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { ModelsPage } from '@/pages/ModelsPage'
 import { PipelineStudioPage } from '@/pages/PipelineStudioPage'
+import { PoliciesPage } from '@/pages/PoliciesPage'
 import { SettingsPage } from '@/pages/SettingsPage'
+import { StreamsPage } from '@/pages/StreamsPage'
 
 const NAV_ITEMS = [
   { id: 'overview', label: '概览', icon: LayoutDashboard },
+  { id: 'streams', label: '视频流管理', icon: Radio },
+  { id: 'policies', label: '生效策略', icon: CalendarClock },
   { id: 'studio', label: '流程编排', icon: GitBranch },
   { id: 'monitor', label: '实时监控', icon: Video },
   { id: 'models', label: '模型库', icon: Box },
@@ -126,6 +132,10 @@ export function App() {
           {tab === 'overview' && (
             <DashboardPage onOpenMonitor={openMonitor} onNavigate={setTab} />
           )}
+          {tab === 'streams' && (
+            <StreamsPage onNavigate={setTab} onOpenMonitor={openMonitor} />
+          )}
+          {tab === 'policies' && <PoliciesPage />}
           {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}
           {tab === 'monitor' && <LiveMonitorPage initialDeploymentId={monitorDepId} />}
           {tab === 'models' && <ModelsPage />}

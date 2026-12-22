@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Eraser, Play, Save, Square, Wifi, WifiOff } from 'lucide-react'
+import { Ban, Eraser, Play, Save, Send, ShieldCheck, Square, Wifi, WifiOff, Zap } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -16,7 +16,9 @@ import { Label } from '@/components/ui/label'
 import {
   buildOverlayWsUrl,
   fetchDeployments,
+  fireTrigger,
   patchDeploymentNode,
+  setDeploymentOverride,
   startDeployment,
   stopDeployment,
 } from '@/lib/api'
@@ -220,6 +222,61 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     }
   }
 
+  const handleOverride = async (mode: 'force_on' | 'suppress' | 'clear') => {
+    if (!selectedDep) return
+    try {
+      await setDeploymentOverride(selectedDep.id, mode, 1800)
+      const labels = {
+        force_on: '已强制开启 30 分钟',
+        suppress: '已进入维护静默 30 分钟',
+        clear: '已清除人工覆写，恢复策略自动调度',
+      }
+      toast.success(labels[mode])
+      await loadDeps()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '设置覆写失败')
+    }
+  }
+
+  const handleTestTrigger = async () => {
+    if (!selectedDep) return
+    try {
+      const res = await fireTrigger({
+        eventType: 'plc_trigger',
+        source: 'monitor_ui',
+        streamId: selectedDep.streamId,
+        deploymentId: selectedDep.id,
+        payload: { test: true },
+      })
+      toast.success(`已发送测试触发事件 (命中 ${res.matchedDeployments.length} 个部署)`)
+      await loadDeps()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '发送测试触发失败')
+    }
+  }
+
+  const activationState = frame?.activationState || selectedDep?.activationState || 'active'
+  const activationReason = frame?.activationReason || selectedDep?.activationReason || ''
+  const alertEnabled = frame?.alertEnabled ?? true
+
+  const activationBadgeEl = (() => {
+    switch (activationState.toUpperCase()) {
+      case 'MANUAL_FORCE_ON':
+      case 'FORCED_ON':
+        return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">强制开启</Badge>
+      case 'STANDBY':
+        return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">待机</Badge>
+      case 'MANUAL_SUPPRESSED':
+      case 'SUPPRESSED':
+        return <Badge variant="secondary">维护静默</Badge>
+      case 'SUSPENDED_OFFLINE':
+        return <Badge variant="destructive">流离线挂起</Badge>
+      case 'ACTIVE':
+      default:
+        return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">生效中</Badge>
+    }
+  })()
+
   const judgement = frame?.annotations?.judgement
   const isOk = judgement ? (judgement.ok ?? judgement.pass ?? true) : null
   const nodeTimingEntries: Array<{ node_id: string; duration_us: number }> = !frame?.nodeTimings
@@ -234,7 +291,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-xl font-semibold tracking-tight">实时监控与叠加</h1>
           <Select value={selectedId} onValueChange={setSelectedId}>
             <SelectTrigger className="w-[280px]">
@@ -252,6 +309,11 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
             {connected ? <Wifi className="h-3 w-3 mr-1" /> : <WifiOff className="h-3 w-3 mr-1" />}
             {connected ? 'WS 已连接' : '未连接'}
           </Badge>
+          {selectedDep && (
+            <div className="flex items-center gap-1.5" title={activationReason || undefined}>
+              {activationBadgeEl}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -311,6 +373,76 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         </Card>
 
         <div className="space-y-4">
+          {selectedDep && (
+            <Card>
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5">
+                    <ShieldCheck className="h-4 w-4" />
+                    生效策略控制
+                  </span>
+                  {activationBadgeEl}
+                </CardTitle>
+                <CardDescription className="text-[11px] font-mono truncate" title={activationReason}>
+                  {activationReason || '默认持续运行'}
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-xs">
+                <div className="space-y-1 text-[11px]">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-muted-foreground">绑定视频流</span>
+                    <span className="font-mono truncate">{selectedDep.streamId || '内置源'}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-muted-foreground">绑定策略</span>
+                    <span className="font-mono truncate">{selectedDep.policyId || '无'}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-muted-foreground">告警通道</span>
+                    <span className="font-mono">{alertEnabled ? 'ENABLED' : 'MUTED'}</span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-[11px] flex-1"
+                    onClick={() => void handleOverride('force_on')}
+                  >
+                    <Zap className="h-3 w-3 mr-1 shrink-0" />
+                    强制开启
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-[11px] flex-1"
+                    onClick={() => void handleOverride('suppress')}
+                  >
+                    <Ban className="h-3 w-3 mr-1 shrink-0" />
+                    维护静默
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => void handleOverride('clear')}
+                  >
+                    清除覆写
+                  </Button>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="w-full h-7 text-xs"
+                  onClick={() => void handleTestTrigger()}
+                >
+                  <Send className="h-3 w-3 mr-1" />
+                  发送测试触发 (plc_trigger)
+                </Button>
+              </CardContent>
+            </Card>
+          )}
+
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm">实时指标</CardTitle>

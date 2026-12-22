@@ -1,21 +1,34 @@
 find_package(OpenCV REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(Boost REQUIRED COMPONENTS system)
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 find_package(nlohmann_json 3 REQUIRED)
 
 pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+pkg_check_modules(NICE REQUIRED IMPORTED_TARGET nice)
+pkg_check_modules(SRTP2 REQUIRED IMPORTED_TARGET libsrtp2)
+pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 
 add_library(vision_engine_lib STATIC
   MediaSource.cpp
   DagExecutor.cpp
   WorkerService.cpp
+  stream/FFmpegVideoDecoder.cpp
+  stream/LiveStreamIn.cpp
+  stream/WhepStreamIn.cpp
+  stream/MotionDetector.cpp
+  stream/StreamHub.cpp
 )
 
 target_include_directories(vision_engine_lib
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/stream"
     "${VISION_ORT_DIR}/include"
+    ${Boost_INCLUDE_DIRS}
 )
 
 target_link_directories(vision_engine_lib
@@ -30,9 +43,16 @@ target_link_libraries(vision_engine_lib
     vision_auth
     onnxruntime
     ${OpenCV_LIBS}
+    Boost::system
+    OpenSSL::SSL
+    OpenSSL::Crypto
     nlohmann_json::nlohmann_json
     PkgConfig::GRPC
     PkgConfig::SPDLOG
+    PkgConfig::FFMPEG
+    PkgConfig::NICE
+    PkgConfig::SRTP2
+    PkgConfig::GLIB2
     Threads::Threads
 )
 

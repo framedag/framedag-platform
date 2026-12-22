@@ -1,0 +1,148 @@
+// Copyright (C) <2026> VisionFlow Platform
+// SPDX-License-Identifier: Apache-2.0
+//
+// StreamHub: owt-server MediaFrameMulticaster-style 1-to-N zero-copy fan-out,
+// independent subscriber FPS throttling, pre-roll ring buffer, and on_demand idle reaping.
+
+#ifndef VISION_STREAM_HUB_H_
+#define VISION_STREAM_HUB_H_
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "IStreamIn.h"
+#include "StreamTypes.h"
+
+namespace vision_engine {
+
+struct HubFrame {
+    std::shared_ptr<const vision_core::ImageBuffer> image;
+    uint64_t frameId = 0;
+    int64_t timestampMs = 0;
+};
+
+struct StreamSubscriberOptions {
+    int targetFps = 15;
+    size_t queueCapacity = 4;
+    bool dropOldest = true; // true: realtime_stream, false: strict_deterministic
+};
+
+class StreamSubscriber {
+public:
+    StreamSubscriber(std::string streamId, StreamSubscriberOptions opts);
+
+    bool pop(HubFrame& out, int timeoutMs = 250);
+    void push(const HubFrame& frame);
+    void setTargetFps(int fps);
+    void close();
+
+    uint64_t droppedFrames() const { return m_dropped.load(std::memory_order_relaxed); }
+    const std::string& streamId() const { return m_streamId; }
+
+private:
+    std::string m_streamId;
+    std::atomic<int> m_targetFps{15};
+    size_t m_capacity = 4;
+    bool m_dropOldest = true;
+    std::atomic<bool> m_closed{false};
+    std::atomic<uint64_t> m_dropped{0};
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<HubFrame> m_queue;
+    std::chrono::steady_clock::time_point m_lastAccept{};
+};
+
+struct StreamSnapshot {
+    uint64_t frameId = 0;
+    int64_t timestampMs = 0;
+    int width = 0;
+    int height = 0;
+    double fps = 0.0;
+    std::vector<uint8_t> jpeg;
+    std::string status = "idle";
+    std::string codec;
+};
+
+class StreamHub {
+public:
+    using StatusCallback = std::function<void(const StreamStatusUpdate&)>;
+
+    StreamHub();
+    ~StreamHub();
+
+    StreamHub(const StreamHub&) = delete;
+    StreamHub& operator=(const StreamHub&) = delete;
+
+    void setStatusCallback(StatusCallback cb);
+
+    bool startStream(const StreamConfig& cfg, std::string& errorOut);
+    void stopStream(const std::string& streamId);
+    bool hasStream(const std::string& streamId) const;
+    bool isStreamRunning(const std::string& streamId) const;
+
+    std::shared_ptr<StreamSubscriber> subscribe(const std::string& streamId,
+                                                const StreamSubscriberOptions& opts,
+                                                const StreamConfig* autoStartCfg = nullptr);
+    void unsubscribe(const std::shared_ptr<StreamSubscriber>& sub);
+
+    std::vector<HubFrame> copyPreRollFrames(const std::string& streamId) const;
+    StreamSnapshot latestSnapshot(const std::string& streamId) const;
+    uint64_t decodedFrames(const std::string& streamId) const;
+    size_t subscriberCount(const std::string& streamId) const;
+
+    static bool probeStream(const StreamConfig& cfg,
+                            int timeoutMs,
+                            StreamProbeInfo& outInfo,
+                            std::string& errorOut);
+
+    void shutdown();
+
+private:
+    struct Session {
+        StreamConfig cfg;
+        std::unique_ptr<IStreamIn> ingest;
+        bool running = false;
+        std::string status = "idle";
+        double fps = 0.0;
+        int64_t bitrateKbps = 0;
+        int width = 0;
+        int height = 0;
+        std::string codec;
+        std::atomic<uint64_t> decodedFrames{0};
+
+        std::vector<std::shared_ptr<StreamSubscriber>> subscribers;
+        std::deque<HubFrame> preRoll;
+        std::chrono::steady_clock::time_point lastPreRoll{};
+        std::chrono::steady_clock::time_point lastSubscriberLeft = std::chrono::steady_clock::now();
+        HubFrame latest;
+    };
+
+    std::unique_ptr<IStreamIn> createIngest(const StreamConfig& cfg);
+    void startSessionLocked(const std::shared_ptr<Session>& s);
+    void stopSessionIngest(const std::shared_ptr<Session>& s);
+    void onFrame(const std::shared_ptr<Session>& s,
+                 std::shared_ptr<const vision_core::ImageBuffer> img,
+                 uint64_t seq);
+    void reaperLoop();
+
+    mutable std::mutex m_mutex;
+    std::unordered_map<std::string, std::shared_ptr<Session>> m_sessions;
+    StatusCallback m_onStatus;
+
+    std::atomic<bool> m_alive{true};
+    std::thread m_reaperThread;
+};
+
+} // namespace vision_engine
+
+#endif // VISION_STREAM_HUB_H_

@@ -35,6 +35,21 @@ target_compile_definitions(test_python_sandbox PRIVATE
 )
 add_test(NAME python_shm_sandbox COMMAND test_python_sandbox)
 
+add_executable(test_stream_hub test_stream_hub.cpp)
+target_link_libraries(test_stream_hub PRIVATE vision_engine_lib GTest::gtest_main)
+set_target_properties(test_stream_hub PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
+add_test(NAME stream_hub_and_ffmpeg COMMAND test_stream_hub)
+
+add_executable(test_whep_native test_whep_native.cpp)
+target_link_libraries(test_whep_native PRIVATE vision_engine_lib Boost::system GTest::gtest_main)
+set_target_properties(test_whep_native PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
+add_test(NAME whep_native_client COMMAND test_whep_native)
+
+add_executable(test_policy_engine test_policy_engine.cpp)
+target_link_libraries(test_policy_engine PRIVATE vision_control_plane_lib vision_engine_lib GTest::gtest_main)
+set_target_properties(test_policy_engine PROPERTIES BUILD_RPATH "${VISION_ORT_DIR}/lib")
+add_test(NAME policy_engine_and_triggers COMMAND test_policy_engine)
+
 add_executable(test_control_plane test_control_plane.cpp)
 target_link_libraries(test_control_plane PRIVATE
   vision_control_plane_lib

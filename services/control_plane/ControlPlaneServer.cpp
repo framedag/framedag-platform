@@ -32,8 +32,10 @@ namespace {
 
 const std::vector<std::string> kAllAdminScopes = {
     "pipelines:read",   "pipelines:write", "models:read",    "models:write",
-    "deployments:read", "deployments:write", "events:read",  "events:write",
-    "datasets:export",  "workers:read",    "keys:manage",    "audit:read",
+    "streams:read",     "streams:write",   "policies:read",  "policies:write",
+    "triggers:fire",    "deployments:read","deployments:write", "events:read",
+    "events:write",     "datasets:export", "workers:read",   "keys:manage",
+    "audit:read",
 };
 
 int64_t nowSec() {
@@ -281,6 +283,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
 
     m_running.store(true);
     m_acceptThread = std::thread([this]() { acceptLoop(); });
+    m_policyThread = std::thread([this]() { policyLoop(); });
 
     spdlog::info("VisionControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
                  m_boundHttpPort);
@@ -290,6 +293,9 @@ bool ControlPlaneServer::start(std::string& errorOut) {
 
 void ControlPlaneServer::stop() {
     if (!m_running.exchange(false)) return;
+    if (m_policyThread.joinable()) {
+        m_policyThread.join();
+    }
     if (m_acceptor && m_boundHttpPort > 0) {
         try {
             net::io_context wakeIoc;
@@ -314,6 +320,85 @@ void ControlPlaneServer::stop() {
     }
     m_acceptor.reset();
     m_ioc.reset();
+}
+
+void ControlPlaneServer::fillStreamConfigProto(const nlohmann::json& s,
+                                               vision::worker::StreamConfigRequest* out) {
+    if (!out) return;
+    out->set_stream_id(s.value("id", ""));
+    out->set_protocol(s.value("protocol", "test_pattern"));
+    out->set_uri(s.value("uri", ""));
+    out->set_auth_json(s.value("auth", nlohmann::json::object()).dump());
+    out->set_ingest_mode(s.value("ingestMode", "pull"));
+    out->set_lifecycle_mode(s.value("lifecycleMode", "on_demand"));
+    out->set_idle_timeout_sec(s.value("idleTimeoutSec", 30));
+    out->set_pre_roll_sec(s.value("preRollSec", 0));
+    out->set_reconnect_json(s.value("reconnect", nlohmann::json::object()).dump());
+    out->set_extra_json(s.value("extra", nlohmann::json::object()).dump());
+}
+
+void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool forcePush) {
+    if (dep.value("status", "") != "running") return;
+    const std::string depId = dep.value("id", "");
+    const std::string polId = dep.value("policyId", "");
+    const std::string streamId = dep.value("streamId", "");
+    nlohmann::json pol = nlohmann::json::object();
+    if (!polId.empty()) {
+        if (auto p = m_store.findPolicy(polId)) pol = *p;
+    }
+
+    bool streamOnline = true;
+    if (!streamId.empty()) {
+        if (auto s = m_store.findStream(streamId, false)) {
+            const std::string st = s->value("status", "idle");
+            streamOnline = (st != "offline" && st != "error");
+        }
+    }
+
+    const auto eval = m_policyEngine.evaluate(
+        depId, pol, streamOnline, dep.value("manualOverride", nlohmann::json::object()), nowMs());
+    const std::string prevState = dep.value("activationState", "");
+    const std::string prevReason = dep.value("activationReason", "");
+
+    if (!forcePush && eval.activationState == prevState && eval.reason == prevReason &&
+        !eval.flushPreRoll) {
+        return;
+    }
+
+    m_store.updateDeploymentActivation(depId, eval.activationState, eval.reason);
+    const std::string waddr = resolveWorkerAddress(dep.value("workerId", ""));
+    if (waddr.empty()) return;
+
+    auto stub = getWorkerStub(waddr);
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+    vision::worker::ActivationUpdateRequest req;
+    req.set_deployment_id(depId);
+    req.set_active(eval.active);
+    req.set_target_fps(eval.targetFps);
+    req.set_alert_enabled(eval.alertEnabled);
+    req.set_activation_state(eval.activationState);
+    req.set_reason(eval.reason);
+    req.set_flush_pre_roll(eval.flushPreRoll);
+    req.set_motion_config_json(eval.motionConfig.dump());
+    vision::common::StatusReply rep;
+    stub->SetDeploymentActivation(&ctx, req, &rep);
+}
+
+void ControlPlaneServer::policyLoop() {
+    while (m_running.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        if (!m_running.load()) break;
+        try {
+            auto deps = m_store.listDeployments();
+            for (const auto& d : deps) {
+                if (d.value("status", "") == "running") {
+                    reconcileDeployment(d, false);
+                }
+            }
+        } catch (...) {
+        }
+    }
 }
 
 void ControlPlaneServer::acceptLoop() {
@@ -593,8 +678,37 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::ReportEvent(
     const vision::common::VisionEvent* request,
     vision::common::StatusReply* response) {
     m_owner->handleReportEvent(*request);
+
+    // Evaluate cross-stream visual cascade rules
+    auto deps = m_owner->m_store.listDeployments();
+    nlohmann::json polMap = nlohmann::json::object();
+    for (const auto& p : m_owner->m_store.listPolicies()) {
+        polMap[p.value("id", "")] = p;
+    }
+    auto woken = m_owner->m_policyEngine.onVisionEvent(
+        request->deployment_id(), request->kind(), request->confidence(), deps, polMap, nowMs());
+    for (const auto& depId : woken) {
+        if (auto d = m_owner->m_store.findDeployment(depId)) {
+            m_owner->reconcileDeployment(*d, true);
+        }
+    }
+
     response->set_ok(true);
     response->set_message("event_recorded");
+    return grpc::Status::OK;
+}
+
+grpc::Status ControlPlaneServer::GrpcControlImpl::ReportStreamStatus(
+    grpc::ServerContext* /*context*/,
+    const vision::common::StreamStatusEvent* request,
+    vision::common::StatusReply* response) {
+    const int64_t ts = request->timestamp_ms() > 0 ? request->timestamp_ms() : nowMs();
+    m_owner->m_store.updateStreamStatus(
+        request->stream_id(), request->status(), request->fps(), request->bitrate_kbps(),
+        request->width(), request->height(), request->codec(), request->last_error(),
+        request->status() == "online" ? ts : 0);
+    response->set_ok(true);
+    response->set_message("status_updated");
     return grpc::Status::OK;
 }
 
@@ -743,7 +857,70 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         {"annotations",
                          parseJsonSafe(frame.annotations_json(), nlohmann::json::object())},
                         {"nodeTimings",
-                         parseJsonSafe(frame.node_timings_json(), nlohmann::json::array())},
+                         parseJsonSafe(frame.node_timings_json(), nlohmann::json::object())},
+                        {"activationState", frame.activation_state()},
+                        {"activationReason", frame.activation_reason()},
+                        {"alertEnabled", frame.alert_enabled()},
+                    };
+                    ws.write(net::buffer(msg.dump()), ec);
+                    if (ec) {
+                        ctx.TryCancel();
+                        break;
+                    }
+                }
+                ctx.TryCancel();
+                ws.close(websocket::close_code::normal, ec);
+                return;
+            }
+
+            static const std::regex wsStreamRe("^/v1/ws/streams/([^/]+)/preview$");
+            if (std::regex_match(path, m, wsStreamRe)) {
+                const std::string sid = m[1].str();
+                auto qtok = query.count("token") ? query["token"] : "";
+                auto principal = authenticate(authHeader, qtok);
+                auto streamDoc = m_store.findStream(sid, true);
+                if (!principal.authenticated || !principal.hasScope("streams:read") || !streamDoc) {
+                    auto r = makeJsonResp(http::status::unauthorized,
+                                          {{"error", "unauthorized_or_not_found"}}, cors);
+                    http::write(socket, r, ec);
+                    return;
+                }
+                auto waddr = resolveWorkerAddress(streamDoc->value("workerId", ""));
+                if (waddr.empty()) {
+                    auto r = makeJsonResp(http::status::service_unavailable,
+                                          {{"error", "no_worker_available"}}, cors);
+                    http::write(socket, r, ec);
+                    return;
+                }
+                auto stub = getWorkerStub(waddr);
+                // Ensure stream is started before previewing
+                {
+                    grpc::ClientContext sctx;
+                    vision::worker::StreamConfigRequest sreq;
+                    fillStreamConfigProto(*streamDoc, &sreq);
+                    vision::common::StatusReply srep;
+                    stub->StartStream(&sctx, sreq, &srep);
+                }
+
+                websocket::stream<tcp::socket> ws(std::move(socket));
+                ws.accept(req, ec);
+                if (ec) return;
+                ws.text(true);
+
+                grpc::ClientContext ctx;
+                vision::worker::StreamIdRequest preq;
+                preq.set_stream_id(sid);
+                auto reader = stub->StreamPreview(&ctx, preq);
+                vision::worker::OverlayFrame frame;
+                while (m_running.load() && reader->Read(&frame)) {
+                    nlohmann::json msg = {
+                        {"streamId", sid},
+                        {"frameId", frame.frame_id()},
+                        {"timestampMs", frame.timestamp_ms()},
+                        {"width", frame.width()},
+                        {"height", frame.height()},
+                        {"fps", frame.fps()},
+                        {"previewJpegBase64", vision_auth::base64Encode(frame.preview_jpeg())},
                     };
                     ws.write(net::buffer(msg.dump()), ec);
                     if (ec) {
@@ -1465,7 +1642,25 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 return;
             }
             const std::string depId = body.value("id", "dep_" + vision_auth::randomHex(6));
-            const auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
+            const std::string streamId = body.value("streamId", "");
+            const std::string policyId = body.value("policyId", "");
+            auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
+            if (!streamId.empty() && dag.contains("nodes") && dag["nodes"].is_array()) {
+                for (auto& n : dag["nodes"]) {
+                    if (n.value("type", "").rfind("source.", 0) == 0) {
+                        n["type"] = "source.managed_stream";
+                        n["config"] = {{"stream_id", streamId}};
+                        break;
+                    }
+                }
+            }
+            nlohmann::json polDoc = nlohmann::json::object();
+            if (!policyId.empty()) {
+                if (auto p = m_store.findPolicy(policyId)) polDoc = *p;
+            }
+            const auto initEval = m_policyEngine.evaluate(
+                depId, polDoc, true, nlohmann::json::object(), nowMs());
+
             nlohmann::json doc = {
                 {"id", depId},
                 {"name", body.value("name", pipe->value("name", depId))},
@@ -1473,6 +1668,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 {"workerId", w->id},
                 {"status", "stopped"},
                 {"dag", dag},
+                {"streamId", streamId},
+                {"policyId", policyId},
+                {"activationState", initEval.activationState},
+                {"activationReason", initEval.reason},
             };
             m_store.insertDeployment(doc);
             if (body.value("autoStart", true)) {
@@ -1485,6 +1684,21 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 for (const auto& [mid, mp] : collectModelPaths()) {
                     (*dreq.mutable_model_paths())[mid] = mp;
                 }
+                if (!streamId.empty()) {
+                    dreq.set_stream_id(streamId);
+                    if (auto s = m_store.findStream(streamId, true)) {
+                        fillStreamConfigProto(*s, dreq.mutable_stream_config());
+                    }
+                }
+                auto* ia = dreq.mutable_initial_activation();
+                ia->set_deployment_id(depId);
+                ia->set_active(initEval.active);
+                ia->set_target_fps(initEval.targetFps);
+                ia->set_alert_enabled(initEval.alertEnabled);
+                ia->set_activation_state(initEval.activationState);
+                ia->set_reason(initEval.reason);
+                ia->set_motion_config_json(initEval.motionConfig.dump());
+
                 vision::common::StatusReply drep;
                 auto st = stub->DeployPipeline(&ctx, dreq, &drep);
                 if (st.ok() && drep.ok()) {
@@ -1819,6 +2033,411 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             std::string body(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size());
             send(makeBinaryResp(http::status::ok, "application/zip", std::move(body),
                                 "attachment; filename=\"visionflow_" + fmt + ".zip\"", cors));
+            return;
+        }
+
+        // Streams Management
+        if (req.method() == http::verb::get && path == "/v1/streams") {
+            if (!requireScope("streams:read")) return;
+            send(makeJsonResp(http::status::ok, {{"streams", m_store.listStreams(false)}}, cors));
+            return;
+        }
+        if (req.method() == http::verb::post && path == "/v1/streams/ingest-hook") {
+            if (!requireScope("streams:write")) return;
+            auto body = parseJsonSafe(req.body());
+            const std::string action = body.value("action", "publish");
+            const std::string sid = body.value("streamId", body.value("stream_id", ""));
+            if (sid.empty()) {
+                send(makeJsonResp(http::status::bad_request, {{"error", "missing_stream_id"}}, cors));
+                return;
+            }
+            if (action == "publish" || action == "online") {
+                if (!m_store.findStream(sid, false)) {
+                    m_store.insertStream({
+                        {"id", sid},
+                        {"name", body.value("name", sid)},
+                        {"protocol", body.value("protocol", "rtsp")},
+                        {"uri", body.value("uri", "")},
+                        {"ingestMode", "push"},
+                        {"lifecycleMode", body.value("lifecycleMode", "always_on")},
+                        {"tags", body.value("tags", nlohmann::json::array({"push"}))},
+                    });
+                }
+                m_store.updateStreamStatus(sid, "online", body.value("fps", 0.0),
+                                           body.value<int64_t>("bitrateKbps", 0),
+                                           body.value("width", 0), body.value("height", 0),
+                                           body.value("codec", ""), "", nowMs());
+            } else {
+                m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", "push_disconnected", 0);
+            }
+            send(makeJsonResp(http::status::ok, {{"ok", true}, {"streamId", sid}}, cors));
+            return;
+        }
+        if (req.method() == http::verb::post && path == "/v1/streams") {
+            if (!requireScope("streams:write")) return;
+            auto body = parseJsonSafe(req.body());
+            const std::string sid = body.value("id", "str_" + vision_auth::randomHex(6));
+            body["id"] = sid;
+            if (!m_store.insertStream(body)) {
+                send(makeJsonResp(http::status::conflict, {{"error", "stream_exists"}}, cors));
+                return;
+            }
+            m_store.appendAuditLog(principal.subject, principal.actorType, "stream.create", sid,
+                                   "ok", body.value("protocol", "rtsp"));
+            send(makeJsonResp(http::status::created, *m_store.findStream(sid, false), cors));
+            return;
+        }
+        {
+            static const std::regex strRe("^/v1/streams/([^/]+)$");
+            static const std::regex strProbeRe("^/v1/streams/([^/]+)/probe$");
+            static const std::regex strActRe("^/v1/streams/([^/]+)/(start|stop)$");
+            static const std::regex strSnapRe("^/v1/streams/([^/]+)/snapshot$");
+            std::smatch m;
+            if (req.method() == http::verb::get && std::regex_match(path, m, strRe)) {
+                if (!requireScope("streams:read")) return;
+                auto s = m_store.findStream(m[1].str(), false);
+                if (!s) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                send(makeJsonResp(http::status::ok, *s, cors));
+                return;
+            }
+            if (req.method() == http::verb::put && std::regex_match(path, m, strRe)) {
+                if (!requireScope("streams:write")) return;
+                auto body = parseJsonSafe(req.body());
+                if (!m_store.updateStream(m[1].str(), body)) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                m_store.appendAuditLog(principal.subject, principal.actorType, "stream.update",
+                                       m[1].str(), "ok");
+                send(makeJsonResp(http::status::ok, *m_store.findStream(m[1].str(), false), cors));
+                return;
+            }
+            if (req.method() == http::verb::delete_ && std::regex_match(path, m, strRe)) {
+                if (!requireScope("streams:write")) return;
+                const std::string sid = m[1].str();
+                auto s = m_store.findStream(sid, false);
+                if (s) {
+                    auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+                    if (!waddr.empty()) {
+                        auto stub = getWorkerStub(waddr);
+                        grpc::ClientContext ctx;
+                        vision::worker::StreamIdRequest sr;
+                        sr.set_stream_id(sid);
+                        vision::common::StatusReply rep;
+                        stub->StopStream(&ctx, sr, &rep);
+                    }
+                }
+                const bool ok = m_store.deleteStream(sid);
+                m_store.appendAuditLog(principal.subject, principal.actorType, "stream.delete", sid,
+                                       ok ? "ok" : "not_found");
+                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                                  cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, strProbeRe)) {
+                if (!requireScope("streams:write")) return;
+                const std::string sid = m[1].str();
+                auto s = m_store.findStream(sid, true);
+                if (!s) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+                if (waddr.empty()) {
+                    send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "no_worker_available"}}, cors));
+                    return;
+                }
+                auto stub = getWorkerStub(waddr);
+                grpc::ClientContext ctx;
+                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
+                vision::worker::ProbeStreamRequest preq;
+                preq.set_stream_id(sid);
+                preq.set_protocol(s->value("protocol", "test_pattern"));
+                preq.set_uri(s->value("uri", ""));
+                preq.set_auth_json(s->value("auth", nlohmann::json::object()).dump());
+                preq.set_extra_json(s->value("extra", nlohmann::json::object()).dump());
+                preq.set_timeout_ms(8000);
+                vision::worker::ProbeStreamReply prep;
+                auto st = stub->ProbeStream(&ctx, preq, &prep);
+                if (!st.ok() || !prep.ok()) {
+                    const std::string emsg = st.ok() ? prep.error() : st.error_message();
+                    m_store.updateStreamStatus(sid, "error", 0, 0, 0, 0, "", emsg, 0);
+                    send(makeJsonResp(http::status::bad_gateway,
+                                      {{"ok", false}, {"error", "probe_failed"}, {"detail", emsg}},
+                                      cors));
+                    return;
+                }
+                const auto& info = prep.info();
+                if (!info.first_frame_jpeg().empty()) {
+                    const auto snapPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" /
+                                           ("stream_" + sid + ".jpg"))
+                                              .string();
+                    writeFileBytes(snapPath, info.first_frame_jpeg().data(),
+                                   info.first_frame_jpeg().size());
+                }
+                nlohmann::json pinfo = {
+                    {"codec", info.codec()},
+                    {"width", info.width()},
+                    {"height", info.height()},
+                    {"fps", info.fps()},
+                    {"bitrateKbps", info.bitrate_kbps()},
+                    {"probedAtMs", nowMs()},
+                };
+                m_store.updateStreamProbeInfo(sid, pinfo);
+                send(makeJsonResp(
+                    http::status::ok,
+                    {{"ok", true},
+                     {"info", pinfo},
+                     {"firstFrameJpegBase64", vision_auth::base64Encode(info.first_frame_jpeg())},
+                     {"stream", *m_store.findStream(sid, false)}},
+                    cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, strActRe)) {
+                if (!requireScope("streams:write")) return;
+                const std::string sid = m[1].str();
+                const std::string act = m[2].str();
+                auto s = m_store.findStream(sid, true);
+                if (!s) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+                if (waddr.empty()) {
+                    send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "no_worker_available"}}, cors));
+                    return;
+                }
+                auto stub = getWorkerStub(waddr);
+                grpc::ClientContext ctx;
+                vision::common::StatusReply rep;
+                grpc::Status st;
+                if (act == "start") {
+                    vision::worker::StreamConfigRequest sreq;
+                    fillStreamConfigProto(*s, &sreq);
+                    st = stub->StartStream(&ctx, sreq, &rep);
+                    if (st.ok() && rep.ok()) {
+                        m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "", "", 0);
+                    }
+                } else {
+                    vision::worker::StreamIdRequest sr;
+                    sr.set_stream_id(sid);
+                    st = stub->StopStream(&ctx, sr, &rep);
+                    if (st.ok()) {
+                        m_store.updateStreamStatus(sid, "stopped", 0, 0, 0, 0, "", "", 0);
+                    }
+                }
+                if (!st.ok() || !rep.ok()) {
+                    send(makeJsonResp(http::status::bad_gateway,
+                                      {{"error", act + "_failed"},
+                                       {"detail", st.ok() ? rep.message() : st.error_message()}},
+                                      cors));
+                    return;
+                }
+                send(makeJsonResp(http::status::ok, *m_store.findStream(sid, false), cors));
+                return;
+            }
+            if (req.method() == http::verb::get && std::regex_match(path, m, strSnapRe)) {
+                if (!requireScope("streams:read")) return;
+                const auto snapPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" /
+                                       ("stream_" + m[1].str() + ".jpg"))
+                                          .string();
+                auto bytes = readFileBytes(snapPath);
+                if (bytes.empty()) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "snapshot_not_found"}},
+                                      cors));
+                    return;
+                }
+                send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", cors));
+                return;
+            }
+        }
+
+        // Activation Policies
+        if (req.method() == http::verb::get && path == "/v1/policies") {
+            if (!requireScope("policies:read")) return;
+            send(makeJsonResp(http::status::ok, {{"policies", m_store.listPolicies()}}, cors));
+            return;
+        }
+        if (req.method() == http::verb::post && path == "/v1/policies") {
+            if (!requireScope("policies:write")) return;
+            auto body = parseJsonSafe(req.body());
+            const std::string pid = body.value("id", "pol_" + vision_auth::randomHex(6));
+            body["id"] = pid;
+            if (!m_store.insertPolicy(body)) {
+                send(makeJsonResp(http::status::conflict, {{"error", "policy_exists"}}, cors));
+                return;
+            }
+            m_store.appendAuditLog(principal.subject, principal.actorType, "policy.create", pid,
+                                   "ok");
+            send(makeJsonResp(http::status::created, *m_store.findPolicy(pid), cors));
+            return;
+        }
+        {
+            static const std::regex polRe("^/v1/policies/([^/]+)$");
+            static const std::regex polSimRe("^/v1/policies/([^/]+)/simulate$");
+            std::smatch m;
+            if (req.method() == http::verb::get && std::regex_match(path, m, polRe)) {
+                if (!requireScope("policies:read")) return;
+                auto p = m_store.findPolicy(m[1].str());
+                if (!p) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                send(makeJsonResp(http::status::ok, *p, cors));
+                return;
+            }
+            if (req.method() == http::verb::put && std::regex_match(path, m, polRe)) {
+                if (!requireScope("policies:write")) return;
+                auto body = parseJsonSafe(req.body());
+                if (!m_store.updatePolicy(m[1].str(), body)) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                // Re-evaluate all running deployments bound to this policy
+                for (const auto& d : m_store.listDeployments()) {
+                    if (d.value("status", "") == "running" && d.value("policyId", "") == m[1].str()) {
+                        reconcileDeployment(d, true);
+                    }
+                }
+                m_store.appendAuditLog(principal.subject, principal.actorType, "policy.update",
+                                       m[1].str(), "ok");
+                send(makeJsonResp(http::status::ok, *m_store.findPolicy(m[1].str()), cors));
+                return;
+            }
+            if (req.method() == http::verb::delete_ && std::regex_match(path, m, polRe)) {
+                if (!requireScope("policies:write")) return;
+                const bool ok = m_store.deletePolicy(m[1].str());
+                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                                  cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, polSimRe)) {
+                if (!requireScope("policies:read")) return;
+                auto body = parseJsonSafe(req.body());
+                nlohmann::json pol;
+                if (body.contains("policy") && body["policy"].is_object()) {
+                    pol = body["policy"];
+                } else {
+                    auto found = m_store.findPolicy(m[1].str());
+                    if (!found) {
+                        send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                        return;
+                    }
+                    pol = *found;
+                }
+                const int64_t ts = body.value<int64_t>("epochMs", nowMs());
+                std::vector<std::string> evTypes;
+                if (body.contains("events") && body["events"].is_array()) {
+                    for (const auto& e : body["events"]) {
+                        if (e.is_string()) evTypes.push_back(e.get<std::string>());
+                    }
+                }
+                const bool simMotion = body.value("motion", false);
+                auto res = PolicyEngine::simulate(pol, ts, evTypes, simMotion);
+                send(makeJsonResp(http::status::ok,
+                                  {{"activationState", res.activationState},
+                                   {"active", res.active},
+                                   {"targetFps", res.targetFps},
+                                   {"alertEnabled", res.alertEnabled},
+                                   {"reason", res.reason},
+                                   {"matchedRules", res.matchedRules}},
+                                  cors));
+                return;
+            }
+        }
+
+        // Deployment policy binding & manual override
+        {
+            static const std::regex depPolRe("^/v1/deployments/([^/]+)/policy$");
+            static const std::regex depOvRe("^/v1/deployments/([^/]+)/override$");
+            std::smatch m;
+            if (req.method() == http::verb::patch && std::regex_match(path, m, depPolRe)) {
+                if (!requireScope("policies:write")) return;
+                const std::string depId = m[1].str();
+                auto body = parseJsonSafe(req.body());
+                if (!m_store.updateDeploymentPolicy(depId, body.value("policyId", ""),
+                                                    body.value("streamId", ""))) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
+                send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, depOvRe)) {
+                if (!requireScope("policies:write")) return;
+                const std::string depId = m[1].str();
+                auto body = parseJsonSafe(req.body());
+                const std::string mode = body.value("mode", "clear"); // force_on | suppress | clear
+                const int durSec = body.value("durationSec", 1800);
+                nlohmann::json ov = nlohmann::json::object();
+                if (mode != "clear") {
+                    ov = {
+                        {"mode", mode},
+                        {"expires_at_ms", durSec > 0 ? nowMs() + static_cast<int64_t>(durSec) * 1000 : 0},
+                        {"actor", principal.subject},
+                    };
+                }
+                if (!m_store.updateDeploymentOverride(depId, ov)) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
+                m_store.appendAuditLog(principal.subject, principal.actorType,
+                                       "deployment.override", depId, "ok", mode);
+                send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), cors));
+                return;
+            }
+        }
+
+        // External Trigger API & History
+        if (req.method() == http::verb::post && path == "/v1/triggers/fire") {
+            if (!requireScope("triggers:fire")) return;
+            auto body = parseJsonSafe(req.body());
+            ExternalTriggerEvent ev;
+            ev.eventType = body.value("eventType", body.value("event_type", "manual.trigger"));
+            ev.source = body.value("source", "api");
+            ev.streamId = body.value("streamId", body.value("stream_id", ""));
+            ev.deploymentId = body.value("deploymentId", body.value("deployment_id", ""));
+            ev.payload = body.value("payload", nlohmann::json::object());
+            ev.timestampMs = nowMs();
+
+            auto deps = m_store.listDeployments();
+            nlohmann::json polMap = nlohmann::json::object();
+            for (const auto& p : m_store.listPolicies()) polMap[p.value("id", "")] = p;
+            auto matched = m_policyEngine.fireExternalTrigger(ev, deps, polMap, ev.timestampMs);
+            for (const auto& depId : matched) {
+                if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
+            }
+            const std::string trgId = "trg_" + vision_auth::randomHex(6);
+            m_store.insertTriggerLog({
+                {"id", trgId},
+                {"eventType", ev.eventType},
+                {"source", ev.source},
+                {"streamId", ev.streamId},
+                {"deploymentId", ev.deploymentId},
+                {"payload", ev.payload},
+                {"matchedDeployments", matched},
+                {"timestampMs", ev.timestampMs},
+            });
+            send(makeJsonResp(http::status::ok,
+                              {{"ok", true},
+                               {"id", trgId},
+                               {"eventType", ev.eventType},
+                               {"matchedDeployments", matched}},
+                              cors));
+            return;
+        }
+        if (req.method() == http::verb::get && path == "/v1/triggers/history") {
+            if (!requireScope("policies:read")) return;
+            const int limit = query.count("limit") ? std::stoi(query["limit"]) : 100;
+            send(makeJsonResp(http::status::ok, {{"triggers", m_store.listTriggerLogs(limit)}},
+                              cors));
             return;
         }
 

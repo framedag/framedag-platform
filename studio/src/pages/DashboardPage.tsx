@@ -2,9 +2,11 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
   Box,
+  CalendarClock,
   Cpu,
   GitBranch,
   Play,
+  Radio,
   RefreshCw,
   Square,
   TriangleAlert,
@@ -82,6 +84,18 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
 
   const kpis = [
     {
+      label: '在线视频流',
+      value: stats ? `${stats.onlineStreams ?? 0} / ${stats.streams ?? 0}` : '—',
+      icon: Radio,
+      hint: '多协议 StreamHub 接入',
+    },
+    {
+      label: '生效策略',
+      value: stats?.policies ?? '—',
+      icon: CalendarClock,
+      hint: '时间窗 / 事件 / 级联',
+    },
+    {
       label: '运行中任务',
       value: stats ? `${stats.activeDeployments} / ${stats.deployments}` : '—',
       icon: Activity,
@@ -128,7 +142,7 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         {kpis.map((k) => {
           const Icon = k.icon
           return (
@@ -150,16 +164,16 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
         <Card className="lg:col-span-2">
           <CardHeader className="pb-3">
             <CardTitle className="text-base">部署任务</CardTitle>
-            <CardDescription>点击进入实时监控以查看 Canvas 叠加框与热更新 ROI</CardDescription>
+            <CardDescription>点击进入实时监控以查看 Canvas 叠加框、策略门控与热更新 ROI</CardDescription>
           </CardHeader>
           <CardContent className="p-0">
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>名称</TableHead>
-                  <TableHead>流水线</TableHead>
+                  <TableHead>绑定视频流</TableHead>
                   <TableHead>Worker</TableHead>
-                  <TableHead>状态</TableHead>
+                  <TableHead>状态 / 策略</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
@@ -173,22 +187,34 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
                 ) : (
                   deployments.map((d) => (
                     <TableRow key={d.id}>
-                      <TableCell className="font-medium">{d.name}</TableCell>
+                      <TableCell>
+                        <div className="font-medium text-sm">{d.name}</div>
+                        <div className="text-[11px] font-mono text-muted-foreground">
+                          {d.pipelineId}
+                        </div>
+                      </TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
-                        {d.pipelineId}
+                        {d.streamId || '内置源'}
                       </TableCell>
                       <TableCell className="text-xs font-mono">{d.workerId}</TableCell>
                       <TableCell>
-                        <Badge
-                          variant={d.status === 'running' ? 'default' : 'secondary'}
-                          className={
-                            d.status === 'running'
-                              ? 'bg-emerald-600 hover:bg-emerald-600 text-white'
-                              : ''
-                          }
-                        >
-                          {d.status === 'running' ? '运行中' : d.status === 'error' ? '异常' : '已停止'}
-                        </Badge>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge
+                            variant={d.status === 'running' ? 'default' : 'secondary'}
+                            className={
+                              d.status === 'running'
+                                ? 'bg-emerald-600 hover:bg-emerald-600 text-white'
+                                : ''
+                            }
+                          >
+                            {d.status === 'running' ? '运行中' : d.status === 'error' ? '异常' : '已停止'}
+                          </Badge>
+                          {d.activationState && d.status === 'running' && (
+                            <Badge variant="outline" className="text-[10px] font-mono">
+                              {d.activationState}
+                            </Badge>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell className="text-right space-x-1.5">
                         <Button

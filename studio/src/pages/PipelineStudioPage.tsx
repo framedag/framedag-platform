@@ -32,18 +32,30 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
   createDeployment,
   debugPipelineFrame,
   fetchOperators,
   fetchPipelines,
+  fetchPolicies,
+  fetchStreams,
   updatePipeline,
 } from '@/lib/api'
 import type {
+  ActivationPolicyInfo,
   DagSpec,
   DebugFrameResponse,
   NodeDebugOutput,
   OperatorDescriptor,
   PipelineInfo,
+  StreamInfo,
 } from '@/lib/types'
 
 interface FlowNodeData extends Record<string, unknown> {
@@ -134,6 +146,8 @@ interface Props {
 export function PipelineStudioPage({ onDeployed }: Props) {
   const [operators, setOperators] = useState<OperatorDescriptor[]>([])
   const [pipelines, setPipelines] = useState<PipelineInfo[]>([])
+  const [streams, setStreams] = useState<StreamInfo[]>([])
+  const [policies, setPolicies] = useState<ActivationPolicyInfo[]>([])
   const [selectedPipeId, setSelectedPipeId] = useState<string>('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<FlowNodeData>>([])
@@ -143,6 +157,12 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const [busy, setBusy] = useState(false)
   const [jsonDraft, setJsonDraft] = useState('')
   const [customImageB64, setCustomImageB64] = useState<string | undefined>(undefined)
+
+  // Deploy Dialog state
+  const [deployOpen, setDeployOpen] = useState(false)
+  const [deployName, setDeployName] = useState('')
+  const [deployStreamId, setDeployStreamId] = useState('__builtin__')
+  const [deployPolicyId, setDeployPolicyId] = useState('__none__')
 
   const opsMap = useMemo(() => {
     const m = new Map<string, OperatorDescriptor>()
@@ -165,9 +185,18 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   useEffect(() => {
     void (async () => {
       try {
-        const [ops, pipes] = await Promise.all([fetchOperators(), fetchPipelines()])
+        const [ops, pipes, strms, pols] = await Promise.all([
+          fetchOperators(),
+          fetchPipelines(),
+          fetchStreams().catch(() => [] as StreamInfo[]),
+          fetchPolicies().catch(() => [] as ActivationPolicyInfo[]),
+        ])
         setOperators(ops)
         setPipelines(pipes)
+        setStreams(strms)
+        setPolicies(pols)
+        if (strms.length > 0) setDeployStreamId(strms[0].id)
+        if (pols.length > 0) setDeployPolicyId(pols[0].id)
         const map = new Map(ops.map((o) => [o.typeId, o]))
         if (pipes.length > 0) {
           setSelectedPipeId(pipes[0].id)
@@ -319,16 +348,25 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     }
   }
 
+  const openDeployDialog = () => {
+    if (!currentPipe) return
+    setDeployName(`${currentPipe.name} 实例`)
+    setDeployOpen(true)
+  }
+
   const handleDeploy = async () => {
     if (!currentPipe) return
     setBusy(true)
     try {
       const dep = await createDeployment({
         pipelineId: currentPipe.id,
-        name: `${currentPipe.name} 实例`,
+        name: deployName.trim() || `${currentPipe.name} 实例`,
+        streamId: deployStreamId === '__builtin__' ? undefined : deployStreamId,
+        policyId: deployPolicyId === '__none__' ? undefined : deployPolicyId,
         autoStart: true,
       })
       toast.success(`已部署并启动: ${dep.name}`)
+      setDeployOpen(false)
       onDeployed(dep.id)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '部署失败')
@@ -397,7 +435,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             <Save className="h-3.5 w-3.5 mr-1.5" />
             保存
           </Button>
-          <Button size="sm" onClick={() => void handleDeploy()} disabled={busy}>
+          <Button size="sm" onClick={openDeployDialog} disabled={busy}>
             <Play className="h-3.5 w-3.5 mr-1.5" />
             部署并运行
           </Button>
@@ -406,7 +444,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Operator Palette */}
-        <Card className="lg:col-span-2">
+        <Card className="lg:col-span-3">
           <CardHeader className="py-3 px-3">
             <CardTitle className="text-sm">算子库 ({operators.length})</CardTitle>
           </CardHeader>
@@ -421,7 +459,9 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                     className="w-full overflow-hidden rounded-md border bg-card p-2 text-left hover:bg-accent transition-colors"
                   >
                     <div className="flex min-w-0 items-center justify-between gap-1">
-                      <span className="min-w-0 flex-1 text-xs font-medium truncate">{op.displayName}</span>
+                      <span className="min-w-0 flex-1 text-xs font-medium truncate" title={op.displayName}>
+                        {op.displayName}
+                      </span>
                       <Plus className="h-3 w-3 shrink-0 text-muted-foreground" />
                     </div>
                     <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
@@ -440,7 +480,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         </Card>
 
         {/* React Flow Canvas */}
-        <Card className="lg:col-span-7 overflow-hidden">
+        <Card className="lg:col-span-6 overflow-hidden">
           <div className="h-[560px] w-full">
             <ReactFlow
               nodes={nodes}
@@ -596,6 +636,69 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           )}
         </Card>
       )}
+
+      {/* Deploy Dialog */}
+      <Dialog open={deployOpen} onOpenChange={setDeployOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>部署流水线实例</DialogTitle>
+            <DialogDescription>
+              为 <code className="font-mono text-xs">{currentPipe?.id}</code> 绑定视频流源与生效策略后启动推理
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-1">
+            <div className="space-y-1.5">
+              <Label className="text-xs">部署实例名称</Label>
+              <Input
+                value={deployName}
+                onChange={(e) => setDeployName(e.target.value)}
+                placeholder="例如：1号传送带质检"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">绑定视频流 (StreamHub)</Label>
+              <Select value={deployStreamId} onValueChange={setDeployStreamId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="选择视频流" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__builtin__">使用流水线内置源节点</SelectItem>
+                  {streams.map((s) => (
+                    <SelectItem key={s.id} value={s.id}>
+                      {s.name} ({s.protocol})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">绑定生效策略 (Activation Policy)</Label>
+              <Select value={deployPolicyId} onValueChange={setDeployPolicyId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="选择生效策略" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">无策略（持续运行）</SelectItem>
+                  {policies.map((p) => (
+                    <SelectItem key={p.id} value={p.id}>
+                      {p.name} ({p.action_mode})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeployOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={() => void handleDeploy()} disabled={busy}>
+              <Play className="h-3.5 w-3.5 mr-1.5" />
+              {busy ? '部署中...' : '确认部署并运行'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

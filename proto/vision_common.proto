@@ -71,3 +71,25 @@ message VisionEvent {
   int32 image_width = 13;
   int32 image_height = 14;
 }
+
+message StreamProbeInfo {
+  string codec = 1;
+  int32 width = 2;
+  int32 height = 3;
+  double fps = 4;
+  int64 bitrate_kbps = 5;
+  bytes first_frame_jpeg = 6;
+}
+
+message StreamStatusEvent {
+  string stream_id = 1;
+  string worker_id = 2;
+  string status = 3; // registered | probing | idle | connecting | online | reconnecting | offline | stopped | error
+  double fps = 4;
+  int64 bitrate_kbps = 5;
+  int32 width = 6;
+  int32 height = 7;
+  string codec = 8;
+  string last_error = 9;
+  int64 timestamp_ms = 10;
+}
