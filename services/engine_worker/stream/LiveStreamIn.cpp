@@ -243,7 +243,7 @@ void LiveStreamIn::receiveLoop() {
         m_timeout.reset(8000);
 
         AVDictionary* opts = buildInputOptions(m_cfg);
-        int ret = avformat_open_input(&fmtCtx, effectiveUri.c_str(), inputFormatFor(m_cfg), &opts);
+        int ret = avformat_open_input(&fmtCtx, effectiveUri.c_str(), const_cast<AVInputFormat*>(inputFormatFor(m_cfg)), &opts);
         av_dict_free(&opts);
         if (ret < 0 || !fmtCtx) {
             if (fmtCtx) avformat_close_input(&fmtCtx);
@@ -425,7 +425,7 @@ bool LiveStreamIn::probe(const StreamConfig& cfg,
     fmtCtx->interrupt_callback = {&TimeoutHandler::checkInterrupt, &th};
 
     AVDictionary* opts = buildInputOptions(cfg);
-    int ret = avformat_open_input(&fmtCtx, effectiveUri.c_str(), inputFormatFor(cfg), &opts);
+    int ret = avformat_open_input(&fmtCtx, effectiveUri.c_str(), const_cast<AVInputFormat*>(inputFormatFor(cfg)), &opts);
     av_dict_free(&opts);
     if (ret < 0 || !fmtCtx) {
         if (fmtCtx) avformat_close_input(&fmtCtx);

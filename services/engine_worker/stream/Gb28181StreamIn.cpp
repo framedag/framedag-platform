@@ -321,7 +321,7 @@ void Gb28181StreamIn::decodeLoop() {
     fmtCtx->max_analyze_duration = 0;
 
     const AVInputFormat* mpegFmt = av_find_input_format("mpeg");
-    if (avformat_open_input(&fmtCtx, nullptr, mpegFmt, nullptr) < 0) {
+    if (avformat_open_input(&fmtCtx, nullptr, const_cast<AVInputFormat*>(mpegFmt), nullptr) < 0) {
         emitState("error", 0, 0, 0, 0, "mpeg-ps", "Failed to open MPEG-PS stream");
         avformat_free_context(fmtCtx);
         av_freep(&avioCtx->buffer);
