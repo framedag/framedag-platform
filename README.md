@@ -8,12 +8,12 @@
 
 FrameDAG 是一个独立部署的帧级机器视觉 / 计算机视觉算法编排与推理平台，采用 **纯 C++20 核心执行引擎（OpenCV + ONNX Runtime）**、**独立 Python 共享内存算子沙箱（POSIX `/dev/shm` + UDS 零拷贝）**、**现代认证控制面（Ed25519 JWT / `HttpOnly` Refresh 轮换 / 前缀化 Scoped API Key / OIDC JWKS）** 与 **React Flow Web Studio（FrameDAG Studio）**。
 
-> 可选集成：FrameDAG 支持独立运行（内置 `source.test_pattern`、`source.video_or_rtsp` 与 WebSocket 叠加预览），也可通过标准 WHIP/WHEP/REST 与 `owt-server` 对接。品牌标识与技术命名规范见 [`BRAND.md`](BRAND.md)。
+> 可选集成：FrameDAG 支持独立运行（内置 `source.test_pattern`、`source.video_or_rtsp` 与 WebSocket 叠加预览），也可通过标准 WHIP/WHEP/REST 与 `framedag`（FrameDAG WebRTC 媒体服务器）对接。品牌标识与技术命名规范见 [`BRAND.md`](BRAND.md)。
 
 ## 架构总览
 
 ```text
-framedag/
+framedag-platform/
 ├── BRAND.md                    # 品牌规范（FrameDAG 命名、配色、Logo 用法）
 ├── brand/framedag-mark.svg     # 品牌图形标识
 ├── proto/                      # gRPC / Protobuf 契约 (FrameDAGWorkerService / FrameDAGControlService)
@@ -83,7 +83,7 @@ cd studio && npm install && npm run dev
   - **扩展发现协议**：支持大华 DHIP（UDP `239.255.255.251:37810`）、mDNS（`_rtsp._tcp.local` / `_onvif._tcp.local`）、本地 USB/V4L2（`/dev/video*`）与受控 CIDR 网段探测（上限 `/24` / 254 主机）。
   - **Device → Channel → Stream 映射与凭据金库**：MAC/SN/GB-ID 指纹去重与 DHCP IP 变更自动同步关联视频流；设备离线级联挂起 `PolicyEngine`（`SUSPENDED_OFFLINE`）；所有设备密码通过 `CredentialVault`（AES-256-GCM）静态加密存储，接口绝不回显明文；实时监控页针对支持 PTZ 的绑定流自动提供快捷云台控制卡片。
 - **多协议视频流管理 (`StreamHub`)**：
-  - 对齐 `owt-server` 的 `FrameSource → MediaFrameMulticaster` 架构，实现 1-to-N 零拷贝 `shared_ptr<const ImageBuffer>` 分发、独立订阅者限频队列、`pre_roll_sec` 预录缓冲与 `on_demand` 空闲自动释放。
+  - 对齐 `framedag` 的 `FrameSource → MediaFrameMulticaster` 架构，实现 1-to-N 零拷贝 `shared_ptr<const ImageBuffer>` 分发、独立订阅者限频队列、`pre_roll_sec` 预录缓冲与 `on_demand` 空闲自动释放。
   - **FFmpeg `LiveStreamIn`**：支持 RTSP、RTMP、HTTP-FLV、HLS、SRT、MJPEG、V4L2、本地文件与 `test_pattern` 合成测试流，内置超时中断（`TimeoutHandler`）、指数退避重连与首帧探测。
   - **原生 C++20 `WhepStreamIn`**：基于 `libnice` + OpenSSL memory-BIO DTLS-SRTP + `libsrtp2` + RFC 6184 H.264 / RFC 7741 VP8 解包 + RTCP PLI，零 `libwebrtc` 重依赖。
   - **推流/网关钩子**：支持 `POST /v1/streams/ingest-hook` 对接推流服务或外部 GB28181 网关；列表/日志中所有凭据自动脱敏为 `***`。
