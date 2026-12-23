@@ -161,3 +161,22 @@ Worker registration reports loaded inference capabilities in `backends`, e.g.:
 
 Capabilities are derived from loaded plugins and ONNX Runtime's available
 providers, so deployments only advertise what the worker can actually load.
+
+## Verified Local SDK Setup
+
+The native backends were built and tested with real runtimes on this workstation
+(RTX 4080, CUDA 13.4, Ubuntu 22.04):
+
+- **OpenVINO 2026.4.1 runtime** unpacked to `/opt/openvino` (`include/` and
+  `libs/`, with `libs/libopenvino.so` symlink). Configure with
+  `-DFRAMEDAG_OPENVINO_DIR=/opt/openvino`.
+- **TensorRT 11.4.0.106 (CUDA 13.4)** headers/runtime under `/opt/tensorrt`
+  (`include/`, `lib/`). Configure with `-DFRAMEDAG_TENSORRT_DIR=/opt/tensorrt`.
+- Added `/opt/tensorrt/lib`, `/opt/openvino/libs` and
+  `/usr/local/cuda/lib64` to `/etc/ld.so.conf.d/framedag-sdk.conf`.
+- TensorRT loads builder-resource libraries by bare filename
+  (`libnvinfer_builder_resource_smXX.so.11.4.0`), so those artifacts are
+  symlinked into the system library directory and `ldconfig` refreshed.
+- Tested operators: `ov.yolo_detect` / `ov.classifier` on OpenVINO CPU and
+  `trt.yolo_detect` / `trt.classifier` on NVIDIA GPU, including TensorRT engine
+  plan caching.

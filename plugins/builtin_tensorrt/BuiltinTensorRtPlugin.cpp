@@ -383,9 +383,6 @@ struct TrtSession {
             errorOut = "TensorRT output shape unresolved";
             return false;
         }
-        if (!context->setTensorAddress(compiled->inputName.c_str(), nullptr)) {
-            // Address is assigned below; some TensorRT versions only validate after set.
-        }
         ce = cudaMalloc(&inputDev, compiled->inputElements * sizeof(float));
         if (ce != cudaSuccess) {
             errorOut = std::string("cudaMalloc input failed: ") + cudaGetErrorString(ce);

@@ -423,3 +423,109 @@ TEST(InferenceBackendConfigTest, PluginInvalidBackendAndOptionalBackends) {
     }
     yolo->destroy(handle);
 }
+
+namespace {
+void runNativeBackendInference(const char* prefix,
+                               const char* pluginFile,
+                               const nlohmann::json& runtimeConfig,
+                               const std::string& cacheDir)
+{
+    const std::filesystem::path pluginDir = FRAMEDAG_PLUGINS_DIR;
+    if (!std::filesystem::exists(pluginDir / pluginFile)) {
+        GTEST_SKIP() << "Optional backend plugin not built: " << pluginFile;
+    }
+    framedag_core::PluginLoader loader;
+    std::vector<std::string> errors;
+    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4)
+        << (errors.empty() ? "" : errors.front());
+    const std::string yoloType = std::string(prefix) + ".yolo_detect";
+    const std::string clsType = std::string(prefix) + ".classifier";
+    const auto* yolo = loader.findOperator(yoloType);
+    const auto* cls = loader.findOperator(clsType);
+    ASSERT_NE(yolo, nullptr) << yoloType;
+    ASSERT_NE(cls, nullptr) << clsType;
+
+    cv::Mat img(360, 640, CV_8UC3, cv::Scalar(30, 40, 50));
+    cv::rectangle(img, cv::Rect(160, 80, 220, 140), cv::Scalar(220, 220, 220), -1);
+
+    auto makeCtx = [&](FrameDAGFrameContext& ctx, const char* annJson) {
+        ctx = FrameDAGFrameContext{};
+        ctx.frame_id = 7;
+        ctx.timestamp_ns = 123456789;
+        ctx.stream_id = "native-test";
+        ctx.image.data = img.data;
+        ctx.image.width = img.cols;
+        ctx.image.height = img.rows;
+        ctx.image.channels = img.channels();
+        ctx.image.stride = static_cast<int32_t>(img.step);
+        ctx.image.format = FRAMEDAG_PIX_BGR8;
+        ctx.image.memory_type = FRAMEDAG_MEM_HOST_CPU;
+        ctx.annotations_json = annJson;
+    };
+
+    {
+        void* handle = yolo->create();
+        ASSERT_NE(handle, nullptr);
+        nlohmann::json cfg = runtimeConfig;
+        cfg["model_path"] = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx";
+        cfg["conf"] = 0.25;
+        cfg["iou"] = 0.5;
+        cfg["labels"] = nlohmann::json::array({"ok_part", "defect"});
+        if (!cacheDir.empty()) cfg["cache_dir"] = cacheDir;
+        const std::string cfgStr = cfg.dump();
+        char err[512] = {};
+        ASSERT_EQ(yolo->configure(handle, cfgStr.c_str(), err, sizeof(err)), 0) << err;
+        FrameDAGFrameContext ctx;
+        makeCtx(ctx, "{}");
+        ASSERT_EQ(yolo->process(handle, &ctx, err, sizeof(err)), 0) << err;
+        ASSERT_NE(ctx.out_annotations_json, nullptr);
+        auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
+        ASSERT_FALSE(ann.is_discarded());
+        EXPECT_GE(ann["detections"].size(), 2u);
+        bool sawDefect = false;
+        for (const auto& d : ann["detections"]) {
+            if (d.value("label", "") == "defect") sawDefect = true;
+        }
+        EXPECT_TRUE(sawDefect);
+        if (ctx.release_output) ctx.release_output(&ctx);
+        yolo->destroy(handle);
+    }
+    {
+        void* handle = cls->create();
+        ASSERT_NE(handle, nullptr);
+        nlohmann::json cfg = runtimeConfig;
+        cfg["model_path"] = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_cls.onnx";
+        cfg["labels"] = nlohmann::json::array({"normal", "scratch", "stain"});
+        if (!cacheDir.empty()) cfg["cache_dir"] = cacheDir;
+        const std::string cfgStr = cfg.dump();
+        char err[512] = {};
+        ASSERT_EQ(cls->configure(handle, cfgStr.c_str(), err, sizeof(err)), 0) << err;
+        FrameDAGFrameContext ctx;
+        makeCtx(ctx, "{}");
+        ASSERT_EQ(cls->process(handle, &ctx, err, sizeof(err)), 0) << err;
+        ASSERT_NE(ctx.out_annotations_json, nullptr);
+        auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
+        ASSERT_FALSE(ann.is_discarded());
+        ASSERT_EQ(ann["classifications"].size(), 1u);
+        EXPECT_GT(ann["classifications"][0].value("score", 0.0f), 0.0f);
+        if (ctx.release_output) ctx.release_output(&ctx);
+        cls->destroy(handle);
+    }
+    if (!cacheDir.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(cacheDir, ec);
+    }
+}
+} // namespace
+
+TEST(InferenceBackendConfigTest, OpenVinoPluginRealInference) {
+    runNativeBackendInference("ov", "libframedag_plugin_openvino.so",
+                              nlohmann::json({{"device", "cpu"}, {"precision", "fp32"}}), "");
+}
+
+TEST(InferenceBackendConfigTest, TensorRtPluginRealInference) {
+    runNativeBackendInference("trt", "libframedag_plugin_tensorrt.so",
+                              nlohmann::json({{"precision", "fp32"}, {"workspace_mb", 256},
+                                              {"device_id", 0}}),
+                              "/tmp/framedag_trt_test_cache");
+}

@@ -33,6 +33,7 @@ if(NOT OpenVINO_FOUND)
     NAMES openvino
     PATHS
       "${FRAMEDAG_OPENVINO_DIR}/lib"
+      "${FRAMEDAG_OPENVINO_DIR}/libs"
       "${FRAMEDAG_OPENVINO_DIR}/lib/intel64"
       "${FRAMEDAG_OPENVINO_DIR}/runtime/lib"
       "${FRAMEDAG_OPENVINO_DIR}/runtime/lib/intel64"
@@ -75,7 +76,10 @@ else()
   target_link_libraries(framedag_plugin_openvino PRIVATE "${FRAMEDAG_OPENVINO_LIBRARY}")
 endif()
 
+get_filename_component(FRAMEDAG_OPENVINO_LIB_DIR "${FRAMEDAG_OPENVINO_LIBRARY}" DIRECTORY)
 set_target_properties(framedag_plugin_openvino PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
+  BUILD_RPATH "${FRAMEDAG_OPENVINO_LIB_DIR}"
+  INSTALL_RPATH "${FRAMEDAG_OPENVINO_LIB_DIR}"
 )
