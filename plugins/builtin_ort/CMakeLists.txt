@@ -20,6 +20,8 @@ target_link_directories(framedag_plugin_ort
 
 target_link_libraries(framedag_plugin_ort
   PRIVATE
+    framedag_infer
+    framedag_ort
     onnxruntime
     ${OpenCV_LIBS}
     nlohmann_json::nlohmann_json

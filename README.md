@@ -19,11 +19,15 @@ framedag-platform/
 ├── proto/                      # gRPC / Protobuf 契约 (FrameDAGWorkerService / FrameDAGControlService)
 ├── libs/
 │   ├── framedag_sdk/           # 稳定 C ABI v1 算子插件接口 (framedag_register_operators)
+│   ├── framedag_infer/         # 公共推理预处理/后处理（Letterbox、YOLO/NMS、分类、后端选项）
+│   ├── framedag_ort/           # ONNX Runtime Execution Provider 配置与 CPU 回退
 │   ├── framedag_auth/          # Ed25519 JWT, scrypt, framedag_sk_ API Key, OIDC/JWKS, CredentialVault (AES-256-GCM)
 │   └── framedag_core/          # ImageBuffer, FramePacket, DagSpec (Kahn 拓扑排序), PluginLoader, ZipWriter
 ├── plugins/
 │   ├── builtin_cv/             # cv.preprocess, cv.threshold_contour, cv.geometry_measure
-│   ├── builtin_ort/            # ort.yolo_detect, ort.classifier (ONNX Runtime C++ SDK)
+│   ├── builtin_ort/            # ort.yolo_detect, ort.classifier (ONNX Runtime + EP 选择/回退)
+│   ├── builtin_openvino/       # ov.yolo_detect, ov.classifier (Intel OpenVINO CPU/GPU/NPU，可选构建)
+│   ├── builtin_tensorrt/       # trt.yolo_detect, trt.classifier (NVIDIA TensorRT + CUDA，可选构建)
 │   ├── builtin_tracking/       # track.bytetrack, rule.polygon_zone, sink.hard_example
 │   └── builtin_python_proxy/   # python.sandbox_op (UDS + /dev/shm 零拷贝代理, 超时熔断与自动拉起)
 ├── python_sandbox/             # 独立 Python 算子宿主与 SDK (@operator, edge_defect_py, color_anomaly_py)
@@ -52,7 +56,7 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
-包含 10 个测试套件：
+包含 10 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件与模型元数据）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）与 `BenchmarkModel`
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
@@ -73,6 +77,19 @@ ctest --test-dir build --output-on-failure --verbose --timeout 60
 # 启动 Web Studio (Vite + /framedag-api 同源代理)
 cd studio && npm install && npm run dev
 ```
+
+## 推理运行时与加速
+
+FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，公共预处理/后处理与后端选项逻辑位于 `libs/framedag_infer`：
+
+- **`ort.*`（ONNX Runtime）**：支持 `cpu`、`cuda`、`tensorrt`、`openvino`、`directml`、`rocm`、`coreml` 等 Execution Provider；EP 不可用或初始化失败时自动回退 CPU。
+- **`ov.*`（Intel OpenVINO）**：原生读取 ONNX，支持 `cpu` / `gpu` / `npu` / `auto`、FP16、模型缓存。
+- **`trt.*`（NVIDIA TensorRT）**：ONNX → TensorRT Engine，支持 FP16/FP32、workspace、Engine Plan 缓存与 CUDA Runtime 推理。
+- 模型 API 支持 `runtime` / `device` / `precision` / `backendOptions` 元数据与确定性 `cacheKey`；`BenchmarkModel` 可按后端对比性能。
+- 原生插件按 SDK 可用性自动探测构建：
+  `-DFRAMEDAG_ENABLE_OPENVINO=ON -DFRAMEDAG_ENABLE_TENSORRT=ON`（未安装 SDK 时自动跳过对应插件）。
+
+详细配置、算子配置示例、构建选项与缓存策略见 [`docs/INFERENCE_BACKENDS.md`](docs/INFERENCE_BACKENDS.md)。
 
 ## 关键特性
 

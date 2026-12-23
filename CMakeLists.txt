@@ -24,6 +24,8 @@ pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
 
 add_subdirectory(proto)
+add_subdirectory(libs/framedag_infer)
+add_subdirectory(libs/framedag_ort)
 add_subdirectory(libs/framedag_auth)
 add_subdirectory(libs/framedag_core)
 
@@ -33,6 +35,8 @@ add_subdirectory(plugins/builtin_cv)
 add_subdirectory(plugins/builtin_ort)
 add_subdirectory(plugins/builtin_tracking)
 add_subdirectory(plugins/builtin_python_proxy)
+add_subdirectory(plugins/builtin_openvino)
+add_subdirectory(plugins/builtin_tensorrt)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${_saved_lib_out_dir}")
 
 add_subdirectory(services/engine_worker)

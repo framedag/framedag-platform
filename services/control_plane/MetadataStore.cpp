@@ -178,6 +178,11 @@ CREATE TABLE IF NOT EXISTS models (
   input_shape_json TEXT NOT NULL DEFAULT '[]',
   output_shape_json TEXT NOT NULL DEFAULT '[]',
   labels_json TEXT NOT NULL DEFAULT '[]',
+  runtime TEXT NOT NULL DEFAULT 'onnxruntime',
+  device TEXT NOT NULL DEFAULT 'cpu',
+  precision TEXT NOT NULL DEFAULT 'fp32',
+  backend_options_json TEXT NOT NULL DEFAULT '{}',
+  cache_key TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
 
@@ -365,6 +370,11 @@ CREATE TABLE IF NOT EXISTS device_channels (
         "ALTER TABLE streams ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE streams ADD COLUMN stream_profile TEXT NOT NULL DEFAULT 'custom';",
         "ALTER TABLE streams ADD COLUMN inherit_device_auth INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE models ADD COLUMN runtime TEXT NOT NULL DEFAULT 'onnxruntime';",
+        "ALTER TABLE models ADD COLUMN device TEXT NOT NULL DEFAULT 'cpu';",
+        "ALTER TABLE models ADD COLUMN precision TEXT NOT NULL DEFAULT 'fp32';",
+        "ALTER TABLE models ADD COLUMN backend_options_json TEXT NOT NULL DEFAULT '{}';",
+        "ALTER TABLE models ADD COLUMN cache_key TEXT NOT NULL DEFAULT '';",
     };
     for (const char* sql : alterCols) {
         char* ign = nullptr;
@@ -965,8 +975,9 @@ bool MetadataStore::insertModel(const nlohmann::json& m) {
     if (sqlite3_prepare_v2(
             m_db,
             "INSERT INTO models (id, name, version, task, framework, file_path, sha256, "
-            "size_bytes, input_shape_json, output_shape_json, labels_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "size_bytes, input_shape_json, output_shape_json, labels_json, runtime, device, "
+            "precision, backend_options_json, cache_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
@@ -982,7 +993,12 @@ bool MetadataStore::insertModel(const nlohmann::json& m) {
     bindText(stmt, 9, m.value("inputShapes", nlohmann::json::array()).dump());
     bindText(stmt, 10, m.value("outputShapes", nlohmann::json::array()).dump());
     bindText(stmt, 11, m.value("labels", nlohmann::json::array()).dump());
-    sqlite3_bind_int64(stmt, 12, m.value<int64_t>("createdAt", nowMs()));
+    bindText(stmt, 12, m.value("runtime", "onnxruntime"));
+    bindText(stmt, 13, m.value("device", "cpu"));
+    bindText(stmt, 14, m.value("precision", "fp32"));
+    bindText(stmt, 15, m.value("backendOptions", nlohmann::json::object()).dump());
+    bindText(stmt, 16, m.value("cacheKey", ""));
+    sqlite3_bind_int64(stmt, 17, m.value<int64_t>("createdAt", nowMs()));
     return sqlite3_step(stmt) == SQLITE_DONE;
 }
 
@@ -1001,7 +1017,8 @@ nlohmann::json MetadataStore::listModels() {
     if (sqlite3_prepare_v2(
             m_db,
             "SELECT id, name, version, task, framework, file_path, sha256, size_bytes, "
-            "input_shape_json, output_shape_json, labels_json, created_at "
+            "input_shape_json, output_shape_json, labels_json, runtime, device, precision, "
+            "backend_options_json, cache_key, created_at "
             "FROM models ORDER BY created_at DESC;",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
@@ -1046,7 +1063,12 @@ nlohmann::json MetadataStore::listModels() {
             {"inputShapes", parseJsonOr(colText(stmt, 8), nlohmann::json::array())},
             {"outputShapes", parseJsonOr(colText(stmt, 9), nlohmann::json::array())},
             {"labels", parseJsonOr(colText(stmt, 10), nlohmann::json::array())},
-            {"createdAt", sqlite3_column_int64(stmt, 11)},
+            {"runtime", colText(stmt, 11)},
+            {"device", colText(stmt, 12)},
+            {"precision", colText(stmt, 13)},
+            {"backendOptions", parseJsonOr(colText(stmt, 14), nlohmann::json::object())},
+            {"cacheKey", colText(stmt, 15)},
+            {"createdAt", sqlite3_column_int64(stmt, 16)},
             {"benchmarks", std::move(bms)},
         });
     }

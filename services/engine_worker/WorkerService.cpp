@@ -12,6 +12,8 @@
 #include <nlohmann/json.hpp>
 #include <onnxruntime_cxx_api.h>
 
+#include "OrtBackend.h"
+
 #include "device/DeviceScannerHub.h"
 #include "device/IsapiClient.h"
 #include "device/OnvifClient.h"
@@ -95,11 +97,11 @@ void addBuiltInPseudoOperators(
         op->set_display_name("实时预览输出 (WHEP/WS)");
         op->set_category("sink");
         op->set_runtime("cpp");
-        op->set_description("输出结构化标注流与实时画面预览（支持按需对接 owt_portal WHEP）");
+        op->set_description("输出结构化标注流与实时画面预览（支持按需对接 framedag_portal WHEP）");
         op->set_config_json_schema(R"JSON({
           "type": "object",
           "properties": {
-            "portal_url": { "type": "string", "title": "OWT WHIP URL (可选)", "default": "" }
+            "portal_url": { "type": "string", "title": "FrameDAG Portal WHIP URL (可选)", "default": "" }
           }
         })JSON");
         auto* p = op->add_input_ports();
@@ -222,9 +224,44 @@ void WorkerService::startHeartbeatLoop(uint16_t boundPort)
                 info.set_cpu_cores(std::max(1u, std::thread::hardware_concurrency()));
                 info.set_memory_total_mb(16384);
                 info.set_gpu_info("CPU (CUDA/TensorRT ready)");
-                info.add_backends("opencv");
-                info.add_backends("ort_cpu");
-                info.add_backends("python_shm");
+                {
+                    auto addBackend = [&](const std::string& b) {
+                        for (int i = 0; i < info.backends_size(); ++i) {
+                            if (info.backends(i) == b) return;
+                        }
+                        info.add_backends(b);
+                    };
+                    const auto ops = m_plugins.listOperators();
+                    bool hasCv = false;
+                    bool hasOrt = false;
+                    bool hasTrt = false;
+                    bool hasOv = false;
+                    bool hasPython = false;
+                    for (const auto& lo : ops) {
+                        const std::string id =
+                            (lo.descriptor && lo.descriptor->type_id) ? lo.descriptor->type_id : "";
+                        if (id.rfind("cv.", 0) == 0) hasCv = true;
+                        else if (id.rfind("ort.", 0) == 0) hasOrt = true;
+                        else if (id.rfind("trt.", 0) == 0) hasTrt = true;
+                        else if (id.rfind("ov.", 0) == 0) hasOv = true;
+                        else if (id.rfind("python.", 0) == 0) hasPython = true;
+                    }
+                    if (hasCv) addBackend("opencv");
+                    if (hasOrt) {
+                        addBackend("ort_cpu");
+                        for (const auto& provider : framedag_ort::availableProviders()) {
+                            if (provider == "CUDAExecutionProvider") addBackend("ort_cuda");
+                            else if (provider == "TensorrtExecutionProvider") addBackend("ort_tensorrt");
+                            else if (provider == "OpenVINOExecutionProvider") addBackend("ort_openvino");
+                            else if (provider == "DmlExecutionProvider") addBackend("ort_directml");
+                            else if (provider == "ROCMExecutionProvider") addBackend("ort_rocm");
+                            else if (provider == "CoreMLExecutionProvider") addBackend("ort_coreml");
+                        }
+                    }
+                    if (hasTrt) addBackend("tensorrt");
+                    if (hasOv) addBackend("openvino");
+                    if (hasPython) addBackend("python_shm");
+                }
                 fillOperators(info.mutable_operators());
 
                 grpc::ClientContext ctx;
@@ -451,10 +488,46 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
                                            framedag::worker::BenchmarkModelReply* response)
 {
     try {
+        nlohmann::json cfg = json::object();
+        cfg["backend"] = request->backend().empty() ? "cpu" : request->backend();
+        if (!request->backend_options_json().empty()) {
+            auto opts = json::parse(request->backend_options_json(), nullptr, false);
+            if (opts.is_discarded() || !opts.is_object()) {
+                response->set_ok(false);
+                response->set_error("invalid backend_options_json (expected JSON object)");
+                return grpc::Status::OK;
+            }
+            cfg["backend_options"] = opts;
+        }
+        const std::string requested = framedag_ort::canonicalBackendFromConfig(cfg);
+
         Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "FrameDAGBenchmark");
+        std::string resolvedBackend = "cpu";
+        std::string warning;
+        std::string backendErr;
+        (void)warning;
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(2);
-        Ort::Session session(env, request->model_path().c_str(), opts);
+        if (!framedag_ort::configureSessionOptions(
+                opts, cfg, resolvedBackend, warning, backendErr)) {
+            response->set_ok(false);
+            response->set_error(backendErr);
+            return grpc::Status::OK;
+        }
+        std::unique_ptr<Ort::Session> session;
+        try {
+            session = std::make_unique<Ort::Session>(env, request->model_path().c_str(), opts);
+        } catch (const std::exception& ex) {
+            if (resolvedBackend != "cpu") {
+                resolvedBackend = "cpu";
+                Ort::SessionOptions fallback;
+                fallback.SetIntraOpNumThreads(2);
+                session = std::make_unique<Ort::Session>(
+                    env, request->model_path().c_str(), fallback);
+            } else {
+                throw;
+            }
+        }
 
         Ort::AllocatorWithDefaultOptions alloc;
         json inNames = json::array();
@@ -462,11 +535,11 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
         std::vector<std::string> inNameStrs;
         std::vector<std::vector<int64_t>> resolvedInShapes;
 
-        for (size_t i = 0; i < session.GetInputCount(); ++i) {
-            auto name = session.GetInputNameAllocated(i, alloc);
+        for (size_t i = 0; i < session->GetInputCount(); ++i) {
+            auto name = session->GetInputNameAllocated(i, alloc);
             inNameStrs.emplace_back(name.get());
             inNames.push_back(name.get());
-            auto shape = session.GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+            auto shape = session->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
             inShapes.push_back(shape);
             for (size_t d = 0; d < shape.size(); ++d) {
                 if (shape[d] <= 0) {
@@ -482,11 +555,11 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
         json outNames = json::array();
         json outShapes = json::array();
         std::vector<std::string> outNameStrs;
-        for (size_t i = 0; i < session.GetOutputCount(); ++i) {
-            auto name = session.GetOutputNameAllocated(i, alloc);
+        for (size_t i = 0; i < session->GetOutputCount(); ++i) {
+            auto name = session->GetOutputNameAllocated(i, alloc);
             outNameStrs.emplace_back(name.get());
             outNames.push_back(name.get());
-            outShapes.push_back(session.GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
+            outShapes.push_back(session->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
         }
 
         std::vector<const char*> inPtrs;
@@ -508,16 +581,16 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
         const int warmup = std::clamp(request->warmup_runs(), 0, 20);
         const int runs = std::clamp(request->benchmark_runs() > 0 ? request->benchmark_runs() : 10, 1, 100);
         for (int i = 0; i < warmup; ++i) {
-            session.Run(Ort::RunOptions{nullptr}, inPtrs.data(), tensors.data(), tensors.size(),
-                        outPtrs.data(), outPtrs.size());
+            session->Run(Ort::RunOptions{nullptr}, inPtrs.data(), tensors.data(), tensors.size(),
+                         outPtrs.data(), outPtrs.size());
         }
 
         std::vector<double> latenciesMs;
         latenciesMs.reserve(static_cast<size_t>(runs));
         for (int i = 0; i < runs; ++i) {
             const auto t0 = std::chrono::steady_clock::now();
-            session.Run(Ort::RunOptions{nullptr}, inPtrs.data(), tensors.data(), tensors.size(),
-                        outPtrs.data(), outPtrs.size());
+            session->Run(Ort::RunOptions{nullptr}, inPtrs.data(), tensors.data(), tensors.size(),
+                         outPtrs.data(), outPtrs.size());
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t0)
                                   .count();
@@ -528,7 +601,8 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
             std::accumulate(latenciesMs.begin(), latenciesMs.end(), 0.0) / latenciesMs.size();
 
         response->set_ok(true);
-        response->set_backend(request->backend().empty() ? "cpu" : request->backend());
+        response->set_backend(requested.empty() ? "cpu" : requested);
+        response->set_resolved_backend(resolvedBackend);
         response->set_fps(meanMs > 1e-6 ? 1000.0 / meanMs : 0.0);
         response->set_p50_ms(percentile(latenciesMs, 0.50));
         response->set_p95_ms(percentile(latenciesMs, 0.95));

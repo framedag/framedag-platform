@@ -47,6 +47,8 @@ target_link_directories(framedag_engine_lib
 target_link_libraries(framedag_engine_lib
   PUBLIC
     framedag_core
+    framedag_infer
+    framedag_ort
     framedag_protos
     framedag_auth
     onnxruntime

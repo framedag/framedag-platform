@@ -1,6 +1,13 @@
 #include <gtest/gtest.h>
 #include <grpcpp/grpcpp.h>
 
+#include <filesystem>
+
+#include <nlohmann/json.hpp>
+#include <onnxruntime_cxx_api.h>
+
+#include "OrtBackend.h"
+
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -22,7 +29,7 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
     const int loaded = loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
-    EXPECT_EQ(loaded, 4) << "Expected 4 plugin libraries (CV + ORT + Tracking + Python)";
+    EXPECT_GE(loaded, 4) << "Expected at least 4 plugin libraries (CV + ORT + Tracking + Python)";
     EXPECT_GE(loader.listOperators().size(), 6u) << "Expected >= 6 operators registered";
     EXPECT_TRUE(errors.empty()) << (errors.empty() ? "" : errors[0]);
 
@@ -344,4 +351,75 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
         EXPECT_GE(count, 0);
         EXPECT_TRUE(reader->Finish().ok());
     }
+}
+
+
+TEST(InferenceBackendConfigTest, OrtBackendMappingsAndFallback) {
+    std::string canonical;
+    std::string provider;
+    std::string err;
+    ASSERT_TRUE(framedag_ort::normalizeBackend("onnxruntime_cuda", canonical, provider, err));
+    EXPECT_EQ(canonical, "cuda");
+    EXPECT_EQ(provider, "CUDAExecutionProvider");
+    ASSERT_TRUE(framedag_ort::normalizeBackend("onnxruntime_tensorrt_fp16", canonical, provider, err));
+    EXPECT_EQ(canonical, "tensorrt");
+    EXPECT_EQ(provider, "TensorrtExecutionProvider");
+    ASSERT_TRUE(framedag_ort::normalizeBackend("OpenVINO", canonical, provider, err));
+    EXPECT_EQ(canonical, "openvino");
+    EXPECT_EQ(provider, "OpenVINOExecutionProvider");
+    EXPECT_FALSE(framedag_ort::normalizeBackend("bogus", canonical, provider, err));
+    EXPECT_NE(err.find("Unsupported inference backend"), std::string::npos);
+
+    const auto providers = framedag_ort::availableProviders();
+    EXPECT_NE(std::find(providers.begin(), providers.end(), "CPUExecutionProvider"), providers.end());
+
+    Ort::SessionOptions opts;
+    std::string resolved;
+    std::string warning;
+    nlohmann::json cfg = {{"backend", "cuda"}, {"precision", "fp16"}};
+    ASSERT_TRUE(framedag_ort::configureSessionOptions(opts, cfg, resolved, warning, err));
+    const bool hasCuda = std::find(providers.begin(), providers.end(), "CUDAExecutionProvider") !=
+                         providers.end();
+    if (hasCuda) {
+        EXPECT_EQ(resolved, "cuda");
+    } else {
+        EXPECT_EQ(resolved, "cpu");
+        EXPECT_FALSE(warning.empty());
+    }
+
+    Ort::SessionOptions opts2;
+    EXPECT_FALSE(framedag_ort::configureSessionOptions(
+        opts2, nlohmann::json({{"backend", "not_a_backend"}}), resolved, warning, err));
+    EXPECT_NE(err.find("Unsupported inference backend"), std::string::npos);
+}
+
+TEST(InferenceBackendConfigTest, PluginInvalidBackendAndOptionalBackends) {
+    framedag_core::PluginLoader loader;
+    std::vector<std::string> errors;
+    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4);
+
+    const auto* yolo = loader.findOperator("ort.yolo_detect");
+    ASSERT_NE(yolo, nullptr);
+    EXPECT_NE(yolo->config_json_schema, nullptr);
+    EXPECT_NE(std::string(yolo->config_json_schema).find("backend_options"), std::string::npos);
+    void* handle = yolo->create();
+    ASSERT_NE(handle, nullptr);
+    char errBuf[512] = {};
+    const std::string badCfg =
+        nlohmann::json({{"model_path", std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx"},
+                        {"backend", "bogus_backend"}})
+            .dump();
+    EXPECT_NE(yolo->configure(handle, badCfg.c_str(), errBuf, sizeof(errBuf)), 0);
+    EXPECT_NE(std::string(errBuf).find("Unsupported inference backend"), std::string::npos);
+
+    const std::filesystem::path pluginDir = FRAMEDAG_PLUGINS_DIR;
+    if (std::filesystem::exists(pluginDir / "libframedag_plugin_openvino.so")) {
+        EXPECT_NE(loader.findOperator("ov.yolo_detect"), nullptr);
+        EXPECT_NE(loader.findOperator("ov.classifier"), nullptr);
+    }
+    if (std::filesystem::exists(pluginDir / "libframedag_plugin_tensorrt.so")) {
+        EXPECT_NE(loader.findOperator("trt.yolo_detect"), nullptr);
+        EXPECT_NE(loader.findOperator("trt.classifier"), nullptr);
+    }
+    yolo->destroy(handle);
 }

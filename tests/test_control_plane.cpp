@@ -349,22 +349,60 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
         httpPort, http::verb::post, "/v1/models",
         nlohmann::json({{"name", "test_yolo.onnx"},
                         {"task", "detect"},
+                        {"runtime", "onnxruntime"},
+                        {"device", "cpu"},
+                        {"precision", "fp32"},
+                        {"backendOptions", {{"intra_op_num_threads", 2}}},
                         {"contentBase64", framedag_auth::base64Encode(modelBytes)}})
             .dump(),
         token);
     ASSERT_EQ(mdlRes.status, 201) << mdlRes.body;
-    const std::string modelId = nlohmann::json::parse(mdlRes.body).value("id", "");
+    auto mdlJson = nlohmann::json::parse(mdlRes.body);
+    const std::string modelId = mdlJson.value("id", "");
+    EXPECT_EQ(mdlJson.value("runtime", ""), "onnxruntime");
+    EXPECT_EQ(mdlJson.value("device", ""), "cpu");
+    EXPECT_EQ(mdlJson.value("precision", ""), "fp32");
+    EXPECT_EQ(mdlJson.value("backendOptions", nlohmann::json::object()).value("intra_op_num_threads", 0), 2);
+    EXPECT_FALSE(mdlJson.value("cacheKey", "").empty());
 
     auto bmRes = httpCall(httpPort, http::verb::post, "/v1/models/" + modelId + "/benchmark",
-                          nlohmann::json({{"backend", "cpu"},
-                                          {"inputWidth", 64},
+                          nlohmann::json({{"inputWidth", 64},
                                           {"inputHeight", 64},
                                           {"warmupRuns", 2},
                                           {"benchmarkRuns", 5}})
                               .dump(),
                           token);
     ASSERT_EQ(bmRes.status, 200) << bmRes.body;
-    EXPECT_GT(nlohmann::json::parse(bmRes.body).value("fps", 0.0), 0.0);
+    auto bmJson = nlohmann::json::parse(bmRes.body);
+    EXPECT_GT(bmJson.value("fps", 0.0), 0.0);
+    EXPECT_EQ(bmJson.value("backend", ""), "cpu");
+
+    // Model metadata is injected into DAG nodes that reference model_id.
+    {
+        nlohmann::json modelDag = {
+            {"id", "custom-model-debug"},
+            {"execution_mode", "strict_deterministic"},
+            {"nodes",
+             nlohmann::json::array({
+                 {{"id", "yolo"},
+                  {"type", "ort.yolo_detect"},
+                  {"config",
+                   {{"model_id", modelId}, {"input_width", 64}, {"input_height", 64}, {"conf", 0.25}}}},
+             })},
+            {"edges", nlohmann::json::array()},
+        };
+        auto dbgModelRes = httpCall(
+            httpPort, http::verb::post, "/v1/pipelines/custom-model-debug/debug-frame",
+            nlohmann::json({{"dag", modelDag}}).dump(), token);
+        ASSERT_EQ(dbgModelRes.status, 200) << dbgModelRes.body;
+        auto dbgModelJson = nlohmann::json::parse(dbgModelRes.body);
+        EXPECT_TRUE(dbgModelJson.value("ok", false));
+        EXPECT_GE(dbgModelJson["nodes"].size(), 1u);
+        auto ann = dbgModelJson.value("finalAnnotations", nlohmann::json::object());
+        EXPECT_TRUE(ann.is_object());
+        EXPECT_TRUE(ann.contains("detections"));
+        EXPECT_TRUE(ann["detections"].is_array());
+    }
 
     // 6. Single-frame debug against seeded pipeline
     auto dbgRes = httpCall(httpPort, http::verb::post,
@@ -793,13 +831,30 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
                        {{"name", "bad"}, {"contentBase64", "@@@"}}, token).status,
               400);
     EXPECT_EQ(jsonBody(http::verb::post, "/v1/models", nlohmann::json::object(), token).status, 400);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/models",
+                       {{"name", "bad-rt"}, {"contentBase64", "AAAA"}, {"runtime", "bogus"}},
+                       token).status, 400);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/models",
+                       {{"name", "bad-prec"}, {"contentBase64", "AAAA"}, {"precision", "int3"}},
+                       token).status, 400);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/models",
+                       {{"name", "bad-dev"}, {"contentBase64", "AAAA"}, {"device", "../x"}},
+                       token).status, 400);
     auto mdlRes = jsonBody(http::verb::post, "/v1/models",
                            {{"name", "tiny.onnx"}, {"task", "detect"},
+                            {"runtime", "openvino"}, {"device", "gpu"},
+                            {"precision", "fp16"},
+                            {"backendOptions", nlohmann::json::object({{"num_streams", 1}})},
                             {"labels", nlohmann::json::array({"x"})},
                             {"contentBase64", "AAAA"}},
                            token);
     ASSERT_EQ(mdlRes.status, 201) << mdlRes.body;
-    const std::string modelId = nlohmann::json::parse(mdlRes.body).value("id", "");
+    auto tinyJson = nlohmann::json::parse(mdlRes.body);
+    const std::string modelId = tinyJson.value("id", "");
+    EXPECT_EQ(tinyJson.value("runtime", ""), "openvino");
+    EXPECT_EQ(tinyJson.value("device", ""), "gpu");
+    EXPECT_EQ(tinyJson.value("precision", ""), "fp16");
+    EXPECT_EQ(tinyJson.value("backendOptions", nlohmann::json::object()).value("num_streams", 0), 1);
     EXPECT_EQ(call(http::verb::get, "/v1/models/" + modelId, "", token).status, 200);
     EXPECT_EQ(call(http::verb::get, "/v1/models/missing", "", token).status, 404);
     EXPECT_EQ(call(http::verb::post, "/v1/models/missing/benchmark", "{}", token).status, 404);

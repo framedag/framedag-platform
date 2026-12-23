@@ -4,10 +4,12 @@
 #include "ControlPlaneServer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <regex>
+#include <set>
 #include <sstream>
 
 #include <boost/beast/core.hpp>
@@ -206,6 +208,54 @@ nlohmann::json operatorProtoToJson(const framedag::common::OperatorDescriptor& o
         {"inputPorts", std::move(ins)},
         {"outputPorts", std::move(outs)},
     };
+}
+
+nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
+    if (!dag.is_object() || !dag.contains("nodes") || !dag["nodes"].is_array()) return dag;
+    for (auto& n : dag["nodes"]) {
+        if (!n.is_object() || !n.contains("config") || !n["config"].is_object()) continue;
+        auto& cfg = n["config"];
+        if (!cfg.contains("model_id") || !cfg["model_id"].is_string()) continue;
+        auto mdl = store.findModel(cfg["model_id"].get<std::string>());
+        if (!mdl) continue;
+        const std::string type = n.value("type", "");
+        const std::string runtime = mdl->value("runtime", "onnxruntime");
+        const std::string device = mdl->value("device", "cpu");
+        const std::string precision = mdl->value("precision", "fp32");
+        const nlohmann::json options = mdl->value("backendOptions", nlohmann::json::object());
+        if (type.rfind("ort.", 0) == 0) {
+            if (!cfg.contains("backend")) {
+                cfg["backend"] = (runtime.empty() || runtime == "onnxruntime") ? device : runtime;
+            }
+            if (!cfg.contains("precision")) cfg["precision"] = precision;
+            if (!cfg.contains("backend_options") && options.is_object() && !options.empty()) {
+                cfg["backend_options"] = options;
+            }
+        } else if (type.rfind("ov.", 0) == 0) {
+            if (!cfg.contains("device")) cfg["device"] = device;
+            if (!cfg.contains("precision")) cfg["precision"] = precision;
+            if (!cfg.contains("backend_options") && options.is_object() && !options.empty()) {
+                cfg["backend_options"] = options;
+            }
+        } else if (type.rfind("trt.", 0) == 0) {
+            if (!cfg.contains("precision")) cfg["precision"] = precision;
+            if (options.is_object()) {
+                if (!cfg.contains("backend_options") && !options.empty()) {
+                    cfg["backend_options"] = options;
+                }
+                if (!cfg.contains("device_id") && options.contains("device_id")) {
+                    cfg["device_id"] = options["device_id"];
+                }
+                if (!cfg.contains("workspace_mb") && options.contains("workspace_mb")) {
+                    cfg["workspace_mb"] = options["workspace_mb"];
+                }
+                if (!cfg.contains("cache_dir") && options.contains("cache_dir")) {
+                    cfg["cache_dir"] = options["cache_dir"];
+                }
+            }
+        }
+    }
+    return dag;
 }
 
 } // namespace
@@ -1587,6 +1637,11 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             std::string name = "model.onnx";
             std::string version = "v1";
             std::string task = "detect";
+            std::string framework = "onnx";
+            std::string runtime = "onnxruntime";
+            std::string device = "cpu";
+            std::string precision = "fp32";
+            nlohmann::json backendOptions = nlohmann::json::object();
             nlohmann::json labels = nlohmann::json::array();
             std::string rawBytes;
 
@@ -1596,7 +1651,29 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 name = body.value("name", name);
                 version = body.value("version", version);
                 task = body.value("task", task);
+                framework = body.value("framework", framework);
+                runtime = body.value("runtime", runtime);
+                device = body.value("device", device);
+                precision = body.value("precision", precision);
                 if (body.contains("labels") && body["labels"].is_array()) labels = body["labels"];
+                if (body.contains("backendOptions")) {
+                    if (body["backendOptions"].is_object()) {
+                        backendOptions = body["backendOptions"];
+                    } else if (body["backendOptions"].is_string()) {
+                        auto parsed = nlohmann::json::parse(
+                            body["backendOptions"].get<std::string>(), nullptr, false);
+                        if (parsed.is_discarded() || !parsed.is_object()) {
+                            send(makeJsonResp(http::status::bad_request,
+                                              {{"error", "invalid_backend_options"}}, cors));
+                            return;
+                        }
+                        backendOptions = std::move(parsed);
+                    } else {
+                        send(makeJsonResp(http::status::bad_request,
+                                          {{"error", "invalid_backend_options"}}, cors));
+                        return;
+                    }
+                }
                 const std::string b64 = body.value("contentBase64", "");
                 if (!b64.empty()) {
                     auto decoded = framedag_auth::base64Decode(b64);
@@ -1613,11 +1690,45 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 rawBytes = req.body();
                 if (query.count("name")) name = query["name"];
                 if (query.count("task")) task = query["task"];
+                if (query.count("runtime")) runtime = query["runtime"];
+                if (query.count("device")) device = query["device"];
+                if (query.count("precision")) precision = query["precision"];
             }
 
             if (rawBytes.empty()) {
                 send(makeJsonResp(http::status::bad_request, {{"error", "empty_model_content"}},
                                   cors));
+                return;
+            }
+
+            auto lowerStr = [](std::string v) {
+                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                return v;
+            };
+            runtime = lowerStr(runtime);
+            device = lowerStr(device);
+            precision = lowerStr(precision);
+            framework = lowerStr(framework);
+            static const std::set<std::string> kRuntimes = {
+                "onnxruntime", "tensorrt", "openvino", "libtorch", "executorch",
+                "tflite", "ncnn", "mnn", "tvm", "other"};
+            if (!kRuntimes.count(runtime)) {
+                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_runtime"}}, cors));
+                return;
+            }
+            static const std::set<std::string> kPrecisions = {
+                "fp32", "fp16", "bf16", "int8", "int4", "auto"};
+            if (!kPrecisions.count(precision)) {
+                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_precision"}}, cors));
+                return;
+            }
+            if (device.empty() || device.size() > 32 ||
+                !std::all_of(device.begin(), device.end(), [](unsigned char c) {
+                    return std::isalnum(c) || c == '_' || c == '-';
+                })) {
+                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_device"}}, cors));
                 return;
             }
 
@@ -1629,18 +1740,27 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 return;
             }
             const std::string sha = framedag_auth::sha256Hex(rawBytes);
+            const std::string cacheKey =
+                "ck_" + framedag_auth::sha256Hex(sha + "|" + runtime + "|" + device + "|" +
+                                                  precision + "|" + backendOptions.dump())
+                            .substr(0, 24);
             nlohmann::json modelDoc = {
                 {"id", modelId},
                 {"name", name},
                 {"version", version},
                 {"task", task},
-                {"framework", "onnx"},
+                {"framework", framework},
                 {"filePath", filePath},
                 {"sha256", sha},
                 {"sizeBytes", static_cast<int64_t>(rawBytes.size())},
                 {"inputShapes", nlohmann::json::array()},
                 {"outputShapes", nlohmann::json::array()},
                 {"labels", labels},
+                {"runtime", runtime},
+                {"device", device},
+                {"precision", precision},
+                {"backendOptions", backendOptions},
+                {"cacheKey", cacheKey},
                 {"createdAt", nowMs()},
             };
             m_store.insertModel(modelDoc);
@@ -1690,12 +1810,32 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     return;
                 }
                 auto body = parseJsonSafe(req.body());
+                const std::string modelRuntime = mdl->value("runtime", "onnxruntime");
+                const std::string modelDevice = mdl->value("device", "cpu");
+                const std::string defaultBackend =
+                    (modelRuntime.empty() || modelRuntime == "onnxruntime")
+                        ? (modelDevice.empty() ? "cpu" : modelDevice)
+                        : modelRuntime;
+                const std::string requestedBackend = body.value("backend", defaultBackend);
+                nlohmann::json backendOptions =
+                    body.contains("backendOptions")
+                        ? body["backendOptions"]
+                        : mdl->value("backendOptions", nlohmann::json::object());
+                if (backendOptions.is_string()) {
+                    auto parsed = nlohmann::json::parse(
+                        backendOptions.get<std::string>(), nullptr, false);
+                    backendOptions = (parsed.is_discarded() || !parsed.is_object())
+                                         ? nlohmann::json::object()
+                                         : parsed;
+                }
+                if (!backendOptions.is_object()) backendOptions = nlohmann::json::object();
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
                 framedag::worker::BenchmarkModelRequest breq;
                 breq.set_model_id(m[1].str());
                 breq.set_model_path(mdl->value("filePath", ""));
-                breq.set_backend(body.value("backend", "cpu"));
+                breq.set_backend(requestedBackend);
+                breq.set_backend_options_json(backendOptions.dump());
                 breq.set_input_width(body.value("inputWidth", 64));
                 breq.set_input_height(body.value("inputHeight", 64));
                 breq.set_warmup_runs(body.value("warmupRuns", 3));
@@ -1710,10 +1850,13 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         cors));
                     return;
                 }
+                const std::string resolvedBackend =
+                    brep.resolved_backend().empty() ? brep.backend() : brep.resolved_backend();
                 nlohmann::json rec = {
                     {"id", "bm_" + framedag_auth::randomHex(6)},
                     {"modelId", m[1].str()},
-                    {"backend", brep.backend()},
+                    {"backend", resolvedBackend},
+                    {"requestedBackend", requestedBackend},
                     {"workerId", w->id},
                     {"fps", brep.fps()},
                     {"p50Ms", brep.p50_ms()},
@@ -1832,7 +1975,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     auto dec = framedag_auth::base64Decode(body["imageBase64"].get<std::string>());
                     if (dec) imageBytes = std::move(*dec);
                 }
-                const auto dagJson = body.contains("dag") ? body["dag"] : (*p)["dag"];
+                auto dagJson = applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store);
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
                 framedag::worker::DebugFrameRequest dreq;
@@ -1943,7 +2086,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 framedag::worker::DeployRequest dreq;
                 dreq.set_deployment_id(depId);
                 dreq.set_pipeline_id(pipeId);
-                dreq.set_pipeline_json(dag.dump());
+                dreq.set_pipeline_json(applyModelMetadata(dag, m_store).dump());
                 for (const auto& [mid, mp] : collectModelPaths()) {
                     (*dreq.mutable_model_paths())[mid] = mp;
                 }
@@ -2032,7 +2175,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     framedag::worker::DeployRequest dreq;
                     dreq.set_deployment_id(depId);
                     dreq.set_pipeline_id(d->value("pipelineId", ""));
-                    dreq.set_pipeline_json((*d)["dag"].dump());
+                    dreq.set_pipeline_json(applyModelMetadata((*d)["dag"], m_store).dump());
                     for (const auto& [mid, mp] : collectModelPaths()) {
                         (*dreq.mutable_model_paths())[mid] = mp;
                     }

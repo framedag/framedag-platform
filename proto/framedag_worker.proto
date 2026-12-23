@@ -11,7 +11,7 @@ message WorkerInfo {
   uint32 cpu_cores = 4;
   uint64 memory_total_mb = 5;
   string gpu_info = 6;
-  repeated string backends = 7; // ort_cpu | ort_cuda | opencv | python_shm
+  repeated string backends = 7; // opencv | ort_cpu | ort_cuda | ort_tensorrt | ort_openvino | tensorrt | openvino | python_shm
   repeated framedag.common.OperatorDescriptor operators = 8;
   double cpu_load = 9;
   int32 active_deployments = 10;
@@ -109,11 +109,12 @@ message DebugFrameReply {
 message BenchmarkModelRequest {
   string model_id = 1;
   string model_path = 2;
-  string backend = 3; // cpu | cuda
+  string backend = 3; // cpu | cuda | tensorrt | openvino | directml | rocm | onnxruntime_*
   int32 input_width = 4;
   int32 input_height = 5;
   int32 warmup_runs = 6;
   int32 benchmark_runs = 7;
+  string backend_options_json = 8; // execution-provider option key/value map
 }
 
 message BenchmarkModelReply {
@@ -128,6 +129,7 @@ message BenchmarkModelReply {
   string output_names_json = 9;
   string input_shapes_json = 10;
   string output_shapes_json = 11;
+  string resolved_backend = 12; // actual backend after availability check / CPU fallback
 }
 
 message OverlayFrameRequest {

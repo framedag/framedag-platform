@@ -215,6 +215,11 @@ export async function uploadModel(payload: {
   name: string
   version?: string
   task: string
+  framework?: string
+  runtime?: string
+  device?: string
+  precision?: string
+  backendOptions?: Record<string, unknown>
   labels?: string[]
   contentBase64: string
 }): Promise<ModelInfo> {

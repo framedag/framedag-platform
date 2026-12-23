@@ -146,6 +146,11 @@ export interface ModelInfo {
   inputShapes: unknown[]
   outputShapes: unknown[]
   labels: string[]
+  runtime?: string
+  device?: string
+  precision?: string
+  backendOptions?: Record<string, unknown>
+  cacheKey?: string
   createdAt: number
   benchmarks: ModelBenchmark[]
 }

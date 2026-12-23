@@ -59,8 +59,9 @@ export function ModelsPage() {
   const handleBenchmark = async (m: ModelInfo) => {
     setBusyId(m.id)
     try {
+      const backend = m.runtime && m.runtime !== 'onnxruntime' ? m.runtime : (m.device || 'cpu')
       const bm = await benchmarkModel(m.id, {
-        backend: 'cpu',
+        backend,
         inputWidth: 64,
         inputHeight: 64,
         warmupRuns: 3,
@@ -91,7 +92,7 @@ export function ModelsPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">模型库</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            上传 ONNX 模型并执行 Worker 端真实 ONNX Runtime P50/P95/P99 基准测试
+            上传 ONNX 模型并选择 ONNX Runtime / TensorRT / OpenVINO 后端执行 P50/P95/P99 基准测试
           </p>
         </div>
         <label className="cursor-pointer">
@@ -119,10 +120,10 @@ export function ModelsPage() {
             <TableHeader>
               <TableRow>
                 <TableHead>模型名称</TableHead>
-                <TableHead>任务 / 格式</TableHead>
+                <TableHead>任务 / 运行时</TableHead>
                 <TableHead>大小</TableHead>
                 <TableHead>SHA-256</TableHead>
-                <TableHead>最新基准 (CPU)</TableHead>
+                <TableHead>最新基准</TableHead>
                 <TableHead className="text-right">操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -143,10 +144,13 @@ export function ModelsPage() {
                         <div className="text-[11px] font-mono text-muted-foreground">{m.id}</div>
                       </TableCell>
                       <TableCell>
-                        <div className="flex gap-1.5">
+                        <div className="flex flex-wrap gap-1.5">
                           <Badge variant="secondary">{m.task}</Badge>
                           <Badge variant="outline" className="uppercase">
-                            {m.framework}
+                            {m.runtime || 'onnxruntime'}
+                          </Badge>
+                          <Badge variant="outline" className="uppercase">
+                            {m.device || 'cpu'} · {m.precision || 'fp32'}
                           </Badge>
                         </div>
                       </TableCell>
@@ -161,8 +165,8 @@ export function ModelsPage() {
                           <div>
                             <span className="font-semibold">{latest.fps.toFixed(1)} FPS</span>
                             <div className="text-[11px] text-muted-foreground">
-                              P50 {latest.p50Ms.toFixed(2)}ms · P95 {latest.p95Ms.toFixed(2)}ms · P99{' '}
-                              {latest.p99Ms.toFixed(2)}ms
+                              {latest.backend} · P50 {latest.p50Ms.toFixed(2)}ms · P95{' '}
+                              {latest.p95Ms.toFixed(2)}ms · P99 {latest.p99Ms.toFixed(2)}ms
                             </div>
                           </div>
                         ) : (
