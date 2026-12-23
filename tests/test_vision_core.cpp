@@ -1,12 +1,23 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <thread>
+
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "Crypto.h"
 #include "DagSpec.h"
 #include "FramePacket.h"
 #include "ImageBuffer.h"
+#include "JwksClient.h"
 #include "Jwt.h"
 #include "ZipWriter.h"
 
@@ -116,4 +127,389 @@ TEST(VisionCoreTest, DagSpecTopoSortAndCycleReject) {
     nlohmann::json cyclic = valid;
     cyclic["edges"].push_back({{"from", "c"}, {"to", "b"}});
     EXPECT_FALSE(vision_core::DagSpec::parseAndValidate(cyclic, spec, err));
+}
+
+
+namespace {
+
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+using tcp = net::ip::tcp;
+
+class LocalJsonHttpServer {
+public:
+    using Handler = std::function<std::pair<int, std::string>(const std::string&, const std::string&)>;
+
+    explicit LocalJsonHttpServer(Handler handler) : m_handler(std::move(handler)) {
+        tcp::endpoint ep(net::ip::make_address("127.0.0.1"), 0);
+        m_acceptor.open(ep.protocol());
+        m_acceptor.set_option(net::socket_base::reuse_address(true));
+        m_acceptor.bind(ep);
+        m_acceptor.listen();
+        m_acceptor.non_blocking(true);
+        m_port = m_acceptor.local_endpoint().port();
+        m_thread = std::thread([this] { run(); });
+    }
+
+    ~LocalJsonHttpServer() { stop(); }
+
+    void stop() {
+        if (!m_stop.exchange(true)) {
+            boost::system::error_code ec;
+            m_acceptor.close(ec);
+            if (m_thread.joinable()) m_thread.join();
+        }
+    }
+
+    uint16_t port() const { return m_port; }
+    std::string baseUrl() const { return "http://127.0.0.1:" + std::to_string(m_port); }
+
+private:
+    void run() {
+        while (!m_stop.load()) {
+            tcp::socket socket(m_ioc);
+            boost::system::error_code ec;
+            m_acceptor.accept(socket, ec);
+            if (ec) {
+                if (m_stop.load()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            beast::tcp_stream stream(std::move(socket));
+            stream.expires_after(std::chrono::seconds(2));
+            beast::flat_buffer buffer;
+            http::request<http::string_body> req;
+            http::read(stream, buffer, req, ec);
+            if (ec) continue;
+            auto [status, body] = m_handler(std::string(req.target()), req.body());
+            http::response<http::string_body> res{static_cast<http::status>(status), 11};
+            res.set(http::field::content_type,
+                    (status == 200 && body == "not_json") ? "text/plain" : "application/json");
+            res.set(http::field::server, "vision-test");
+            res.set(http::field::connection, "close");
+            res.body() = body;
+            res.prepare_payload();
+            http::write(stream, res, ec);
+            stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+        }
+    }
+
+    Handler m_handler;
+    net::io_context m_ioc;
+    tcp::acceptor m_acceptor{m_ioc};
+    uint16_t m_port = 0;
+    std::thread m_thread;
+    std::atomic<bool> m_stop{false};
+};
+
+} // namespace
+
+TEST(VisionAuthJwtEdgeTest, ClaimsAlgorithmsAndPemHelpers) {
+    auto kp = vision_auth::Ed25519KeyPair::generate("edge-kid");
+    vision_auth::JwtVerifyOptions opts;
+    opts.expectedIssuer = "issuer";
+    opts.expectedAudience = "aud";
+    opts.expectedType = "access";
+    opts.nowEpochSec = 2000;
+    opts.requireExp = true;
+
+    std::string err;
+    nlohmann::json out;
+
+    // Malformed tokens and unsupported algorithms.
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwks("not-a-jwt", {{"keys", nlohmann::json::array()}}, opts, out, err));
+    EXPECT_NE(err.find("malformed"), std::string::npos);
+    EXPECT_FALSE(vision_auth::decodeJwtUnverified("a.b.c.d").has_value());
+    EXPECT_FALSE(vision_auth::decodeJwtUnverified("a.b").has_value());
+
+    auto unsignedPayload = [](const nlohmann::json& payload, const std::string& alg) {
+        auto b64 = [](const std::string& s) { return vision_auth::base64UrlEncode(s); };
+        nlohmann::json header{{"alg", alg}, {"typ", "JWT"}};
+        return b64(header.dump()) + "." + b64(payload.dump()) + ".AAAA";
+    };
+    nlohmann::json baseClaims = {
+        {"iss", "issuer"}, {"aud", "aud"}, {"type", "access"},
+        {"exp", 3000}, {"nbf", 1000}, {"sub", "u1"},
+    };
+    auto jwkNoAlg = kp.toPublicJwk();
+    jwkNoAlg.erase("alg");
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwk(
+        unsignedPayload(baseClaims, "none"), jwkNoAlg, opts, out, err));
+    EXPECT_NE(err.find("unsupported"), std::string::npos);
+
+    // Claim validation branches.
+    auto checkBadClaims = [&](nlohmann::json claims, const std::string& needle) {
+        std::string msg;
+        nlohmann::json ignored;
+        EXPECT_FALSE(vision_auth::validateJwtClaims(claims, opts, msg));
+        EXPECT_NE(msg.find(needle), std::string::npos) << msg;
+    };
+    {
+        auto c = baseClaims; c["exp"] = "bad";
+        checkBadClaims(c, "invalid exp");
+    }
+    {
+        auto c = baseClaims; c.erase("exp");
+        checkBadClaims(c, "missing exp");
+    }
+    {
+        auto c = baseClaims; c["exp"] = 100;
+        checkBadClaims(c, "expired");
+    }
+    {
+        auto c = baseClaims; c["nbf"] = "bad";
+        checkBadClaims(c, "invalid nbf");
+    }
+    {
+        auto c = baseClaims; c["nbf"] = 2500;
+        checkBadClaims(c, "not yet valid");
+    }
+    {
+        auto c = baseClaims; c["iss"] = "other";
+        checkBadClaims(c, "issuer");
+    }
+    {
+        auto c = baseClaims; c["aud"] = nlohmann::json::array({"x", "aud"});
+        EXPECT_TRUE(vision_auth::validateJwtClaims(c, opts, err)) << err;
+        opts.expectedAudience = "missing";
+        EXPECT_FALSE(vision_auth::validateJwtClaims(c, opts, err));
+        opts.expectedAudience = "aud";
+    }
+    {
+        auto c = baseClaims; c["type"] = "refresh";
+        checkBadClaims(c, "type");
+    }
+
+    // JWK algorithm mismatch, unknown kid, and invalid JWKS shape.
+    auto token = vision_auth::signJwtEd25519(baseClaims, kp);
+    auto jwkWrongAlg = kp.toPublicJwk();
+    jwkWrongAlg["alg"] = "RS256";
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwk(token, jwkWrongAlg, opts, out, err));
+    EXPECT_NE(err.find("algorithm mismatch"), std::string::npos);
+
+    nlohmann::json jwks = {{"keys", nlohmann::json::array({kp.toPublicJwk()})}};
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwks(token, nlohmann::json{{"keys", 1}}, opts, out, err));
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwks(token, {{"keys", nlohmann::json::array()}}, opts, out, err));
+    EXPECT_NE(err.find("no matching"), std::string::npos);
+    nlohmann::json wrongKid = kp.toPublicJwk();
+    wrongKid["kid"] = "other";
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwks(token, {{"keys", nlohmann::json::array({wrongKid})}}, opts, out, err));
+    // Matching kid but tampered signature.
+    auto badToken = token.substr(0, token.size() - 4) + "AAAA";
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwks(badToken, jwks, opts, out, err));
+    EXPECT_NE(err.find("signature"), std::string::npos);
+
+    // HS256 rejects non-HS token and malformed token.
+    EXPECT_FALSE(vision_auth::verifyJwtHs256(token, "secret", opts, out, err));
+    EXPECT_NE(err.find("algorithm"), std::string::npos);
+    EXPECT_FALSE(vision_auth::verifyJwtHs256("bad", "secret", opts, out, err));
+
+    // PEM helpers and keypair load/fromPrivatePem failure branches.
+    auto pemJwk = vision_auth::publicJwkFromPem(kp.publicPem, "pem-kid", "EdDSA");
+    ASSERT_TRUE(pemJwk.has_value());
+    EXPECT_EQ(pemJwk->value("kid", ""), "pem-kid");
+    EXPECT_FALSE(vision_auth::publicJwkFromPem("not a pem", "x").has_value());
+    EXPECT_FALSE(vision_auth::Ed25519KeyPair::fromPrivatePem("not a pem").has_value());
+
+    const auto keyPath = std::filesystem::temp_directory_path() /
+                         ("vision_key_test_" + vision_auth::randomHex(4) + ".pem");
+    auto created = vision_auth::Ed25519KeyPair::loadOrGenerate(keyPath.string());
+    EXPECT_FALSE(created.publicRaw32.empty());
+    auto loaded = vision_auth::Ed25519KeyPair::loadOrGenerate(keyPath.string());
+    EXPECT_EQ(loaded.publicRaw32, created.publicRaw32);
+    std::error_code ec;
+    std::filesystem::remove(keyPath, ec);
+}
+
+TEST(VisionAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
+    std::string err;
+
+    // Invalid URL, file URL, and invalid JSON branches.
+    auto badUrl = vision_auth::httpGetJson("ftp://127.0.0.1/x");
+    EXPECT_FALSE(badUrl.ok);
+    EXPECT_NE(badUrl.error.find("invalid URL"), std::string::npos);
+
+    auto tmpDir = std::filesystem::temp_directory_path() /
+                  ("vision_jwks_test_" + vision_auth::randomHex(4));
+    std::filesystem::create_directories(tmpDir);
+    const std::string goodFile = (tmpDir / "jwks.json").string();
+    const std::string badFile = (tmpDir / "bad.json").string();
+    {
+        std::ofstream ofs(goodFile);
+        ofs << R"({"keys":[]})";
+    }
+    {
+        std::ofstream ofs(badFile);
+        ofs << "{not-json";
+    }
+    auto goodRes = vision_auth::httpGetJson("file://" + goodFile);
+    EXPECT_TRUE(goodRes.ok);
+    EXPECT_TRUE(goodRes.body.contains("keys"));
+    EXPECT_FALSE(vision_auth::httpGetJson("file://" + badFile).ok);
+    EXPECT_FALSE(vision_auth::httpGetJson("file://" + (tmpDir / "missing.json").string()).ok);
+
+    // Static JWKS construction and fallback paths.
+    auto staticKey = vision_auth::Ed25519KeyPair::generate("static-kid");
+    nlohmann::json staticJwksDoc = {{"keys", nlohmann::json::array({staticKey.toPublicJwk()})}};
+    vision_auth::JwksClient staticClient(
+        vision_auth::JwksClient::Options{.staticJwksJson = staticJwksDoc.dump()});
+    EXPECT_TRUE(staticClient.refresh(false, err));
+    auto staticGot = staticClient.getJwks(err);
+    ASSERT_TRUE(staticGot.has_value());
+    nlohmann::json claims = {
+        {"iss", "issuer"}, {"aud", "aud"}, {"type", "access"},
+        {"sub", "static-user"}, {"exp", 3000},
+    };
+    vision_auth::JwtVerifyOptions vopts;
+    vopts.expectedIssuer = "issuer";
+    vopts.expectedAudience = "aud";
+    vopts.expectedType = "access";
+    vopts.nowEpochSec = 2000;
+    nlohmann::json out;
+    auto staticToken = vision_auth::signJwtEd25519(claims, staticKey);
+    EXPECT_TRUE(staticClient.verifyJwt(staticToken, vopts, out, err)) << err;
+    EXPECT_EQ(out.value("sub", ""), "static-user");
+
+    vision_auth::JwksClient unconfiguredClient(vision_auth::JwksClient::Options{});
+    EXPECT_FALSE(unconfiguredClient.refresh(true, err));
+    EXPECT_NE(err.find("JWKS URI not configured"), std::string::npos);
+    EXPECT_FALSE(unconfiguredClient.getJwks(err).has_value());
+    vision_auth::JwksClient invalidStatic(
+        vision_auth::JwksClient::Options{.staticJwksJson = R"({"no_keys":1})"});
+    EXPECT_FALSE(invalidStatic.refresh(false, err));
+
+    // Local HTTP server with discovery, JWKS, token exchange, non-JSON and error responses.
+    std::mutex stateMtx;
+    auto activeKey = vision_auth::Ed25519KeyPair::generate("rotate-kid");
+    std::atomic<int> jwksRequests{0};
+    std::atomic<int> discoveryRequests{0};
+    std::atomic<int> tokenRequests{0};
+    LocalJsonHttpServer server([&](const std::string& target, const std::string& body) -> std::pair<int, std::string> {
+        std::lock_guard<std::mutex> lock(stateMtx);
+        if (target == "/.well-known/openid-configuration") {
+            discoveryRequests.fetch_add(1);
+            return std::pair<int, std::string>{200, nlohmann::json{
+                {"issuer", "http://issuer.test"},
+                {"jwks_uri", "http://127.0.0.1:" + std::to_string(server.port()) + "/jwks"},
+                {"authorization_endpoint", "http://auth.test/authorize"},
+                {"token_endpoint", "http://127.0.0.1:" + std::to_string(server.port()) + "/token"},
+                {"userinfo_endpoint", "http://auth.test/userinfo"},
+            }.dump()};
+        }
+        if (target == "/discovery-no-jwks/.well-known/openid-configuration") {
+            return {200, nlohmann::json{{"issuer", "x"}}.dump()};
+        }
+        if (target == "/jwks") {
+            jwksRequests.fetch_add(1);
+            return {200, nlohmann::json{{"keys", nlohmann::json::array({activeKey.toPublicJwk()})}}.dump()};
+        }
+        if (target == "/invalid-jwks") {
+            return {200, nlohmann::json{{"not_keys", true}}.dump()};
+        }
+        if (target == "/bad-json") {
+            return {200, "not_json"};
+        }
+        if (target == "/error") {
+            return {401, nlohmann::json{{"error_description", "denied"}}.dump()};
+        }
+        if (target == "/token") {
+            tokenRequests.fetch_add(1);
+            return {200, nlohmann::json{{"id_token", "test-id-token"}, {"body", body}}.dump()};
+        }
+        return {404, nlohmann::json{{"error", "not_found"}}.dump()};
+    });
+
+    const std::string base = server.baseUrl();
+    auto postRes = vision_auth::httpPostFormJson(base + "/token",
+                                                 {{"grant_type", "authorization_code"},
+                                                  {"code", "abc 123"},
+                                                  {"client_secret", "s&s"}});
+    EXPECT_TRUE(postRes.ok);
+    EXPECT_EQ(postRes.body.value("id_token", ""), "test-id-token");
+    EXPECT_EQ(tokenRequests.load(), 1);
+
+    auto nonJson = vision_auth::httpGetJson(base + "/bad-json");
+    EXPECT_FALSE(nonJson.ok);
+    EXPECT_NE(nonJson.error.find("non-JSON"), std::string::npos);
+    auto httpErr = vision_auth::httpGetJson(base + "/error");
+    EXPECT_FALSE(httpErr.ok);
+    EXPECT_EQ(httpErr.statusCode, 401);
+    EXPECT_NE(httpErr.error.find("denied"), std::string::npos);
+    auto notFound = vision_auth::httpGetJson(base + "/missing");
+    EXPECT_FALSE(notFound.ok);
+    EXPECT_NE(notFound.error.find("not_found"), std::string::npos);
+
+    // Discovery failure, success with cached result, and missing jwks_uri rejection.
+    std::string derr;
+    EXPECT_FALSE(vision_auth::fetchOidcDiscovery("", 1000, false, &derr).has_value());
+    EXPECT_NE(derr.find("empty"), std::string::npos);
+    EXPECT_FALSE(vision_auth::fetchOidcDiscovery(base + "/discovery-no-jwks", 1000, false, &derr).has_value());
+    EXPECT_FALSE(vision_auth::fetchOidcDiscovery(base + "/missing", 1000, false, &derr).has_value());
+
+    // Discovery updates an empty jwksUri from doc->jwksUri.
+    LocalJsonHttpServer discServer([](const std::string& target, const std::string&) -> std::pair<int, std::string> {
+        if (target == "/.well-known/openid-configuration") {
+            return std::pair<int, std::string>{200, nlohmann::json{
+                {"issuer", "http://issuer.test"}, {"jwks_uri", "http://127.0.0.1:1/jwks"},
+                {"token_endpoint", "http://127.0.0.1:1/token"},
+            }.dump()};
+        }
+        return std::pair<int, std::string>{404, nlohmann::json{{"error", "missing"}}.dump()};
+    });
+    vision_auth::JwksClient discClient(vision_auth::JwksClient::Options{
+        .oidcIssuer = discServer.baseUrl(), .cacheTtlSec = 60,
+        .refreshCooldownSec = 0, .httpTimeoutMs = 800, .tlsVerify = false});
+    auto doc = discClient.discovery(derr);
+    ASSERT_TRUE(doc.has_value());
+    EXPECT_EQ(doc->issuer, "http://issuer.test");
+    EXPECT_TRUE(discClient.discovery(derr).has_value());
+
+    // Full client with issuer discovery; first JWKS request works.
+    vision_auth::JwksClient client(vision_auth::JwksClient::Options{
+        .oidcIssuer = base, .cacheTtlSec = 300, .refreshCooldownSec = 0,
+        .httpTimeoutMs = 2000, .tlsVerify = false});
+    auto clientDoc = client.discovery(derr);
+    ASSERT_TRUE(clientDoc.has_value()) << derr;
+    EXPECT_NE(clientDoc->jwksUri.find("/jwks"), std::string::npos);
+    // Discovery cached.
+    int beforeDisc = discoveryRequests.load();
+    EXPECT_TRUE(client.discovery(derr).has_value());
+    EXPECT_EQ(discoveryRequests.load(), beforeDisc);
+
+    auto firstJwks = client.getJwks(derr);
+    ASSERT_TRUE(firstJwks.has_value());
+    int afterFirst = jwksRequests.load();
+    EXPECT_GE(afterFirst, 1);
+    // Cached TTL returns without network.
+    EXPECT_TRUE(client.getJwks(derr).has_value());
+    EXPECT_EQ(jwksRequests.load(), afterFirst);
+
+    auto token1 = vision_auth::signJwtEd25519(claims, activeKey);
+    EXPECT_TRUE(client.verifyJwt(token1, vopts, out, derr)) << derr;
+    EXPECT_EQ(out.value("sub", ""), "static-user");
+
+    // Rotate server key: unknown kid triggers forced refresh.
+    auto rotatedKey = vision_auth::Ed25519KeyPair::generate("rotated-kid");
+    {
+        std::lock_guard<std::mutex> lock(stateMtx);
+        activeKey = rotatedKey;
+    }
+    auto token2 = vision_auth::signJwtEd25519(claims, rotatedKey);
+    EXPECT_TRUE(client.verifyJwt(token2, vopts, out, derr)) << derr;
+    EXPECT_EQ(out.value("sub", ""), "static-user");
+
+    // Invalid JWKS response fails with a meaningful error.
+    vision_auth::JwksClient invalidClient(vision_auth::JwksClient::Options{
+        .jwksUri = base + "/invalid-jwks", .httpTimeoutMs = 2000, .tlsVerify = false});
+    EXPECT_FALSE(invalidClient.refresh(true, derr));
+    EXPECT_NE(derr.find("invalid JWKS"), std::string::npos);
+
+    // verifyJwt returns false with deterministic error when JWKS unavailable.
+    vision_auth::JwksClient missingClient(vision_auth::JwksClient::Options{
+        .jwksUri = base + "/missing", .httpTimeoutMs = 2000, .tlsVerify = false});
+    EXPECT_FALSE(missingClient.verifyJwt(token1, vopts, out, derr));
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
 }

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <grpcpp/grpcpp.h>
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -129,4 +130,218 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
     ASSERT_TRUE(brep.ok()) << brep.error();
     EXPECT_GT(brep.fps(), 0.0);
     EXPECT_GE(brep.p99_ms(), brep.p50_ms());
+}
+
+TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
+    vision_engine::WorkerConfig wcfg;
+    wcfg.pluginDir = VISION_PLUGINS_DIR;
+    vision_engine::WorkerService svc(wcfg);
+    std::vector<std::string> werr;
+    ASSERT_TRUE(svc.init(werr));
+
+    // ProbeDevice fast synthetic protocols and generic fallback.
+    {
+        vision::worker::ProbeDeviceRequest req;
+        req.set_protocol("dahua_dhip");
+        req.set_host("10.0.0.10");
+        req.set_port(80);
+        req.set_rtsp_port(554);
+        req.set_auth_json("{bad-json"); // parse failure falls back to empty auth
+        req.set_timeout_ms(0);
+        vision::worker::ProbeDeviceReply rep;
+        ASSERT_TRUE(svc.ProbeDevice(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+        EXPECT_EQ(rep.vendor(), "Dahua");
+        ASSERT_EQ(rep.channels_size(), 1);
+        EXPECT_NE(rep.channels(0).profiles_json().find("subtype=1"), std::string::npos);
+    }
+    {
+        vision::worker::ProbeDeviceRequest req;
+        req.set_protocol("v4l2");
+        req.set_host("/dev/video0");
+        vision::worker::ProbeDeviceReply rep;
+        ASSERT_TRUE(svc.ProbeDevice(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+        EXPECT_EQ(rep.vendor(), "V4L2");
+        ASSERT_EQ(rep.channels_size(), 1);
+        EXPECT_EQ(rep.channels(0).external_id(), "/dev/video0");
+    }
+    {
+        vision::worker::ProbeDeviceRequest req;
+        req.set_protocol("rtsp");
+        req.set_host("192.168.1.50");
+        req.set_rtsp_port(8554);
+        vision::worker::ProbeDeviceReply rep;
+        ASSERT_TRUE(svc.ProbeDevice(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+        EXPECT_EQ(rep.vendor(), "Generic");
+        ASSERT_EQ(rep.channels_size(), 1);
+        EXPECT_NE(rep.channels(0).profiles_json().find("8554"), std::string::npos);
+    }
+
+    // PTZ unknown protocol and maintenance generic fallback.
+    {
+        vision::worker::PtzControlRequest req;
+        req.set_protocol("not-supported");
+        req.set_host("10.0.0.1");
+        req.set_action("up");
+        vision::common::StatusReply rep;
+        ASSERT_TRUE(svc.ControlDevicePtz(nullptr, &req, &rep).ok());
+        EXPECT_FALSE(rep.ok());
+        EXPECT_NE(rep.message().find("not handled"), std::string::npos);
+    }
+    {
+        vision::worker::DeviceMaintenanceRequest req;
+        req.set_protocol("v4l2");
+        req.set_host("/dev/video0");
+        req.set_action("test_connection");
+        req.set_auth_json("{not-json");
+        vision::common::StatusReply rep;
+        ASSERT_TRUE(svc.DeviceMaintenance(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+        EXPECT_EQ(rep.message(), "maintenance_not_required");
+    }
+
+    // Activation/status RPC error branches for missing entities.
+    {
+        vision::worker::ActivationUpdateRequest req;
+        req.set_deployment_id("missing-deploy");
+        vision::common::StatusReply rep;
+        ASSERT_TRUE(svc.SetDeploymentActivation(nullptr, &req, &rep).ok());
+        EXPECT_FALSE(rep.ok());
+        EXPECT_EQ(rep.message(), "deployment not found");
+    }
+    {
+        vision::worker::StreamIdRequest req;
+        req.set_stream_id("missing-stream");
+        vision::common::StatusReply rep;
+        ASSERT_TRUE(svc.StopStream(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+        EXPECT_EQ(rep.message(), "stream_stopped");
+    }
+
+    // GB28181 receiver open + stop lifecycle.
+    {
+        vision::worker::Gb28181ReceiverRequest req;
+        req.set_stream_id("gb-unit-stream");
+        req.set_bind_ip("127.0.0.1");
+        req.set_preferred_port(0);
+        req.set_ssrc(123456);
+        vision::worker::Gb28181ReceiverReply rep;
+        ASSERT_TRUE(svc.OpenGb28181Receiver(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok()) << rep.error();
+        EXPECT_EQ(rep.listen_ip(), "127.0.0.1");
+        EXPECT_GT(rep.listen_port(), 0);
+        EXPECT_EQ(rep.ssrc(), 123456u);
+    }
+    {
+        vision::worker::StreamIdRequest req;
+        req.set_stream_id("gb-unit-stream");
+        vision::common::StatusReply rep;
+        ASSERT_TRUE(svc.StopStream(nullptr, &req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+    }
+}
+
+TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
+    vision_engine::WorkerConfig wcfg;
+    wcfg.pluginDir = VISION_PLUGINS_DIR;
+    vision_engine::WorkerService svc(wcfg);
+    std::vector<std::string> werr;
+    ASSERT_TRUE(svc.init(werr));
+
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&svc);
+    auto server = builder.BuildAndStart();
+    ASSERT_NE(server, nullptr);
+    ASSERT_GT(port, 0);
+    struct Cleanup {
+        vision_engine::WorkerService& svc;
+        grpc::Server* server;
+        ~Cleanup() {
+            svc.shutdown();
+            if (server) server->Shutdown();
+        }
+    } cleanup{svc, server.get()};
+
+    auto stub = vision::worker::VisionWorkerService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+
+    // Start a synthetic stream and consume one preview frame over gRPC stream.
+    {
+        grpc::ClientContext ctx;
+        vision::worker::StreamConfigRequest req;
+        req.set_stream_id("unit-preview-stream");
+        req.set_protocol("test_pattern");
+        req.set_extra_json(R"({"width":96,"height":64,"fps":10})");
+        vision::common::StatusReply rep;
+        auto st = stub->StartStream(&ctx, req, &rep);
+        ASSERT_TRUE(st.ok());
+        ASSERT_TRUE(rep.ok()) << rep.message();
+    }
+    {
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
+        vision::worker::StreamIdRequest req;
+        req.set_stream_id("unit-preview-stream");
+        auto reader = stub->StreamPreview(&ctx, req);
+        vision::worker::OverlayFrame frame;
+        bool got = false;
+        for (int i = 0; i < 5 && reader->Read(&frame); ++i) {
+            if (frame.frame_id() > 0 && !frame.preview_jpeg().empty()) {
+                got = true;
+                EXPECT_GT(frame.width(), 0);
+                EXPECT_GT(frame.height(), 0);
+                break;
+            }
+        }
+        EXPECT_TRUE(got);
+        ctx.TryCancel();
+    }
+    {
+        grpc::ClientContext ctx;
+        vision::worker::StreamIdRequest req;
+        req.set_stream_id("unit-preview-stream");
+        vision::common::StatusReply rep;
+        ASSERT_TRUE(stub->StopStream(&ctx, req, &rep).ok());
+        EXPECT_TRUE(rep.ok());
+    }
+
+    // Stream preview/overlay error statuses.
+    {
+        grpc::ClientContext ctx;
+        vision::worker::StreamIdRequest req;
+        req.set_stream_id("missing-preview-stream");
+        auto reader = stub->StreamPreview(&ctx, req);
+        vision::worker::OverlayFrame frame;
+        EXPECT_FALSE(reader->Read(&frame));
+        EXPECT_EQ(reader->Finish().error_code(), grpc::StatusCode::NOT_FOUND);
+    }
+    {
+        grpc::ClientContext ctx;
+        vision::worker::OverlayFrameRequest req;
+        req.set_deployment_id("missing-deployment");
+        auto reader = stub->StreamOverlay(&ctx, req);
+        vision::worker::OverlayFrame frame;
+        EXPECT_FALSE(reader->Read(&frame));
+        EXPECT_EQ(reader->Finish().error_code(), grpc::StatusCode::NOT_FOUND);
+    }
+
+    // ScanDevices request-field parsing and a quick unsupported-protocol scan.
+    {
+        grpc::ClientContext ctx;
+        vision::worker::ScanDevicesRequest req;
+        req.add_protocols("unsupported_protocol");
+        req.set_cidr("127.0.0.1/32");
+        req.set_timeout_ms(20);
+        req.set_extra_json(R"({"target_ip_override":"127.0.0.1","sadp_port_override":1,"onvif_port_override":1,"dhip_port_override":1,"mdns_port_override":1,"loopback_only":true})");
+        auto reader = stub->ScanDevices(&ctx, req);
+        vision::common::DiscoveredDevice dev;
+        int count = 0;
+        while (reader->Read(&dev)) ++count;
+        EXPECT_GE(count, 0);
+        EXPECT_TRUE(reader->Finish().ok());
+    }
 }

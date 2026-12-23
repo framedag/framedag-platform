@@ -5,6 +5,9 @@
 #include <fstream>
 #include <grpcpp/grpcpp.h>
 #include <thread>
+#include <cstdlib>
+#include <optional>
+#include <vector>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -12,6 +15,7 @@
 #include <boost/beast/http.hpp>
 #include <nlohmann/json.hpp>
 
+#include "ControlPlaneConfig.h"
 #include "ControlPlaneServer.h"
 #include "Crypto.h"
 #include "WorkerService.h"
@@ -70,6 +74,131 @@ std::string readBytes(const std::string& path) {
 }
 
 } // namespace
+
+TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
+    const std::vector<std::string> names = {
+        "VISION_DATA_DIR", "VISION_ADMIN_PASSWORD", "VISION_ADMIN_USER",
+        "VISION_OIDC_ISSUER", "VISION_OIDC_CLIENT_ID", "VISION_OIDC_CLIENT_SECRET",
+        "VISION_GB28181_PASSWORD", "VISION_GB28181_SIP_ID",
+    };
+    struct EnvGuard {
+        std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+        explicit EnvGuard(const std::vector<std::string>& keys) {
+            for (const auto& k : keys) {
+                if (const char* v = std::getenv(k.c_str())) saved.emplace_back(k, std::string(v));
+                else saved.emplace_back(k, std::nullopt);
+                unsetenv(k.c_str());
+            }
+        }
+        ~EnvGuard() {
+            for (const auto& [k, v] : saved) {
+                if (v) setenv(k.c_str(), v->c_str(), 1);
+                else unsetenv(k.c_str());
+            }
+        }
+    } guard(names);
+
+    {
+        vision_cp::ControlPlaneConfig cfg;
+        cfg.dataDir = "/tmp/vision_cfg_default";
+        cfg.oidcClientId = "client-a";
+        cfg.finalizeDefaults();
+        EXPECT_EQ(cfg.dbPath, "/tmp/vision_cfg_default/vision.db");
+        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/vision_cfg_default/jwt_ed25519.pem");
+        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/vision_cfg_default/device_master.key");
+        EXPECT_EQ(cfg.oidcAudience, "client-a");
+    }
+
+    setenv("VISION_DATA_DIR", "/tmp/vision_cfg_env", 1);
+    setenv("VISION_ADMIN_PASSWORD", "env-password", 1);
+    setenv("VISION_ADMIN_USER", "env-admin", 1);
+    setenv("VISION_OIDC_ISSUER", "https://issuer.env", 1);
+    setenv("VISION_OIDC_CLIENT_ID", "env-client", 1);
+    setenv("VISION_OIDC_CLIENT_SECRET", "env-secret", 1);
+    setenv("VISION_GB28181_PASSWORD", "env-gb-password", 1);
+    setenv("VISION_GB28181_SIP_ID", "34020000002000009999", 1);
+    {
+        vision_cp::ControlPlaneConfig cfg;
+        cfg.finalizeDefaults();
+        EXPECT_EQ(cfg.dataDir, "/tmp/vision_cfg_env");
+        EXPECT_EQ(cfg.adminPassword, "env-password");
+        EXPECT_EQ(cfg.adminUser, "env-admin");
+        EXPECT_EQ(cfg.oidcIssuer, "https://issuer.env");
+        EXPECT_EQ(cfg.oidcClientId, "env-client");
+        EXPECT_EQ(cfg.oidcAudience, "env-client");
+        EXPECT_EQ(cfg.oidcClientSecret, "env-secret");
+        EXPECT_EQ(cfg.gb28181Password, "env-gb-password");
+        EXPECT_EQ(cfg.gb28181SipId, "34020000002000009999");
+        EXPECT_EQ(cfg.dbPath, "/tmp/vision_cfg_env/vision.db");
+    }
+
+    for (const auto& k : names) unsetenv(k.c_str());
+    {
+        vision_cp::ControlPlaneConfig cfg;
+        std::vector<std::string> args = {
+            "vision_control_plane",
+            "--host", "0.0.0.0", "--port", "4100",
+            "--grpc-host", "127.0.0.2", "--grpc-port", "51081",
+            "--data-dir", "/tmp/vision_args", "--db", "/tmp/vision_args/custom.db",
+            "--jwt-key", "/tmp/vision_args/jwt.pem",
+            "--admin-user", "root", "--admin-password", "root-password",
+            "--oidc-issuer", "https://issuer.args", "--oidc-audience", "aud-args",
+            "--oidc-client-id", "client-args", "--oidc-client-secret", "secret-args",
+            "--oidc-jwks-uri", "https://issuer.args/jwks", "--static-jwks", "{\"keys\":[]}",
+            "--cookie-secure", "--credential-key", "/tmp/vision_args/master.key",
+            "--gb28181-disable", "--gb28181-host", "0.0.0.0", "--gb28181-port", "15060",
+            "--gb28181-sip-id", "34020000002000001111", "--gb28181-realm", "realm-args",
+            "--gb28181-password", "gb-password", "--gb28181-auto-adopt",
+        };
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& a : args) argv.push_back(a.data());
+        std::string err;
+        ASSERT_TRUE(cfg.applyArgs(static_cast<int>(argv.size()), argv.data(), err)) << err;
+        EXPECT_EQ(cfg.httpHost, "0.0.0.0");
+        EXPECT_EQ(cfg.httpPort, 4100);
+        EXPECT_EQ(cfg.grpcHost, "127.0.0.2");
+        EXPECT_EQ(cfg.grpcPort, 51081);
+        EXPECT_EQ(cfg.dataDir, "/tmp/vision_args");
+        EXPECT_EQ(cfg.dbPath, "/tmp/vision_args/custom.db");
+        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/vision_args/jwt.pem");
+        EXPECT_EQ(cfg.adminUser, "root");
+        EXPECT_EQ(cfg.adminPassword, "root-password");
+        EXPECT_EQ(cfg.oidcIssuer, "https://issuer.args");
+        EXPECT_EQ(cfg.oidcAudience, "aud-args");
+        EXPECT_EQ(cfg.oidcClientId, "client-args");
+        EXPECT_EQ(cfg.oidcClientSecret, "secret-args");
+        EXPECT_EQ(cfg.oidcJwksUri, "https://issuer.args/jwks");
+        EXPECT_EQ(cfg.staticJwksJson, "{\"keys\":[]}");
+        EXPECT_TRUE(cfg.cookieSecure);
+        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/vision_args/master.key");
+        EXPECT_FALSE(cfg.gb28181Enabled);
+        EXPECT_EQ(cfg.gb28181Host, "0.0.0.0");
+        EXPECT_EQ(cfg.gb28181Port, 15060);
+        EXPECT_TRUE(cfg.gb28181ExplicitPort);
+        EXPECT_EQ(cfg.gb28181SipId, "34020000002000001111");
+        EXPECT_EQ(cfg.gb28181Realm, "realm-args");
+        EXPECT_EQ(cfg.gb28181Password, "gb-password");
+        EXPECT_TRUE(cfg.gb28181AutoAdopt);
+    }
+
+    {
+        vision_cp::ControlPlaneConfig cfg;
+        std::vector<std::string> missing = {"vision_control_plane", "--host"};
+        std::vector<char*> argv;
+        for (auto& a : missing) argv.push_back(a.data());
+        std::string err;
+        EXPECT_FALSE(cfg.applyArgs(static_cast<int>(argv.size()), argv.data(), err));
+        EXPECT_NE(err.find("Missing value"), std::string::npos);
+
+        std::vector<std::string> unknown = {"vision_control_plane", "--not-a-flag"};
+        argv.clear();
+        for (auto& a : unknown) argv.push_back(a.data());
+        err.clear();
+        EXPECT_FALSE(cfg.applyArgs(static_cast<int>(argv.size()), argv.data(), err));
+        EXPECT_NE(err.find("Unknown argument"), std::string::npos);
+    }
+}
 
 TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport) {
     const auto tmpDir =
@@ -233,7 +362,67 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     EXPECT_TRUE(nlohmann::json::parse(patchRes.body).value("liveUpdated", false));
 
     // Wait briefly for events / hard examples from running test_pattern
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    nlohmann::json eventList;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        auto evRes = httpCall(httpPort, http::verb::get, "/v1/events?limit=10", "", token);
+        if (evRes.status == 200) {
+            eventList = nlohmann::json::parse(evRes.body);
+            if (!eventList["events"].empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_TRUE(eventList.contains("events"));
+    ASSERT_FALSE(eventList["events"].empty());
+
+    // Worker stream overlay RPC delivers encoded preview frames for the live deployment.
+    {
+        auto workerStub = vision::worker::VisionWorkerService::NewStub(
+            grpc::CreateChannel("127.0.0.1:" + std::to_string(workerPort),
+                                grpc::InsecureChannelCredentials()));
+        grpc::ClientContext octx;
+        octx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
+        vision::worker::OverlayFrameRequest oreq;
+        oreq.set_deployment_id(depId);
+        auto reader = workerStub->StreamOverlay(&octx, oreq);
+        vision::worker::OverlayFrame frame;
+        bool gotOverlay = false;
+        for (int i = 0; i < 5 && reader->Read(&frame); ++i) {
+            if (frame.frame_id() > 0 && !frame.preview_jpeg().empty()) {
+                gotOverlay = true;
+                EXPECT_GT(frame.width(), 0);
+                EXPECT_GT(frame.height(), 0);
+                EXPECT_FALSE(frame.activation_state().empty());
+                break;
+            }
+        }
+        EXPECT_TRUE(gotOverlay);
+        octx.TryCancel();
+    }
+
+    const auto firstEvent = eventList["events"][0];
+    const std::string eventId = firstEvent.value("id", "");
+    ASSERT_FALSE(eventId.empty());
+    if (firstEvent.value("hasSnapshot", false)) {
+        auto snapRes = httpCall(
+            httpPort, http::verb::get, "/v1/events/" + eventId + "/snapshot", "", token);
+        EXPECT_EQ(snapRes.status, 200);
+        EXPECT_GT(snapRes.body.size(), 10u);
+    }
+    auto feedbackRes = httpCall(
+        httpPort, http::verb::post, "/v1/events/" + eventId + "/feedback",
+        nlohmann::json({{"feedback", "add_hard_example"}}).dump(), token);
+    ASSERT_EQ(feedbackRes.status, 200) << feedbackRes.body;
+    EXPECT_EQ(nlohmann::json::parse(feedbackRes.body).value("feedback", ""), "add_hard_example");
+
+    auto hxList = httpCall(httpPort, http::verb::get, "/v1/hard-examples?limit=20", "", token);
+    ASSERT_EQ(hxList.status, 200);
+    auto hxJson = nlohmann::json::parse(hxList.body);
+    ASSERT_FALSE(hxJson["items"].empty());
+    const std::string hxId = hxJson["items"][0].value("id", "");
+    auto hxImage = httpCall(
+        httpPort, http::verb::get, "/v1/hard-examples/" + hxId + "/image", "", token);
+    EXPECT_EQ(hxImage.status, 200);
+    EXPECT_GT(hxImage.body.size(), 10u);
 
     auto expYolo =
         httpCall(httpPort, http::verb::post, "/v1/hard-examples/export?format=yolo", "{}", token);
@@ -392,11 +581,378 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     ASSERT_EQ(delOk.status, 200) << delOk.body;
     EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/streams/" + linkedSid, "", token).status, 404);
 
-    // Cleanup
-    httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/stop", "{}", token);
+    auto depListRes = httpCall(httpPort, http::verb::get, "/v1/deployments", "", token);
+    ASSERT_EQ(depListRes.status, 200);
+    auto depGetRes = httpCall(httpPort, http::verb::get, "/v1/deployments/" + depId, "", token);
+    ASSERT_EQ(depGetRes.status, 200);
+    auto depStopRes = httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/stop", "{}", token);
+    ASSERT_EQ(depStopRes.status, 200) << depStopRes.body;
+    EXPECT_EQ(nlohmann::json::parse(depStopRes.body).value("status", ""), "stopped");
+    auto depStartRes = httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/start", "{}", token);
+    ASSERT_EQ(depStartRes.status, 200) << depStartRes.body;
+    EXPECT_EQ(nlohmann::json::parse(depStartRes.body).value("status", ""), "running");
+    auto depStopRes2 = httpCall(httpPort, http::verb::post, "/v1/deployments/" + depId + "/stop", "{}", token);
+    ASSERT_EQ(depStopRes2.status, 200) << depStopRes2.body;
+    auto depDeleteRes = httpCall(httpPort, http::verb::delete_, "/v1/deployments/" + depId, "", token);
+    ASSERT_EQ(depDeleteRes.status, 200) << depDeleteRes.body;
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/deployments/" + depId, "", token).status, 404);
     wsvc.shutdown();
     wserver->Shutdown();
     cp.stop();
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
+}
+
+TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
+    const auto tmpDir =
+        std::filesystem::temp_directory_path() / ("vision_cp_api_" + vision_auth::randomHex(4));
+    std::filesystem::create_directories(tmpDir);
+
+    vision_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    vision_cp::ControlPlaneServer cp(cfg);
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    struct Cleanup {
+        vision_cp::ControlPlaneServer& cp;
+        std::filesystem::path dir;
+        ~Cleanup() {
+            cp.stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{cp, tmpDir};
+
+    auto call = [&](http::verb method, const std::string& target, const std::string& body = "",
+                    const std::string& bearer = "", const std::string& cookie = "") {
+        return httpCall(port, method, target, body, bearer, cookie);
+    };
+    auto jsonBody = [&](http::verb method, const std::string& target, const nlohmann::json& body,
+                        const std::string& bearer = "") {
+        return call(method, target, body.dump(), bearer);
+    };
+
+    // Public endpoints, unauth guard, CORS preflight and not-found route.
+    EXPECT_EQ(call(http::verb::get, "/health").status, 200);
+    EXPECT_EQ(call(http::verb::get, "/metrics").status, 200);
+    auto jwks = call(http::verb::get, "/.well-known/jwks.json");
+    ASSERT_EQ(jwks.status, 200);
+    EXPECT_TRUE(nlohmann::json::parse(jwks.body).contains("keys"));
+    auto authCfg = call(http::verb::get, "/v1/auth/config");
+    ASSERT_EQ(authCfg.status, 200);
+    EXPECT_FALSE(nlohmann::json::parse(authCfg.body)["oidc"].value("enabled", true));
+    EXPECT_EQ(call(http::verb::get, "/v1/pipelines").status, 401);
+    EXPECT_EQ(call(http::verb::options, "/v1/pipelines").status, 204);
+    EXPECT_EQ(call(http::verb::get, "/v1/pipelines", "", "not-a-token").status, 401);
+
+    // Auth login/refresh/logout and query-token authentication.
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/auth/login",
+                       {{"username", "admin"}, {"password", "wrong"}}).status,
+              401);
+    auto loginRes = jsonBody(http::verb::post, "/v1/auth/login",
+                             {{"username", "admin"}, {"password", "test-password-123"}});
+    ASSERT_EQ(loginRes.status, 200) << loginRes.body;
+    const std::string token = nlohmann::json::parse(loginRes.body).value("accessToken", "");
+    ASSERT_FALSE(token.empty());
+    ASSERT_NE(loginRes.setCookie.find("vis_refresh="), std::string::npos);
+    const std::string cookie1 = loginRes.setCookie.substr(0, loginRes.setCookie.find(';'));
+
+    EXPECT_EQ(call(http::verb::get, "/v1/auth/me", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/auth/me?token=" + token).status, 200);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/auth/refresh", nlohmann::json::object()).status, 401);
+    auto badRefresh = call(http::verb::post, "/v1/auth/refresh", "{}", "", "vis_refresh=dead");
+    EXPECT_EQ(badRefresh.status, 401);
+    auto refreshRes = call(http::verb::post, "/v1/auth/refresh", "{}", "", cookie1);
+    ASSERT_EQ(refreshRes.status, 200) << refreshRes.body;
+    const std::string cookie2 = refreshRes.setCookie.substr(0, refreshRes.setCookie.find(';'));
+    EXPECT_EQ(call(http::verb::post, "/v1/auth/refresh", "{}", "", cookie1).status, 401);
+    EXPECT_EQ(call(http::verb::post, "/v1/auth/logout", "{}", "", cookie2).status, 200);
+    EXPECT_EQ(call(http::verb::post, "/v1/auth/refresh", "{}", "", cookie2).status, 401);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/auth/oidc/exchange", nlohmann::json::object()).status,
+              400);
+
+    // API key scope enforcement, listing and deletion.
+    auto roKeyRes = jsonBody(http::verb::post, "/v1/api-keys",
+                             {{"name", "readonly"}, {"scopes", nlohmann::json::array({"pipelines:read"})}},
+                             token);
+    ASSERT_EQ(roKeyRes.status, 201) << roKeyRes.body;
+    auto roKeyJson = nlohmann::json::parse(roKeyRes.body);
+    const std::string roKey = roKeyJson.value("key", "");
+    const std::string roKeyId = roKeyJson.value("id", "");
+    ASSERT_FALSE(roKey.empty());
+    auto defaultKeyRes = jsonBody(http::verb::post, "/v1/api-keys", {{"name", "default-key"}}, token);
+    EXPECT_EQ(defaultKeyRes.status, 201) << defaultKeyRes.body;
+
+    EXPECT_EQ(call(http::verb::get, "/v1/api-keys", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/pipelines", "", roKey).status, 200);
+    EXPECT_EQ(call(http::verb::post, "/v1/pipelines", "{}", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::get, "/v1/models", "", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::get, "/v1/events", "", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::get, "/v1/streams", "", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::get, "/v1/devices", "", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::post, "/v1/triggers/fire", "{}", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/api-keys/" + roKeyId, "", roKey).status, 403);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/api-keys/" + roKeyId, "", token).status, 200);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/api-keys/missing-key", "", token).status, 404);
+    EXPECT_EQ(call(http::verb::get, "/v1/pipelines", "", roKey).status, 401);
+    EXPECT_EQ(call(http::verb::get, "/v1/audit-logs?limit=5", "", token).status, 200);
+
+    // Read-only overview endpoints without a worker.
+    EXPECT_EQ(call(http::verb::get, "/v1/workers", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/operators", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/overview", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/models", "", token).status, 200);
+
+    // Model validation, store, benchmark no-worker path and deletion.
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/models",
+                       {{"name", "bad"}, {"contentBase64", "@@@"}}, token).status,
+              400);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/models", nlohmann::json::object(), token).status, 400);
+    auto mdlRes = jsonBody(http::verb::post, "/v1/models",
+                           {{"name", "tiny.onnx"}, {"task", "detect"},
+                            {"labels", nlohmann::json::array({"x"})},
+                            {"contentBase64", "AAAA"}},
+                           token);
+    ASSERT_EQ(mdlRes.status, 201) << mdlRes.body;
+    const std::string modelId = nlohmann::json::parse(mdlRes.body).value("id", "");
+    EXPECT_EQ(call(http::verb::get, "/v1/models/" + modelId, "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/models/missing", "", token).status, 404);
+    EXPECT_EQ(call(http::verb::post, "/v1/models/missing/benchmark", "{}", token).status, 404);
+    EXPECT_EQ(call(http::verb::post, "/v1/models/" + modelId + "/benchmark", "{}", token).status,
+              503);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/models/" + modelId, "", token).status, 200);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/models/" + modelId, "", token).status, 404);
+    EXPECT_EQ(call(http::verb::get, "/v1/models/" + modelId, "", token).status, 404);
+
+    // Pipeline CRUD, validation and debug no-worker path.
+    auto pipeList = call(http::verb::get, "/v1/pipelines", "", token);
+    ASSERT_EQ(pipeList.status, 200);
+    EXPECT_GE(nlohmann::json::parse(pipeList.body)["pipelines"].size(), 2u);
+    EXPECT_EQ(call(http::verb::get, "/v1/pipelines/missing", "", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/pipelines",
+                       {{"id", "pipe-bad"},
+                        {"dag", {{"nodes", nlohmann::json::array()}, {"edges", nlohmann::json::array()}}}},
+                       token).status,
+              400);
+    nlohmann::json validDag = {
+        {"nodes", nlohmann::json::array({
+                      {{"id", "src"}, {"type", "source.test_pattern"}},
+                      {{"id", "sink"}, {"type", "sink.whip_preview"}},
+                  })},
+        {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "sink"}}})},
+    };
+    auto pipeCreate = jsonBody(http::verb::post, "/v1/pipelines",
+                               {{"id", "pipe-crud"}, {"name", "CRUD Pipe"},
+                                {"description", "d"}, {"dag", validDag}},
+                               token);
+    ASSERT_EQ(pipeCreate.status, 201) << pipeCreate.body;
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/pipelines",
+                       {{"id", "pipe-crud"}, {"dag", validDag}}, token).status,
+              409);
+    EXPECT_EQ(call(http::verb::get, "/v1/pipelines/pipe-crud", "", token).status, 200);
+    EXPECT_EQ(jsonBody(http::verb::put, "/v1/pipelines/missing", {{"name", "x"}}, token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::put, "/v1/pipelines/pipe-crud",
+                       {{"name", "bad"}, {"dag", {{"nodes", nlohmann::json::array()}}}}, token).status,
+              400);
+    auto pipeUpdate = jsonBody(http::verb::put, "/v1/pipelines/pipe-crud",
+                               {{"name", "CRUD Pipe Updated"}, {"description", "d2"},
+                                {"dag", validDag}, {"note", "test update"}},
+                               token);
+    ASSERT_EQ(pipeUpdate.status, 200) << pipeUpdate.body;
+    EXPECT_EQ(nlohmann::json::parse(pipeUpdate.body).value("name", ""), "CRUD Pipe Updated");
+    EXPECT_EQ(call(http::verb::post, "/v1/pipelines/pipe-crud/debug-frame", "{}", token).status, 503);
+    EXPECT_EQ(call(http::verb::post, "/v1/pipelines/missing/debug-frame", "{}", token).status, 404);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/pipelines/pipe-crud", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/pipelines/pipe-crud", "", token).status, 404);
+
+    // Deployments validation/error paths.
+    EXPECT_EQ(call(http::verb::get, "/v1/deployments", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/deployments/missing", "", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/deployments", {{"pipelineId", "missing"}}, token).status,
+              400);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/deployments/missing", "", token).status, 404);
+    EXPECT_EQ(call(http::verb::post, "/v1/deployments/missing/start", "{}", token).status, 404);
+    EXPECT_EQ(call(http::verb::post, "/v1/deployments/missing/stop", "{}", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::patch, "/v1/deployments/missing/nodes/src", {{"a", 1}}, token).status,
+              404);
+    EXPECT_EQ(jsonBody(http::verb::patch, "/v1/deployments/missing/policy",
+                       {{"policyId", "pol-smart-guard"}}, token).status,
+              404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/deployments/missing/override",
+                       {{"mode", "clear"}}, token).status,
+              404);
+
+    // Events, hard examples and dataset export empty paths.
+    auto eventsRes = call(http::verb::get, "/v1/events?limit=5", "", token);
+    EXPECT_EQ(eventsRes.status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/events/missing/snapshot", "", token).status, 404);
+    EXPECT_EQ(call(http::verb::post, "/v1/events/missing/feedback", "{}", token).status, 404);
+    EXPECT_EQ(call(http::verb::get, "/v1/hard-examples?status=curated&limit=5", "", token).status,
+              200);
+    EXPECT_EQ(call(http::verb::get, "/v1/hard-examples/missing/image", "", token).status, 404);
+    auto expCoco = call(http::verb::post, "/v1/hard-examples/export?format=coco", "{}", token);
+    EXPECT_EQ(expCoco.status, 200);
+    auto expYolo = call(http::verb::post, "/v1/hard-examples/export?format=yolo", "{}", token);
+    EXPECT_EQ(expYolo.status, 200);
+    ASSERT_GE(expCoco.body.size(), 2u);
+    ASSERT_GE(expYolo.body.size(), 2u);
+    EXPECT_EQ(expCoco.body[0], 'P');
+    EXPECT_EQ(expCoco.body[1], 'K');
+
+    // Stream CRUD, ingest hook, no-worker control paths and snapshot.
+    EXPECT_EQ(call(http::verb::get, "/v1/streams", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/streams/missing", "", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::put, "/v1/streams/missing", {{"name", "x"}}, token).status, 404);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/streams/missing", "", token).status, 404);
+    auto strCreate = jsonBody(http::verb::post, "/v1/streams",
+                              {{"id", "str-crud"}, {"name", "CRUD Stream"},
+                               {"protocol", "test_pattern"}, {"uri", "synth://crud"}},
+                              token);
+    ASSERT_EQ(strCreate.status, 201) << strCreate.body;
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/streams",
+                       {{"id", "str-crud"}, {"protocol", "test_pattern"}}, token).status,
+              409);
+    auto strUpdate = jsonBody(http::verb::put, "/v1/streams/str-crud",
+                              {{"name", "CRUD Stream Updated"}}, token);
+    ASSERT_EQ(strUpdate.status, 200) << strUpdate.body;
+    EXPECT_EQ(nlohmann::json::parse(strUpdate.body).value("name", ""), "CRUD Stream Updated");
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/streams/ingest-hook", nlohmann::json::object(), token).status,
+              400);
+    auto hookPub = jsonBody(http::verb::post, "/v1/streams/ingest-hook",
+                            {{"action", "publish"}, {"streamId", "str-hook"},
+                             {"name", "Hook Stream"}, {"uri", "rtsp://127.0.0.1/hook"},
+                             {"fps", 12.5}, {"width", 640}, {"height", 360}, {"codec", "h264"}},
+                            token);
+    ASSERT_EQ(hookPub.status, 200) << hookPub.body;
+    EXPECT_EQ(call(http::verb::get, "/v1/streams/str-hook", "", token).status, 200);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/streams/ingest-hook",
+                       {{"action", "offline"}, {"streamId", "str-hook"}}, token).status,
+              200);
+    EXPECT_EQ(call(http::verb::post, "/v1/streams/missing/probe", "{}", token).status, 404);
+    EXPECT_EQ(call(http::verb::post, "/v1/streams/str-crud/probe", "{}", token).status, 503);
+    EXPECT_EQ(call(http::verb::post, "/v1/streams/str-crud/start", "{}", token).status, 502);
+    EXPECT_EQ(call(http::verb::post, "/v1/streams/str-crud/stop", "{}", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/streams/str-crud/snapshot", "", token).status, 404);
+    std::filesystem::create_directories(tmpDir / "snapshots");
+    {
+        std::ofstream ofs(tmpDir / "snapshots" / "stream_str-crud.jpg", std::ios::binary);
+        ofs << "jpeg-bytes";
+    }
+    EXPECT_EQ(call(http::verb::get, "/v1/streams/str-crud/snapshot", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/streams/str-crud", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/streams/str-crud", "", token).status, 404);
+
+    // Policies CRUD, simulate and trigger history.
+    EXPECT_EQ(call(http::verb::get, "/v1/policies", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/policies/missing", "", token).status, 404);
+    auto polCreate = jsonBody(http::verb::post, "/v1/policies",
+                              {{"id", "pol-crud"}, {"name", "CRUD Policy"},
+                               {"description", "d"}, {"timezone", "UTC"},
+                               {"action_mode", "compute_gate"}, {"active_fps", 10},
+                               {"standby_fps", 2}, {"logic", "ANY"},
+                               {"rules", nlohmann::json::array({{{"event", "test.event"}, {"action", "activate"}}})}},
+                              token);
+    ASSERT_EQ(polCreate.status, 201) << polCreate.body;
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/policies",
+                       {{"id", "pol-crud"}, {"name", "dup"}}, token).status,
+              409);
+    EXPECT_EQ(jsonBody(http::verb::put, "/v1/policies/missing", {{"name", "x"}}, token).status, 404);
+    auto polUpdate = jsonBody(http::verb::put, "/v1/policies/pol-crud",
+                              {{"name", "CRUD Policy Updated"}, {"active_fps", 12}}, token);
+    ASSERT_EQ(polUpdate.status, 200) << polUpdate.body;
+    EXPECT_EQ(nlohmann::json::parse(polUpdate.body).value("name", ""), "CRUD Policy Updated");
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/policies/pol-crud/simulate",
+                       {{"events", nlohmann::json::array({"test.event"})}}, token).status,
+              200);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/policies/pol-crud/simulate",
+                       {{"policy", {{"action_mode", "compute_gate"}, {"active_fps", 15}, {"rules", nlohmann::json::array()}}},
+                        {"events", nlohmann::json::array()}},
+                       token).status,
+              200);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/policies/missing/simulate", nlohmann::json::object(), token).status,
+              404);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/policies/pol-crud", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/policies/pol-crud", "", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/triggers/fire",
+                       {{"eventType", "manual.test"}, {"source", "test"},
+                        {"streamId", "stream-conveyor-demo"}},
+                       token).status,
+              200);
+    EXPECT_EQ(call(http::verb::get, "/v1/triggers/history?limit=5", "", token).status, 200);
+
+    // Device validation, CRUD, batch-adopt, PTZ/maintenance/sync no-worker paths.
+    EXPECT_EQ(call(http::verb::get, "/v1/devices/gb28181/info", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/devices", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/devices?protocol=onvif", "", token).status, 200);
+    EXPECT_EQ(call(http::verb::get, "/v1/devices/missing", "", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::put, "/v1/devices/missing", {{"name", "x"}}, token).status, 404);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/devices/missing", "", token).status, 404);
+    EXPECT_EQ(call(http::verb::get, "/v1/devices/scan/scan-missing", "", token).status, 404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/scan", {{"workerId", "missing"}}, token).status,
+              503);
+
+    auto devCreate = jsonBody(http::verb::post, "/v1/devices",
+                              {{"id", "dev-crud"}, {"name", "No Worker Cam"},
+                               {"protocol", "onvif"}, {"host", "10.1.2.3"},
+                               {"port", 80}, {"rtspPort", 554}},
+                              token);
+    ASSERT_EQ(devCreate.status, 201) << devCreate.body;
+    auto devJson = nlohmann::json::parse(devCreate.body);
+    ASSERT_FALSE(devJson["channels"].empty());
+    const std::string channelId = devJson["channels"][0].value("id", "");
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices",
+                       {{"id", "dev-crud"}, {"protocol", "onvif"}, {"host", "10.1.2.3"}}, token).status,
+              409);
+    auto devGet = call(http::verb::get, "/v1/devices/dev-crud", "", token);
+    ASSERT_EQ(devGet.status, 200);
+    auto devUpdate = jsonBody(http::verb::put, "/v1/devices/dev-crud",
+                              {{"name", "Updated Cam"}, {"host", "10.1.2.4"}}, token);
+    ASSERT_EQ(devUpdate.status, 200) << devUpdate.body;
+    EXPECT_EQ(nlohmann::json::parse(devUpdate.body).value("name", ""), "Updated Cam");
+
+    EXPECT_EQ(jsonBody(http::verb::post,
+                       "/v1/devices/dev-crud/channels/" + channelId + "/create-stream",
+                       {{"profile", "main"}}, token).status,
+              201);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/missing/channels/x/create-stream",
+                       {{"profile", "main"}}, token).status,
+              404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/dev-crud/sync-channels", nlohmann::json::object(), token).status,
+              503);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/missing/sync-channels", nlohmann::json::object(), token).status,
+              404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/missing/ptz", nlohmann::json::object(), token).status,
+              404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/dev-crud/ptz", {{"action", "stop"}}, token).status,
+              503);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/missing/maintenance", nlohmann::json::object(), token).status,
+              404);
+    EXPECT_EQ(jsonBody(http::verb::post, "/v1/devices/dev-crud/maintenance", nlohmann::json::object(), token).status,
+              503);
+    EXPECT_EQ(call(http::verb::delete_, "/v1/devices/dev-crud?cascadeStreams=true", "", token).status,
+              200);
+
+    auto adoptRes = jsonBody(http::verb::post, "/v1/devices/batch-adopt",
+                             {{"devices", nlohmann::json::array({
+                                  {{"protocol", "dahua_dhip"}, {"macAddress", "AA:BB:CC:DD:EE:01"},
+                                   {"host", "10.9.9.9"}, {"port", 80}, {"rtspPort", 554}}})},
+                              {"createMainStream", true}},
+                             token);
+    ASSERT_EQ(adoptRes.status, 200) << adoptRes.body;
+    auto adopted = nlohmann::json::parse(adoptRes.body);
+    ASSERT_EQ(adopted["adopted"].size(), 1u);
+    const std::string adoptedId = adopted["adopted"][0].value("id", "");
+    ASSERT_FALSE(adoptedId.empty());
+    EXPECT_EQ(call(http::verb::delete_, "/v1/devices/" + adoptedId + "?cascadeStreams=true", "", token).status,
+              200);
 }
