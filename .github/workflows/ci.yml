@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config curl ca-certificates \
+            libopencv-dev python3-numpy zlib1g-dev \
+            libboost-system-dev libssl-dev libsqlite3-dev nlohmann-json3-dev \
+            libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler \
+            libspdlog-dev libfmt-dev libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libswresample-dev libnice-dev libsrtp2-dev \
+            libglib2.0-dev libgtest-dev
+
+      - name: Cache ONNX Runtime
+        id: ort-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/onnxruntime
+          key: onnxruntime-1.32.0-${{ runner.os }}
+
+      - name: Fetch ONNX Runtime
+        if: steps.ort-cache.outputs.cache-hit != 'true'
+        run: ./scripts/setup_deps.sh
+
+      - name: Configure and build (Release)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      - name: Run CTest suite
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config curl ca-certificates \
+            libopencv-dev python3-numpy zlib1g-dev \
+            libboost-system-dev libssl-dev libsqlite3-dev nlohmann-json3-dev \
+            libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler \
+            libspdlog-dev libfmt-dev libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libswresample-dev libnice-dev libsrtp2-dev \
+            libglib2.0-dev libgtest-dev
+
+      - name: Cache ONNX Runtime
+        id: ort-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/onnxruntime
+          key: onnxruntime-1.32.0-${{ runner.os }}
+
+      - name: Fetch ONNX Runtime
+        if: steps.ort-cache.outputs.cache-hit != 'true'
+        run: ./scripts/setup_deps.sh
+
+      - name: Configure and build (ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize=bool,vptr -fno-omit-frame-pointer -DGRPC_ASAN_SUPPRESSED" \
+            -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -fno-sanitize=bool,vptr -fno-omit-frame-pointer" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined -fno-sanitize=bool,vptr -fno-omit-frame-pointer"
+          cmake --build build-asan -j"$(nproc)"
+
+      - name: Run full CTest suite under sanitizers
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: ctest --test-dir build-asan --output-on-failure --timeout 150
