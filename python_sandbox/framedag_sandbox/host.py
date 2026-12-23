@@ -18,7 +18,12 @@ from framedag_sandbox.sdk import FrameView, get_operator, list_operators
 
 
 def _load_builtin_operators() -> None:
-    for mod_name in ("operators.edge_defect_py", "operators.color_anomaly_py"):
+    for mod_name in (
+        "operators.edge_defect_py",
+        "operators.color_anomaly_py",
+        "operators.sam_segment_py",
+        "operators.vggt_reconstruct_py",
+    ):
         importlib.import_module(mod_name)
 
 

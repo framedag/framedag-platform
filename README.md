@@ -56,7 +56,7 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
-包含 10 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件与模型元数据）：
+包含 11 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据与 SAM/VGGT 基础模型算子）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）与 `BenchmarkModel`
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
@@ -77,6 +77,14 @@ ctest --test-dir build --output-on-failure --verbose --timeout 60
 # 启动 Web Studio (Vite + /framedag-api 同源代理)
 cd studio && npm install && npm run dev
 ```
+
+## 基础模型算子（SAM / VGGT）
+
+Python 沙箱在 NumPy 算子之外提供基础模型适配：
+
+- `sam_segment_py`：ONNX Runtime 运行 SlimSAM/SAM 编码器 + 提示/掩码解码器，支持点/框提示及从检测框自动生成提示，输出 `annotations.segmentations`（bbox、面积、RLE 与可选 PNG 掩码）。
+- `vggt_reconstruct_py`：缓冲多帧后运行 VGGT-1B，输出 `annotations.reconstruction`（相机外参/内参、深度统计和 PLY 点云）。
+- 模型与运行环境可从 ModelScope / HuggingFace 镜像下载，详细配置、安装步骤和许可证说明见 [`docs/FOUNDATION_MODELS.md`](docs/FOUNDATION_MODELS.md)。
 
 ## 推理运行时与加速
 

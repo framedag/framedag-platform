@@ -78,3 +78,11 @@ target_compile_definitions(test_control_plane PRIVATE
 )
 set_target_properties(test_control_plane PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
 add_test(NAME control_plane_integration COMMAND test_control_plane)
+
+add_executable(test_foundation_models test_foundation_models.cpp)
+target_link_libraries(test_foundation_models PRIVATE framedag_core GTest::gtest_main)
+target_compile_definitions(test_foundation_models PRIVATE
+  FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+)
+add_test(NAME foundation_models COMMAND test_foundation_models)
+set_tests_properties(foundation_models PROPERTIES TIMEOUT 300)

@@ -29,6 +29,10 @@ CP_PID=$!
 
 sleep 1
 
+if [[ -z "${FRAMEDAG_PYTHON_BIN:-}" && -x /opt/framedag-python/bin/python ]]; then
+  export FRAMEDAG_PYTHON_BIN=/opt/framedag-python/bin/python
+fi
+
 "$BUILD_DIR/services/engine_worker/framedag_worker" \
   --worker-id "${FRAMEDAG_WORKER_ID:-worker-1}" \
   --ip 127.0.0.1 \

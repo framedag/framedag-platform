@@ -1,0 +1,172 @@
+# FrameDAG Foundation Model Operators (SAM / VGGT)
+
+FrameDAG's Python sandbox provides an isolated process, POSIX shared memory
+zero-copy input and UDS control channel (`python.sandbox_op`). Foundation
+models are integrated as stateful Python operators on top of this sandbox so
+they keep the DAG operator ABI and can be scheduled by the worker like any
+other operator.
+
+## Why two operator patterns
+
+| Model | Input | Output | FrameDAG integration |
+| --- | --- | --- | --- |
+| SAM (Segment Anything) | Single frame + point/box prompts or detection boxes | Per-object masks (bbox, area, RLE, optional PNG mask) | Stateless single-frame operator `sam_segment_py` |
+| VGGT-1B (Visual Geometry Grounded Transformer) | Multiple views / frames from one stream | Camera extrinsics/intrinsics, depth statistics, sampled 3D point cloud (PLY) | Stateful multi-frame window operator `vggt_reconstruct_py` |
+
+## Operator configuration
+
+### SAM: `python.sandbox_op` with `operator = sam_segment_py`
+
+```json
+{
+  "operator": "sam_segment_py",
+  "timeout_ms": 120000,
+  "model_dir": "/opt/framedag-models/slimsam",
+  "encoder_path": "/opt/framedag-models/slimsam/vision_encoder.onnx",
+  "decoder_path": "/opt/framedag-models/slimsam/prompt_encoder_mask_decoder.onnx",
+  "device": "cpu",
+  "box": [180, 110, 460, 330],
+  "label": "widget",
+  "mask_output_dir": "/var/lib/framedag/sam_masks"
+}
+```
+
+Prompt modes:
+
+- `box`: `[x1, y1, x2, y2]`
+- `points`: `[[x, y], [x, y, label], ...]` (`1` foreground, `0` background)
+- `prompts_from_detections: true`: runs one box prompt per existing
+  `annotations.detections[*].bbox` (for example chaining `ort.yolo_detect` →
+  `python.sandbox_op`).
+
+Output is appended to `annotations.segmentations`:
+
+```json
+{
+  "id": "sam_11_0",
+  "label": "widget",
+  "score": 0.987,
+  "area": 53120,
+  "bbox": [181, 111, 459, 329],
+  "mask_rle": {"size": [480, 640], "counts": [..]},
+  "mask_path": "/var/lib/framedag/sam_masks/sam_11_0.png",
+  "backend": "onnxruntime"
+}
+```
+
+Tested model: `Xenova/slimsam-77-uniform` ONNX (`vision_encoder.onnx` ~22 MB,
+`prompt_encoder_mask_decoder.onnx` ~16 MB). Larger SAM ViT-B/L/H checkpoints
+use the same encoder/decoder input/output convention and can be substituted via
+`encoder_path`/`decoder_path`.
+
+### VGGT: `python.sandbox_op` with `operator = vggt_reconstruct_py`
+
+```json
+{
+  "operator": "vggt_reconstruct_py",
+  "timeout_ms": 240000,
+  "model_path": "/opt/framedag-models/vggt-1b/model.safetensors",
+  "code_dir": "/opt/framedag-models/vggt-src",
+  "device": "cuda",
+  "dtype": "bf16",
+  "num_frames": 2,
+  "preprocess_mode": "pad",
+  "max_points": 12000,
+  "output_dir": "/var/lib/framedag/vggt_output"
+}
+```
+
+- While fewer than `num_frames` frames have arrived, the operator returns
+  `annotations.reconstruction_pending`.
+- After the window is full it runs VGGT and returns
+  `annotations.reconstruction` containing:
+  - `extrinsics`: `[S, 3, 4]` camera extrinsics
+  - `intrinsics`: `[S, 3, 3]` camera intrinsics
+  - `depth_stats`: per-frame min/max/mean/confidence
+  - `point_cloud`: `{path, sampled_points, total_valid_points, max_points}`
+    (ASCII PLY with XYZ + RGB)
+- The buffered frames are cleared after a window is processed; subsequent
+  frames start a new reconstruction window.
+- Model/source are loaded lazily and cached per sandbox process; GPU memory is
+  released after each window.
+
+Tested model: `facebook/VGGT-1B` (`model.safetensors` ~5.0 GB), available from
+ModelScope as `facebook/VGGT-1B`. The original checkpoint license is
+CC-BY-NC-4.0 (non-commercial); see the upstream VGGT README for commercial-use
+checkpoint options.
+
+## Runtime environment installation
+
+The default system Python only has NumPy. Install a dedicated Python
+environment for foundation operators and point the sandbox at it:
+
+```bash
+uv venv --python /usr/bin/python3.10 /opt/framedag-python
+uv pip install --python /opt/framedag-python/bin/python \
+  -i https://pypi.tuna.tsinghua.edu.cn/simple \
+  numpy pillow onnxruntime torch torchvision safetensors einops huggingface_hub
+```
+
+`PythonProxyPlugin` prefers `FRAMEDAG_PYTHON_BIN`, and falls back to
+`/opt/framedag-python/bin/python` when present (then `/usr/bin/python3`).
+
+Model download examples:
+
+```bash
+# SAM (ONNX) via HuggingFace mirror
+mkdir -p /opt/framedag-models/slimsam
+for f in onnx/vision_encoder.onnx onnx/prompt_encoder_mask_decoder.onnx; do
+  curl -fL -o "/opt/framedag-models/slimsam/$(basename $f)" \
+    "https://hf-mirror.com/Xenova/slimsam-77-uniform/resolve/main/$f"
+done
+
+# VGGT checkpoint via ModelScope
+mkdir -p /opt/framedag-models/vggt-1b
+curl -fL -o /opt/framedag-models/vggt-1b/model.safetensors \
+  "https://www.modelscope.cn/models/facebook/VGGT-1B/resolve/master/model.safetensors"
+
+# VGGT reference Python package
+git clone --depth 1 https://github.com/facebookresearch/vggt.git /opt/framedag-models/vggt-src
+```
+
+Environment overrides used by the operators:
+
+- `FRAMEDAG_SAM_MODEL_DIR`
+- `FRAMEDAG_VGGT_MODEL_PATH`
+- `FRAMEDAG_VGGT_CODE_DIR`
+- `FRAMEDAG_VGGT_OUTPUT_DIR`
+- `FRAMEDAG_PYTHON_BIN`
+
+## Testing
+
+`tests/test_foundation_models.cpp` (CTest: `foundation_models`) runs:
+
+1. `sam_segment_py` on a synthetic 640×480 image with a box prompt, verifying
+   non-empty masks, bbox/area, mask RLE and saved PNG mask.
+2. `vggt_reconstruct_py` on two shifted synthetic views, verifying the
+   pending-frame buffering, 2 camera extrinsics/intrinsics, depth stats and a
+   valid PLY point cloud.
+
+The tests skip gracefully if the model files are not installed, so CI without
+large checkpoints still passes.
+
+## Verified Local Run
+
+Environment applied on this workstation:
+
+- Python runtime: `/opt/framedag-python` (Python 3.10, PyTorch 2.14.1+cu130,
+  torchvision 0.29.2, ONNX Runtime 1.23.2, NumPy 2.2.6, Pillow 12.3.0).
+- SAM ONNX model: `/opt/framedag-models/slimsam` (SlimSAM-77-uniform).
+- VGGT checkpoint: `/opt/framedag-models/vggt-1b/model.safetensors`
+  downloaded from ModelScope (`facebook/VGGT-1B`).
+- VGGT reference package: `/opt/framedag-models/vggt-src` (from
+  `github.com/facebookresearch/vggt`).
+
+Measured results:
+
+- `python_shm_sandbox` / `foundation_models` CTest: **passed**
+- `sam_segment_py` on a 640×480 frame (box prompt, CPU ONNX Runtime):
+  ~2.4 s end-to-end, non-empty mask + bbox + RLE + PNG written.
+- `vggt_reconstruct_py` on two 518×518 views (VGGT-1B, CUDA bf16 autocast):
+  ~6.6 s inference + ~1.2 s model load, 2 camera extrinsics/intrinsics,
+  depth stats and a valid PLY point cloud with sampled points.

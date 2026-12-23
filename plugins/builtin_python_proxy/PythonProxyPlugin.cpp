@@ -218,10 +218,16 @@ struct PythonProxyState {
             const std::string shmStr = shmName;
             const std::string sockStr = sockPath;
             const char* envPy = ::getenv("FRAMEDAG_PYTHON_BIN");
-            const char* pyBin = (envPy && *envPy)
-                                    ? envPy
-                                    : (::access("/usr/bin/python3", X_OK) == 0 ? "/usr/bin/python3"
-                                                                                : "python3");
+            const char* pyBin = nullptr;
+            if (envPy && *envPy) {
+                pyBin = envPy;
+            } else if (::access("/opt/framedag-python/bin/python", X_OK) == 0) {
+                pyBin = "/opt/framedag-python/bin/python";
+            } else if (::access("/usr/bin/python3", X_OK) == 0) {
+                pyBin = "/usr/bin/python3";
+            } else {
+                pyBin = "python3";
+            }
             ::execlp(pyBin, pyBin, "-m", "framedag_sandbox.host",
                      "--socket", sockStr.c_str(),
                      "--shm", shmStr.c_str(),
@@ -401,12 +407,24 @@ static const char* kPySchema = R"JSON({
     "operator": {
       "type": "string",
       "title": "Python 算子名",
-      "enum": ["edge_defect_py", "color_anomaly_py"],
+      "enum": ["edge_defect_py", "color_anomaly_py", "sam_segment_py", "vggt_reconstruct_py"],
       "default": "edge_defect_py"
     },
-    "timeout_ms": { "type": "integer", "title": "超时熔断(ms)", "default": 1500, "minimum": 50, "maximum": 10000 },
+    "timeout_ms": { "type": "integer", "title": "超时熔断(ms)", "default": 1500, "minimum": 50, "maximum": 300000 },
     "threshold": { "type": "number", "title": "检测阈值", "default": 45.0, "minimum": 1, "maximum": 255 },
-    "min_region": { "type": "integer", "title": "最小响应像素数", "default": 120, "minimum": 1, "maximum": 50000 }
+    "min_region": { "type": "integer", "title": "最小响应像素数", "default": 120, "minimum": 1, "maximum": 50000 },
+    "model_dir": { "type": "string", "title": "模型目录", "default": "" },
+    "encoder_path": { "type": "string", "title": "编码器 ONNX", "default": "" },
+    "decoder_path": { "type": "string", "title": "解码器 ONNX", "default": "" },
+    "box": { "type": "array", "title": "提示框 [x1,y1,x2,y2]", "items": { "type": "number" } },
+    "points": { "type": "array", "title": "提示点 [[x,y,label],...]", "items": { "type": "array" } },
+    "prompts_from_detections": { "type": "boolean", "title": "从检测框生成 SAM 提示", "default": false },
+    "mask_output_dir": { "type": "string", "title": "分割掩码输出目录", "default": "" },
+    "model_path": { "type": "string", "title": "VGGT 权重路径", "default": "" },
+    "code_dir": { "type": "string", "title": "VGGT 源码目录", "default": "" },
+    "num_frames": { "type": "integer", "title": "VGGT 多帧窗口", "default": 2, "minimum": 1, "maximum": 16 },
+    "output_dir": { "type": "string", "title": "3D 结果输出目录", "default": "" },
+    "device": { "type": "string", "title": "推理设备", "enum": ["auto", "cpu", "cuda", "gpu"], "default": "auto" }
   }
 })JSON";
 
@@ -417,7 +435,7 @@ static const FrameDAGOperatorDescriptorV1 kOperators[] = {
         "Python 沙箱算子 (SHM)",
         "ai_infer",
         "python",
-        "独立进程 Python + NumPy 算子沙箱（UDS 控制 + POSIX /dev/shm 零拷贝，支持崩溃自恢复）",
+        "独立进程 Python 算子沙箱（UDS 控制 + POSIX /dev/shm 零拷贝，支持 SAM/VGGT 等基础模型算子与崩溃自恢复）",
         kPySchema,
         kFrameIn, 1,
         kFrameOut, 1,
