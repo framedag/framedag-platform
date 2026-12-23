@@ -13,6 +13,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
 #include <nlohmann/json.hpp>
 
 #include "ControlPlaneConfig.h"
@@ -65,6 +66,42 @@ HttpResp httpCall(uint16_t port,
     }
     boost::system::error_code ec;
     stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+    return out;
+}
+
+
+struct WsReadResult {
+    bool ok = false;
+    std::string body;
+    std::string error;
+};
+
+WsReadResult wsReadOneFrame(uint16_t port, const std::string& target) {
+    WsReadResult out;
+    try {
+        net::io_context ioc;
+        tcp::resolver resolver(ioc);
+        beast::websocket::stream<beast::tcp_stream> ws(ioc);
+        const auto endpoints = resolver.resolve("127.0.0.1", std::to_string(port));
+        auto& lowest = beast::get_lowest_layer(ws);
+        lowest.expires_after(std::chrono::seconds(5));
+        lowest.connect(endpoints);
+        lowest.expires_after(std::chrono::seconds(5));
+        ws.handshake("127.0.0.1:" + std::to_string(port), target);
+        lowest.expires_after(std::chrono::seconds(5));
+        beast::flat_buffer buffer;
+        ws.read(buffer);
+        out.body = beast::buffers_to_string(buffer.data());
+        out.ok = true;
+        // Abort the socket instead of graceful WebSocket close: the server writes
+        // continuous preview frames from a single-threaded accept loop and does not
+        // read client close frames.
+        boost::system::error_code ec;
+        lowest.socket().shutdown(tcp::socket::shutdown_both, ec);
+        lowest.socket().close(ec);
+    } catch (const std::exception& ex) {
+        out.error = ex.what();
+    }
     return out;
 }
 
@@ -399,6 +436,23 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
         octx.TryCancel();
     }
 
+    // WebSocket overlay endpoint pushes annotated preview frames for the deployment.
+    auto wsOverlay = wsReadOneFrame(
+        httpPort, "/v1/ws/deployments/" + depId + "/overlay?token=" + token);
+    if (!wsOverlay.ok) {
+        FAIL() << "websocket overlay failed: " << wsOverlay.error;
+    }
+    auto overlayJson = nlohmann::json::parse(wsOverlay.body);
+    EXPECT_EQ(overlayJson.value("deploymentId", ""), depId);
+    EXPECT_GT(overlayJson.value("frameId", 0), 0);
+    EXPECT_FALSE(overlayJson.value("previewJpegBase64", "").empty());
+    EXPECT_TRUE(overlayJson.contains("annotations"));
+    EXPECT_TRUE(overlayJson.contains("nodeTimings"));
+    EXPECT_FALSE(overlayJson.value("activationState", "").empty());
+    auto wsMissingDep = wsReadOneFrame(
+        httpPort, "/v1/ws/deployments/missing-deployment/overlay?token=" + token);
+    EXPECT_FALSE(wsMissingDep.ok);
+
     const auto firstEvent = eventList["events"][0];
     const std::string eventId = firstEvent.value("id", "");
     ASSERT_FALSE(eventId.empty());
@@ -460,6 +514,27 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
                               "/v1/streams/stream-conveyor-demo/probe", "{}", token);
     ASSERT_EQ(probeDemo.status, 200) << probeDemo.body;
     EXPECT_TRUE(nlohmann::json::parse(probeDemo.body).value("ok", false));
+
+    // Start a bare synthetic stream and consume one WebSocket preview frame.
+    auto streamStart = httpCall(httpPort, http::verb::post,
+                                "/v1/streams/stream-conveyor-demo/start", "{}", token);
+    ASSERT_EQ(streamStart.status, 200) << streamStart.body;
+    auto wsStream = wsReadOneFrame(
+        httpPort, "/v1/ws/streams/stream-conveyor-demo/preview?token=" + token);
+    ASSERT_TRUE(wsStream.ok) << wsStream.error;
+    auto wsStreamJson = nlohmann::json::parse(wsStream.body);
+    EXPECT_EQ(wsStreamJson.value("streamId", ""), "stream-conveyor-demo");
+    EXPECT_GT(wsStreamJson.value("frameId", 0), 0);
+    EXPECT_FALSE(wsStreamJson.value("previewJpegBase64", "").empty());
+    auto wsMissingStream = wsReadOneFrame(
+        httpPort, "/v1/ws/streams/missing-stream/preview?token=" + token);
+    EXPECT_FALSE(wsMissingStream.ok);
+    auto wsNoToken = wsReadOneFrame(
+        httpPort, "/v1/ws/streams/stream-conveyor-demo/preview");
+    EXPECT_FALSE(wsNoToken.ok);
+    EXPECT_EQ(httpCall(httpPort, http::verb::post,
+                       "/v1/streams/stream-conveyor-demo/stop", "{}", token).status,
+              200);
 
     // 9. Policies CRUD + Simulate + Trigger fire + Deployment Override
     auto polList = httpCall(httpPort, http::verb::get, "/v1/policies", "", token);

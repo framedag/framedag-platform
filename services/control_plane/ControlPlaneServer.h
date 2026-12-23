@@ -121,6 +121,12 @@ private:
     std::atomic<bool> m_running{false};
     std::thread m_acceptThread;
     std::thread m_policyThread;
+    struct ConnectionWorker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::mutex m_connMutex;
+    std::vector<ConnectionWorker> m_connWorkers;
     uint16_t m_boundHttpPort = 0;
 
     std::unique_ptr<GrpcControlImpl> m_grpcImpl;

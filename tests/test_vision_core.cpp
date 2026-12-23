@@ -11,6 +11,13 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+
+#include <openssl/bn.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
 #include <opencv2/imgproc.hpp>
 
 #include "Crypto.h"
@@ -512,4 +519,126 @@ TEST(VisionAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
 
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
+}
+
+TEST(VisionAuthJwtEdgeTest, RsaAndEcJwksRoundTrip) {
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+    using MdPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+
+    auto exportPublicPem = [](EVP_PKEY* pkey) {
+        BioPtr bio(BIO_new(BIO_s_mem()), &BIO_free);
+        EXPECT_EQ(PEM_write_bio_PUBKEY(bio.get(), pkey), 1);
+        char* ptr = nullptr;
+        const long len = BIO_get_mem_data(bio.get(), &ptr);
+        return std::string(ptr ? ptr : "", static_cast<size_t>(std::max(0L, len)));
+    };
+    auto makeSigningInput = [](const nlohmann::json& header, const nlohmann::json& payload) {
+        return vision_auth::base64UrlEncode(header.dump()) + "." +
+               vision_auth::base64UrlEncode(payload.dump());
+    };
+    auto signPkcs1 = [](EVP_PKEY* pkey, const std::string& input) {
+        MdPtr md(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+        std::vector<uint8_t> sig;
+        if (!md || EVP_DigestSignInit(md.get(), nullptr, EVP_sha256(), nullptr, pkey) != 1 ||
+            EVP_DigestSignUpdate(md.get(), input.data(), input.size()) != 1) {
+            return sig;
+        }
+        size_t len = 0;
+        if (EVP_DigestSignFinal(md.get(), nullptr, &len) != 1) return sig;
+        sig.resize(len);
+        if (EVP_DigestSignFinal(md.get(), sig.data(), &len) != 1) return std::vector<uint8_t>{};
+        sig.resize(len);
+        return sig;
+    };
+    auto signEcdsaRaw = [&](EVP_PKEY* pkey, const std::string& input) {
+        auto der = signPkcs1(pkey, input);
+        std::vector<uint8_t> raw;
+        if (der.empty()) return raw;
+        const unsigned char* p = der.data();
+        ECDSA_SIG* es = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size()));
+        if (!es) return raw;
+        const BIGNUM* r = nullptr;
+        const BIGNUM* s = nullptr;
+        ECDSA_SIG_get0(es, &r, &s);
+        raw.assign(64, 0);
+        if (!r || !s || BN_bn2binpad(r, raw.data(), 32) != 32 ||
+            BN_bn2binpad(s, raw.data() + 32, 32) != 32) {
+            raw.clear();
+        }
+        ECDSA_SIG_free(es);
+        return raw;
+    };
+
+    PkeyPtr rsa(EVP_RSA_gen(2048), &EVP_PKEY_free);
+    PkeyPtr ec(EVP_EC_gen("P-256"), &EVP_PKEY_free);
+    ASSERT_NE(rsa.get(), nullptr);
+    ASSERT_NE(ec.get(), nullptr);
+
+    const std::string rsaPem = exportPublicPem(rsa.get());
+    const std::string ecPem = exportPublicPem(ec.get());
+    ASSERT_FALSE(rsaPem.empty());
+    ASSERT_FALSE(ecPem.empty());
+
+    auto rsaJwkDefault = vision_auth::publicJwkFromPem(rsaPem);
+    ASSERT_TRUE(rsaJwkDefault.has_value());
+    EXPECT_EQ(rsaJwkDefault->value("kty", ""), "RSA");
+    EXPECT_EQ(rsaJwkDefault->value("alg", ""), "RS256");
+    auto ecJwkDefault = vision_auth::publicJwkFromPem(ecPem);
+    ASSERT_TRUE(ecJwkDefault.has_value());
+    EXPECT_EQ(ecJwkDefault->value("kty", ""), "EC");
+    EXPECT_EQ(ecJwkDefault->value("alg", ""), "ES256");
+    auto rsaJwk = vision_auth::publicJwkFromPem(rsaPem, "rsa-kid", "RS256");
+    auto ecJwk = vision_auth::publicJwkFromPem(ecPem, "ec-kid", "ES256");
+    ASSERT_TRUE(rsaJwk.has_value());
+    ASSERT_TRUE(ecJwk.has_value());
+
+    const int64_t now = 1700000000;
+    nlohmann::json claims = {
+        {"iss", "rsa-issuer"}, {"aud", "studio"}, {"type", "access"},
+        {"sub", "rsa-user"}, {"iat", now}, {"exp", now + 600},
+    };
+    vision_auth::JwtVerifyOptions opts;
+    opts.expectedIssuer = "rsa-issuer";
+    opts.expectedAudience = "studio";
+    opts.expectedType = "access";
+    opts.nowEpochSec = now + 10;
+
+    const std::string rsaInput =
+        makeSigningInput({{"alg", "RS256"}, {"typ", "JWT"}, {"kid", "rsa-kid"}}, claims);
+    const auto rsaSig = signPkcs1(rsa.get(), rsaInput);
+    ASSERT_FALSE(rsaSig.empty());
+    const std::string rsaToken = rsaInput + "." + vision_auth::base64UrlEncode(rsaSig);
+
+    const std::string ecInput =
+        makeSigningInput({{"alg", "ES256"}, {"typ", "JWT"}, {"kid", "ec-kid"}}, claims);
+    const auto ecSig = signEcdsaRaw(ec.get(), ecInput);
+    ASSERT_EQ(ecSig.size(), 64u);
+    const std::string ecToken = ecInput + "." + vision_auth::base64UrlEncode(ecSig);
+
+    nlohmann::json jwks = {{"keys", nlohmann::json::array({*rsaJwk, *ecJwk})}};
+    nlohmann::json out;
+    std::string err;
+    EXPECT_TRUE(vision_auth::verifyJwtWithJwks(rsaToken, jwks, opts, out, err)) << err;
+    EXPECT_EQ(out.value("sub", ""), "rsa-user");
+    EXPECT_TRUE(vision_auth::verifyJwtWithJwks(ecToken, jwks, opts, out, err)) << err;
+    EXPECT_EQ(out.value("sub", ""), "rsa-user");
+    EXPECT_TRUE(vision_auth::verifyJwtWithJwk(rsaToken, *rsaJwk, opts, out, err)) << err;
+    EXPECT_TRUE(vision_auth::verifyJwtWithJwk(ecToken, *ecJwk, opts, out, err)) << err;
+
+    // Tampered signatures fail in RSA/EC verification paths.
+    std::string badRsa = rsaToken;
+    badRsa[badRsa.size() - 6] = badRsa[badRsa.size() - 6] == 'A' ? 'B' : 'A';
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwk(badRsa, *rsaJwk, opts, out, err));
+    EXPECT_NE(err.find("signature"), std::string::npos);
+
+    std::string badEc = ecToken;
+    badEc[badEc.size() - 6] = badEc[badEc.size() - 6] == 'A' ? 'B' : 'A';
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwk(badEc, *ecJwk, opts, out, err));
+
+    // Invalid JWK parameter objects hit parser error branches.
+    nlohmann::json badRsaJwk = {{"kty", "RSA"}, {"n", "!!!"}, {"e", "AQAB"}};
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwk(rsaToken, badRsaJwk, opts, out, err));
+    nlohmann::json badEcJwk = {{"kty", "EC"}, {"crv", "P-256"}, {"x", "!!!"}, {"y", "!!!"}};
+    EXPECT_FALSE(vision_auth::verifyJwtWithJwk(ecToken, badEcJwk, opts, out, err));
 }

@@ -3,8 +3,11 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <netinet/in.h>
+#include <optional>
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
@@ -236,4 +239,108 @@ TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
     // Also test CIDR expansion cap
     auto ips = vision_device::MdnsAndLocalScanner::expandCidrOrRange("192.168.1.0/16", 254);
     EXPECT_EQ(ips.size(), 254u);
+}
+
+TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
+    struct EnvGuard {
+        std::optional<std::string> old;
+        EnvGuard() {
+            if (const char* v = std::getenv("VISION_CREDENTIAL_KEY")) old = std::string(v);
+            unsetenv("VISION_CREDENTIAL_KEY");
+        }
+        ~EnvGuard() {
+            if (old) setenv("VISION_CREDENTIAL_KEY", old->c_str(), 1);
+            else unsetenv("VISION_CREDENTIAL_KEY");
+        }
+    } envGuard;
+
+    std::string err;
+    vision_auth::CredentialVault vault;
+
+    // Uninitialized encrypt/decrypt behavior and invalid inputs.
+    EXPECT_EQ(vault.encrypt("plain"), "plain");
+    EXPECT_EQ(vault.encrypt(""), "");
+    EXPECT_FALSE(vault.isInitialized());
+    std::string out;
+    EXPECT_FALSE(vault.decrypt("enc:v1:invalid", out));
+    EXPECT_FALSE(vault.decrypt("enc:v1:AAAA", out));
+    EXPECT_TRUE(vault.decrypt("", out));
+    EXPECT_TRUE(out.empty());
+    EXPECT_FALSE(vault.init("", err));
+    EXPECT_NE(err.find("empty"), std::string::npos);
+
+    // 64-char hex env key.
+    setenv("VISION_CREDENTIAL_KEY",
+           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+    ASSERT_TRUE(vault.init("/unused/path", err)) << err;
+    const std::string encHex = vault.encrypt("hex-secret");
+    EXPECT_TRUE(vision_auth::CredentialVault::isEncrypted(encHex));
+    ASSERT_TRUE(vault.decrypt(encHex, out));
+    EXPECT_EQ(out, "hex-secret");
+
+    // Raw 32-byte env key.
+    const std::string rawKey("0123456789abcdef0123456789abcdef", 32);
+    setenv("VISION_CREDENTIAL_KEY", rawKey.c_str(), 1);
+    vision_auth::CredentialVault vaultRaw;
+    ASSERT_TRUE(vaultRaw.init("/unused/path", err)) << err;
+    std::string outRaw;
+    const std::string encRaw = vaultRaw.encrypt("raw-secret");
+    ASSERT_TRUE(vaultRaw.decrypt(encRaw, outRaw));
+    EXPECT_EQ(outRaw, "raw-secret");
+
+    // Passphrase env key is deterministically derived with whitespace trimming.
+    setenv("VISION_CREDENTIAL_KEY", "  pass phrase key  ", 1);
+    vision_auth::CredentialVault vaultPass1;
+    vision_auth::CredentialVault vaultPass2;
+    ASSERT_TRUE(vaultPass1.init("/unused/path", err)) << err;
+    ASSERT_TRUE(vaultPass2.init("/unused/path", err)) << err;
+    const std::string encPass = vaultPass1.encrypt("pass-secret");
+    ASSERT_TRUE(vaultPass2.decrypt(encPass, out));
+    EXPECT_EQ(out, "pass-secret");
+
+    // File-based key in hex-with-newline format, raw 32-byte format, and invalid format.
+    unsetenv("VISION_CREDENTIAL_KEY");
+    const auto tmpDir = std::filesystem::temp_directory_path() /
+                        ("vision_vault_test_" +
+                         std::to_string(static_cast<long long>(::getpid())));
+    std::filesystem::create_directories(tmpDir);
+    const auto hexFile = tmpDir / "hex.key";
+    {
+        std::ofstream ofs(hexFile);
+        ofs << "  abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 \n";
+    }
+    vision_auth::CredentialVault vaultFileHex;
+    ASSERT_TRUE(vaultFileHex.init(hexFile.string(), err)) << err;
+    const std::string encFile = vaultFileHex.encrypt("file-hex");
+    ASSERT_TRUE(vaultFileHex.decrypt(encFile, out));
+    EXPECT_EQ(out, "file-hex");
+
+    const auto rawFile = tmpDir / "raw.key";
+    {
+        std::ofstream ofs(rawFile, std::ios::binary);
+        ofs.write(rawKey.data(), static_cast<std::streamsize>(rawKey.size()));
+    }
+    vision_auth::CredentialVault vaultFileRaw;
+    ASSERT_TRUE(vaultFileRaw.init(rawFile.string(), err)) << err;
+    ASSERT_TRUE(vaultFileRaw.decrypt(vaultFileRaw.encrypt("file-raw"), out));
+    EXPECT_EQ(out, "file-raw");
+
+    const auto badFile = tmpDir / "bad.key";
+    {
+        std::ofstream ofs(badFile);
+        ofs << "short-invalid-key";
+    }
+    vision_auth::CredentialVault vaultBad;
+    EXPECT_FALSE(vaultBad.init(badFile.string(), err));
+    EXPECT_NE(err.find("Invalid credential key format"), std::string::npos);
+
+    // Empty plaintext and tampered tag/ciphertext in initialized vault.
+    EXPECT_EQ(vault.encrypt(""), "");
+    std::string tampered = encHex;
+    const size_t endPos = tampered.size() - 2;
+    tampered[endPos] = tampered[endPos] == 'A' ? 'B' : 'A';
+    EXPECT_FALSE(vault.decrypt(tampered, out));
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
 }

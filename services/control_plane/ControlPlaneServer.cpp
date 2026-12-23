@@ -406,6 +406,18 @@ void ControlPlaneServer::stop() {
     if (m_acceptThread.joinable()) {
         m_acceptThread.join();
     }
+    {
+        std::vector<ConnectionWorker> workers;
+        {
+            std::scoped_lock lock(m_connMutex);
+            workers.swap(m_connWorkers);
+        }
+        for (auto& worker : workers) {
+            if (worker.thread.joinable()) {
+                worker.thread.join();
+            }
+        }
+    }
     if (m_grpcServer) {
         m_grpcServer->Shutdown();
         m_grpcServer.reset();
@@ -643,9 +655,27 @@ void ControlPlaneServer::acceptLoop() {
             if (!m_running.load()) break;
             continue;
         }
-        std::thread([this, s = std::move(socket)]() mutable {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread worker([this, s = std::move(socket), done]() mutable {
             handleConnection(std::move(s));
-        }).detach();
+            done->store(true, std::memory_order_release);
+        });
+        std::vector<std::thread> finished;
+        {
+            std::scoped_lock lock(m_connMutex);
+            for (auto it = m_connWorkers.begin(); it != m_connWorkers.end();) {
+                if (it->done && it->done->load(std::memory_order_acquire)) {
+                    finished.push_back(std::move(it->thread));
+                    it = m_connWorkers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            m_connWorkers.push_back(ConnectionWorker{std::move(worker), std::move(done)});
+        }
+        for (auto& t : finished) {
+            if (t.joinable()) t.join();
+        }
     }
 }
 
