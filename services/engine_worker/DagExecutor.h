@@ -28,12 +28,32 @@
 
 namespace framedag_engine {
 
+struct EventPolicySettings {
+    bool autoEmit = true;
+    bool includeSnapshot = true;
+    bool stateChangeOnly = false;
+    bool notify = true;
+    double minConfidence = 0.0;
+    int64_t minIntervalMs = 1000;
+    int maxPayloadItems = 50;
+    std::string severity = "info";
+    std::string label;
+    std::vector<std::string> types; // empty = all derived event types
+};
+
+struct EventThrottleState {
+    int64_t lastEmitMs = 0;
+    std::string lastSignature;
+};
+
 struct NodeInstance {
     std::string id;
     std::string type;
     const FrameDAGOperatorDescriptorV1* desc = nullptr;
     void* handle = nullptr;
     nlohmann::json config;
+    EventPolicySettings eventPolicy;
+    std::unordered_map<std::string, EventThrottleState> eventThrottle;
     std::mutex mutex;
 };
 
@@ -50,6 +70,7 @@ struct OverlaySnapshot {
     std::string activationState = "ACTIVE";
     std::string activationReason = "always_active";
     bool alertEnabled = true;
+    std::vector<framedag::common::FrameDAGEvent> events;
 };
 
 using EventCallback = std::function<void(const framedag::common::FrameDAGEvent&)>;
@@ -114,6 +135,8 @@ private:
     std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_nodes;
     std::string m_sourceType = "source.test_pattern";
     nlohmann::json m_sourceConfig = nlohmann::json::object();
+    EventPolicySettings m_pipelineEventPolicy;
+    std::string m_pipelineVersion;
 
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_active{true};

@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from framedag_sandbox.sdk import operator
+from framedag_sandbox.sdk import emit_event, operator
 
 _IMAGE_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGE_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -310,6 +310,47 @@ def sam_segment_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
             Image.fromarray((mask.astype(np.uint8) * 255), mode="L").save(mask_path)
             seg["mask_path"] = mask_path
         annotations["segmentations"].append(seg)
+        artifacts = []
+        if seg.get("mask_path"):
+            artifacts.append(
+                {
+                    "kind": "mask",
+                    "path": seg["mask_path"],
+                    "mimeType": "image/png",
+                }
+            )
+        emit_event(
+            annotations,
+            "inference.segmentation",
+            label=seg["label"],
+            subject=seg["label"],
+            confidence=float(seg["score"]),
+            severity="info",
+            object_count=1,
+            value=float(seg["area"]),
+            unit="px",
+            tags=["segmentation", "sam"],
+            source={
+                "runtime": "onnxruntime",
+                "backend": model.providers[0] if model.providers else "cpu",
+                "operatorType": "sam_segment_py",
+                "modelId": seg["model"],
+            },
+            group_key=f"sam:{seg['label']}:{seg['id']}",
+            payload={
+                "id": seg["id"],
+                "label": seg["label"],
+                "score": seg["score"],
+                "area": seg["area"],
+                "bbox": seg["bbox"],
+                "mask_path": seg.get("mask_path", ""),
+                "prompt": seg["prompt"],
+                "backend": seg["backend"],
+                "model": seg["model"],
+                "providers": seg["providers"],
+            },
+            artifacts=artifacts,
+        )
         if config.get("add_detection", False) and seg["area"] > 0:
             annotations.setdefault("detections", []).append(
                 {

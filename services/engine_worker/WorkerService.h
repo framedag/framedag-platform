@@ -6,7 +6,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -130,6 +132,7 @@ public:
 private:
     void fillOperators(google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out) const;
     void reportEventAsync(const framedag::common::FrameDAGEvent& ev);
+    void eventSenderLoop();
     void reportStreamStatusAsync(const StreamStatusUpdate& st);
 
     WorkerConfig m_config;
@@ -140,6 +143,12 @@ private:
 
     std::atomic<bool> m_running{true};
     std::thread m_hbThread;
+
+    // Asynchronous event reporting queue keeps the DAG frame loop non-blocking.
+    std::mutex m_eventMutex;
+    std::condition_variable m_eventCv;
+    std::deque<framedag::common::FrameDAGEvent> m_eventQueue;
+    std::thread m_eventThread;
 
     std::mutex m_ctrlMutex;
     std::unique_ptr<framedag::worker::FrameDAGControlService::Stub> m_ctrlStub;

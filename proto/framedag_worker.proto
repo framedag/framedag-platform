@@ -104,6 +104,7 @@ message DebugFrameReply {
   int32 image_height = 5;
   repeated framedag.common.NodeDebugOutput nodes = 6;
   string final_annotations_json = 7;
+  repeated framedag.common.FrameDAGEvent events = 8;
 }
 
 message BenchmarkModelRequest {

@@ -5,7 +5,9 @@
 #define FRAMEDAG_CONTROL_PLANE_SERVER_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,6 +110,20 @@ private:
     std::string buildSetRefreshCookie(const std::string& rawToken, int maxAgeSec) const;
 
     void handleReportEvent(const framedag::common::FrameDAGEvent& ev);
+    void notifyLoop();
+    void broadcastEvent(const nlohmann::json& event);
+    void enqueueNotification(const nlohmann::json& event);
+
+    struct EventWsSubscriber {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<nlohmann::json> queue;
+        bool closed = false;
+        std::string deploymentId;
+        std::string eventType;
+        std::string category;
+        std::string minSeverity;
+    };
 
     ControlPlaneConfig m_cfg;
     MetadataStore m_store;
@@ -145,7 +161,18 @@ private:
 
     std::atomic<uint64_t> m_httpRequestsTotal{0};
     std::atomic<uint64_t> m_eventsReceivedTotal{0};
+    std::atomic<uint64_t> m_eventsNotifiedTotal{0};
     std::atomic<uint64_t> m_wsClientsActive{0};
+
+    // Asynchronous webhook delivery queue
+    std::mutex m_notifyMutex;
+    std::condition_variable m_notifyCv;
+    std::deque<nlohmann::json> m_notifyQueue;
+    std::thread m_notifyThread;
+
+    // Live WebSocket event subscribers
+    std::mutex m_eventSubsMutex;
+    std::vector<std::shared_ptr<EventWsSubscriber>> m_eventSubscribers;
 };
 
 } // namespace framedag_cp

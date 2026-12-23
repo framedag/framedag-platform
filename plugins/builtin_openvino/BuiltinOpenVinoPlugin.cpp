@@ -19,6 +19,7 @@
 namespace {
 
 using json = nlohmann::json;
+using framedag_infer::appendInferenceRun;
 using framedag_infer::appendTop1Classification;
 using framedag_infer::appendYoloDetections;
 using framedag_infer::backendOptionsToStrings;
@@ -232,6 +233,10 @@ int yoloProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
         appendYoloDetections(ann, outputCopy.data(), shapeOut, st->labels, st->conf, st->iou,
                              bgr.cols, bgr.rows, scale, padX, padY,
                              "ov_" + std::to_string(ctx->frame_id));
+        appendInferenceRun(ann, "ov.yolo_detect", "openvino",
+                           resolveDevice(st->runtimeConfig),
+                           st->runtimeConfig.value("precision", "fp32"), "detection",
+                           "", st->modelPath);
         ctx->out_annotations_json = dupCString(ann.dump());
         ctx->release_output = releaseOutput;
         return 0;
@@ -318,6 +323,10 @@ int clsProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
         std::vector<float> outputCopy(static_cast<const float*>(output.data()), static_cast<const float*>(output.data()) + total);
         json ann = parseAnnotations(ctx->annotations_json);
         appendTop1Classification(ann, outputCopy.data(), total, st->labels);
+        appendInferenceRun(ann, "ov.classifier", "openvino",
+                           resolveDevice(st->runtimeConfig),
+                           st->runtimeConfig.value("precision", "fp32"), "classification",
+                           "", st->modelPath);
         ctx->out_annotations_json = dupCString(ann.dump());
         ctx->release_output = releaseOutput;
         return 0;

@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <fstream>
 #include <grpcpp/grpcpp.h>
 #include <thread>
@@ -1085,4 +1088,475 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
     ASSERT_FALSE(adoptedId.empty());
     EXPECT_EQ(call(http::verb::delete_, "/v1/devices/" + adoptedId + "?cascadeStreams=true", "", token).status,
               200);
+}
+
+TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
+    const auto tmpDir =
+        std::filesystem::temp_directory_path() / ("framedag_event_test_" + framedag_auth::randomHex(4));
+    std::filesystem::create_directories(tmpDir);
+    {
+        std::ofstream ofs(tmpDir / "mask.png", std::ios::binary);
+        ofs << "mask-png-bytes";
+    }
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t httpPort = cp.boundHttpPort();
+    const uint16_t grpcPort = cp.boundGrpcPort();
+
+    // Minimal local webhook receiver (accepts multiple posts).
+    struct CapturedHook {
+        std::string target;
+        std::string body;
+        std::string signature;
+        std::string eventId;
+        std::string eventType;
+    };
+    net::io_context hookIoc;
+    tcp::acceptor hookAcceptor(hookIoc,
+                               tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+    hookAcceptor.non_blocking(true);
+    const uint16_t hookPort = hookAcceptor.local_endpoint().port();
+    std::atomic<bool> hookStop{false};
+    std::mutex hookMu;
+    std::condition_variable hookCv;
+    std::vector<CapturedHook> hooks;
+    std::thread hookThread([&] {
+        while (!hookStop.load(std::memory_order_acquire)) {
+            tcp::socket sock(hookIoc);
+            boost::system::error_code ec;
+            hookAcceptor.accept(sock, ec);
+            if (ec) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            beast::flat_buffer buf;
+            http::request<http::string_body> req;
+            http::read(sock, buf, req, ec);
+            if (!ec) {
+                CapturedHook cap;
+                cap.target = std::string(req.target());
+                cap.body = req.body();
+                cap.signature = std::string(req["X-FrameDAG-Signature"]);
+                cap.eventId = std::string(req["X-FrameDAG-Event-Id"]);
+                cap.eventType = std::string(req["X-FrameDAG-Event-Type"]);
+                {
+                    std::lock_guard<std::mutex> l(hookMu);
+                    hooks.push_back(std::move(cap));
+                }
+                hookCv.notify_all();
+                http::response<http::string_body> res{http::status::ok, 11};
+                res.set(http::field::content_type, "application/json");
+                res.body() = R"({"received":true})";
+                res.prepare_payload();
+                http::write(sock, res, ec);
+            }
+            boost::system::error_code sec;
+            sock.shutdown(tcp::socket::shutdown_both, sec);
+            sock.close(sec);
+        }
+    });
+
+    struct CleanupGuard {
+        std::atomic<bool>& hookStop;
+        std::thread& hookThread;
+        tcp::acceptor& hookAcceptor;
+        framedag_cp::ControlPlaneServer& cp;
+        std::filesystem::path tmpDir;
+        ~CleanupGuard() {
+            hookStop.store(true, std::memory_order_release);
+            if (hookThread.joinable()) hookThread.join();
+            boost::system::error_code ec;
+            hookAcceptor.close(ec);
+            cp.stop();
+            std::error_code rm;
+            std::filesystem::remove_all(tmpDir, rm);
+        }
+    } cleanup{hookStop, hookThread, hookAcceptor, cp, tmpDir};
+
+    auto loginRes = httpCall(
+        httpPort, http::verb::post, "/v1/auth/login",
+        nlohmann::json({{"username", "admin"}, {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(loginRes.status, 200) << loginRes.body;
+    const std::string token =
+        nlohmann::json::parse(loginRes.body).value("accessToken", "");
+    ASSERT_FALSE(token.empty());
+
+    // Subscribe webhook endpoint (secret must not leak in API responses).
+    auto subRes = httpCall(
+        httpPort, http::verb::post, "/v1/events/subscriptions",
+        nlohmann::json({
+            {"id", "sub_hook"},
+            {"name", "test-hook"},
+            {"url", "http://127.0.0.1:" + std::to_string(hookPort) + "/hook"},
+            {"secret", "s3cret"},
+            {"eventTypes", nlohmann::json::array({"inference.*"})},
+            {"categories", nlohmann::json::array({"inference"})},
+            {"minSeverity", "warning"},
+            {"timeoutMs", 2000},
+            {"maxAttempts", 1},
+        }).dump(),
+        token);
+    ASSERT_EQ(subRes.status, 201) << subRes.body;
+    auto subJson = nlohmann::json::parse(subRes.body);
+    EXPECT_EQ(subJson.value("id", ""), "sub_hook");
+    EXPECT_TRUE(subJson.value("hasSecret", false));
+    EXPECT_FALSE(subJson.contains("secret"));
+    auto subsRes = httpCall(httpPort, http::verb::get, "/v1/events/subscriptions", "", token);
+    ASSERT_EQ(subsRes.status, 200);
+    EXPECT_EQ(nlohmann::json::parse(subsRes.body)["subscriptions"].size(), 1u);
+
+    // Live WebSocket event stream subscriber (reads hello + two events).
+    std::mutex wsMu;
+    std::condition_variable wsCv;
+    bool wsReady = false;
+    std::vector<nlohmann::json> wsEvents;
+    std::string wsError;
+    std::thread wsThread([&] {
+        try {
+            net::io_context ioc;
+            tcp::resolver resolver(ioc);
+            beast::websocket::stream<beast::tcp_stream> ws(ioc);
+            auto& lowest = beast::get_lowest_layer(ws);
+            lowest.expires_after(std::chrono::seconds(6));
+            lowest.connect(resolver.resolve("127.0.0.1", std::to_string(httpPort)));
+            ws.handshake("127.0.0.1:" + std::to_string(httpPort),
+                         "/v1/ws/events?token=" + token + "&minSeverity=info");
+            beast::flat_buffer buf;
+            lowest.expires_after(std::chrono::seconds(6));
+            ws.read(buf);
+            auto hello = nlohmann::json::parse(beast::buffers_to_string(buf.data()));
+            {
+                std::lock_guard<std::mutex> l(wsMu);
+                if (hello.value("type", "") != "subscribed") wsError = "bad hello";
+                wsReady = true;
+            }
+            wsCv.notify_all();
+            for (int i = 0; i < 2; ++i) {
+                buf.consume(buf.size());
+                lowest.expires_after(std::chrono::seconds(6));
+                ws.read(buf);
+                auto msg = nlohmann::json::parse(beast::buffers_to_string(buf.data()));
+                if (msg.value("type", "") == "event") {
+                    {
+                        std::lock_guard<std::mutex> l(wsMu);
+                        wsEvents.push_back(msg["event"]);
+                    }
+                    wsCv.notify_all();
+                } else {
+                    --i;
+                }
+            }
+            boost::system::error_code ec;
+            lowest.socket().shutdown(tcp::socket::shutdown_both, ec);
+            lowest.socket().close(ec);
+        } catch (const std::exception& ex) {
+            {
+                std::lock_guard<std::mutex> l(wsMu);
+                wsError = ex.what();
+                wsReady = true;
+            }
+            wsCv.notify_all();
+        }
+    });
+    {
+        std::unique_lock<std::mutex> l(wsMu);
+        ASSERT_TRUE(wsCv.wait_for(l, std::chrono::seconds(3), [&] { return wsReady; }));
+        ASSERT_TRUE(wsError.empty()) << wsError;
+    }
+
+    auto ctrlStub = framedag::worker::FrameDAGControlService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(grpcPort),
+                            grpc::InsecureChannelCredentials()));
+
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string maskPath = (tmpDir / "mask.png").string();
+    const std::string snapshotText = "snapshot-jpeg-bytes";
+    {
+        grpc::ClientContext ctx;
+        framedag::common::FrameDAGEvent ev;
+        ev.set_id("ev_test_1");
+        ev.set_deployment_id("dep-1");
+        ev.set_pipeline_id("pipeline-1");
+        ev.set_worker_id("worker-1");
+        ev.set_kind("object_detected");
+        ev.set_severity("warning");
+        ev.set_label("defect");
+        ev.set_confidence(0.87f);
+        ev.set_payload_json(nlohmann::json({
+            {"detections", {{{"label", "defect"}, {"score", 0.87},
+                             {"bbox", {1, 2, 30, 40}}, {"track_id", 3}}}},
+        }).dump());
+        ev.set_snapshot_jpeg(snapshotText);
+        ev.set_timestamp_ms(now);
+        ev.set_image_width(640);
+        ev.set_image_height(480);
+        ev.set_schema_version("1.0");
+        ev.set_event_type("inference.detection");
+        ev.set_category("inference");
+        ev.set_source_runtime("onnxruntime");
+        ev.set_source_backend("cpu");
+        ev.set_source_precision("fp32");
+        ev.set_operator_type("ort.yolo_detect");
+        ev.set_node_id("yolo");
+        ev.set_pipeline_version("3");
+        ev.set_frame_id(42);
+        ev.set_stream_id("stream-1");
+        ev.set_group_key("yolo:inference.detection:defect");
+        ev.set_subject("defect");
+        ev.set_object_count(2);
+        ev.set_value(0.87);
+        ev.set_unit("score");
+        ev.set_tags_json(nlohmann::json::array({"defect", "onnxruntime"}).dump());
+        auto* art = ev.add_artifacts();
+        art->set_kind("mask");
+        art->set_path(maskPath);
+        art->set_mime_type("image/png");
+        art->set_size_bytes(14);
+        ev.set_model_id("mdl-1");
+        ev.set_duration_us(12345);
+        ev.set_trace_id("tr-1");
+        ev.set_notify(true);
+        framedag::common::StatusReply rep;
+        ASSERT_TRUE(ctrlStub->ReportEvent(&ctx, ev, &rep).ok());
+        ASSERT_TRUE(rep.ok()) << rep.message();
+    }
+    {
+        grpc::ClientContext ctx;
+        framedag::common::FrameDAGEvent ev;
+        ev.set_id("ev_test_2");
+        ev.set_deployment_id("dep-1");
+        ev.set_pipeline_id("pipeline-1");
+        ev.set_worker_id("worker-1");
+        ev.set_kind("zone_intrusion");
+        ev.set_severity("critical");
+        ev.set_label("person");
+        ev.set_confidence(0.95f);
+        ev.set_payload_json(nlohmann::json({{"eventPayload", {{"zone", "gate"}}}}).dump());
+        ev.set_timestamp_ms(now + 5);
+        ev.set_schema_version("1.0");
+        ev.set_event_type("rule.zone_intrusion");
+        ev.set_category("rule");
+        ev.set_source_runtime("rule");
+        ev.set_operator_type("rule.polygon_zone");
+        ev.set_node_id("zone");
+        ev.set_object_count(1);
+        ev.set_notify(true);
+        framedag::common::StatusReply rep;
+        ASSERT_TRUE(ctrlStub->ReportEvent(&ctx, ev, &rep).ok());
+        ASSERT_TRUE(rep.ok()) << rep.message();
+    }
+
+    // Webhook delivery: only inference.detection matches; signed payload verified.
+    {
+        std::unique_lock<std::mutex> l(hookMu);
+        ASSERT_TRUE(hookCv.wait_for(l, std::chrono::seconds(4), [&] { return !hooks.empty(); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        ASSERT_EQ(hooks.size(), 1u);
+        const auto& cap = hooks[0];
+        EXPECT_EQ(cap.target, "/hook");
+        EXPECT_EQ(cap.eventId, "ev_test_1");
+        EXPECT_EQ(cap.eventType, "inference.detection");
+        auto body = nlohmann::json::parse(cap.body);
+        EXPECT_EQ(body.value("schemaVersion", ""), "1.0");
+        EXPECT_EQ(body["delivery"].value("attempt", 0), 1);
+        EXPECT_EQ(body["event"].value("id", ""), "ev_test_1");
+        EXPECT_EQ(body["event"].value("eventType", ""), "inference.detection");
+        EXPECT_EQ(body["event"]["source"].value("runtime", ""), "onnxruntime");
+        EXPECT_EQ(body["event"]["payload"]["detections"][0].value("label", ""), "defect");
+        EXPECT_TRUE(body["event"].contains("snapshotUrl"));
+        static constexpr char kHex[] = "0123456789abcdef";
+        const std::string rawSig = framedag_auth::hmacSha256Raw("s3cret", cap.body);
+        std::string hexSig;
+        for (unsigned char c : rawSig) {
+            hexSig.push_back(kHex[c >> 4]);
+            hexSig.push_back(kHex[c & 0x0f]);
+        }
+        EXPECT_EQ(cap.signature, "sha256=" + hexSig);
+    }
+
+    // WebSocket stream received both events in order.
+    {
+        std::unique_lock<std::mutex> l(wsMu);
+        ASSERT_TRUE(wsCv.wait_for(l, std::chrono::seconds(4), [&] {
+            return wsEvents.size() >= 2;
+        }));
+        ASSERT_GE(wsEvents.size(), 2u);
+        EXPECT_EQ(wsEvents[0].value("id", ""), "ev_test_1");
+        EXPECT_EQ(wsEvents[1].value("id", ""), "ev_test_2");
+    }
+    if (wsThread.joinable()) wsThread.join();
+
+    // Filtered query + pagination + detail.
+    auto listRes = httpCall(
+        httpPort, http::verb::get,
+        "/v1/events?deploymentId=dep-1&eventType=inference.detection&nodeId=yolo"
+        "&severity=warning&minConfidence=0.5&search=defect&limit=10",
+        "", token);
+    ASSERT_EQ(listRes.status, 200) << listRes.body;
+    auto listJson = nlohmann::json::parse(listRes.body);
+    EXPECT_EQ(listJson.value("total", 0), 1);
+    ASSERT_EQ(listJson["events"].size(), 1u);
+    const auto& ev = listJson["events"][0];
+    EXPECT_EQ(ev.value("id", ""), "ev_test_1");
+    EXPECT_EQ(ev.value("eventType", ""), "inference.detection");
+    EXPECT_EQ(ev.value("category", ""), "inference");
+    EXPECT_EQ(ev.value("sourceRuntime", ""), "onnxruntime");
+    EXPECT_EQ(ev.value("sourceBackend", ""), "cpu");
+    EXPECT_EQ(ev.value("operatorType", ""), "ort.yolo_detect");
+    EXPECT_EQ(ev.value("nodeId", ""), "yolo");
+    EXPECT_EQ(ev.value("pipelineVersion", ""), "3");
+    EXPECT_EQ(ev.value("frameId", 0), 42);
+    EXPECT_EQ(ev.value("streamId", ""), "stream-1");
+    EXPECT_EQ(ev.value("groupKey", ""), "yolo:inference.detection:defect");
+    EXPECT_EQ(ev.value("subject", ""), "defect");
+    EXPECT_EQ(ev.value("objectCount", 0), 2);
+    EXPECT_DOUBLE_EQ(ev.value("value", 0.0), 0.87);
+    EXPECT_EQ(ev.value("unit", ""), "score");
+    EXPECT_EQ(ev.value("modelId", ""), "mdl-1");
+    EXPECT_EQ(ev.value("durationUs", 0), 12345);
+    EXPECT_EQ(ev.value("traceId", ""), "tr-1");
+    EXPECT_TRUE(ev.value("notify", false));
+    EXPECT_TRUE(ev.value("hasSnapshot", false));
+    EXPECT_TRUE(ev.value("hasArtifacts", false));
+    ASSERT_TRUE(ev.contains("artifacts"));
+    EXPECT_GE(ev["artifacts"].size(), 1u);
+    EXPECT_FALSE(ev.contains("snapshotPath"));
+    EXPECT_TRUE(ev.contains("source"));
+    EXPECT_EQ(ev["source"].value("runtime", ""), "onnxruntime");
+
+    auto pageRes = httpCall(httpPort, http::verb::get,
+                            "/v1/events?deploymentId=dep-1&limit=1&offset=1", "", token);
+    ASSERT_EQ(pageRes.status, 200);
+    auto pageJson = nlohmann::json::parse(pageRes.body);
+    EXPECT_EQ(pageJson.value("total", 0), 2);
+    EXPECT_EQ(pageJson["events"].size(), 1u);
+    EXPECT_EQ(pageJson["events"][0].value("id", ""), "ev_test_1");
+
+    auto detailRes = httpCall(httpPort, http::verb::get, "/v1/events/ev_test_1", "", token);
+    ASSERT_EQ(detailRes.status, 200) << detailRes.body;
+    EXPECT_EQ(nlohmann::json::parse(detailRes.body).value("eventType", ""),
+              "inference.detection");
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/events/missing", "", token).status, 404);
+
+    // Analytics/statistics endpoint.
+    auto statsRes = httpCall(
+        httpPort, http::verb::get,
+        "/v1/events/stats?deploymentId=dep-1&bucketMs=60000", "", token);
+    ASSERT_EQ(statsRes.status, 200) << statsRes.body;
+    auto stats = nlohmann::json::parse(statsRes.body);
+    EXPECT_EQ(stats.value("total", 0), 2);
+    EXPECT_GT(stats["confidence"].value("avg", 0.0), 0.8);
+    bool foundType = false;
+    for (const auto& row : stats["byEventType"]) {
+        if (row.value("eventType", "") == "inference.detection") {
+            foundType = true;
+            EXPECT_EQ(row.value("count", 0), 1);
+        }
+    }
+    EXPECT_TRUE(foundType);
+    bool foundSource = false;
+    for (const auto& row : stats["bySource"]) {
+        if (row.value("runtime", "") == "onnxruntime" &&
+            row.value("backend", "") == "cpu") {
+            foundSource = true;
+        }
+    }
+    EXPECT_TRUE(foundSource);
+    bool foundNode = false;
+    for (const auto& row : stats["byNode"]) {
+        if (row.value("nodeId", "") == "yolo") {
+            foundNode = true;
+            EXPECT_GT(row.value("avgDurationUs", 0.0), 1000.0);
+        }
+    }
+    EXPECT_TRUE(foundNode);
+    EXPECT_FALSE(stats["timeline"].empty());
+
+    // Export (JSONL) + snapshot + artifact serving.
+    auto exportRes = httpCall(
+        httpPort, http::verb::get,
+        "/v1/events/export?deploymentId=dep-1&format=jsonl", "", token);
+    ASSERT_EQ(exportRes.status, 200) << exportRes.body;
+    std::vector<std::string> lines;
+    {
+        std::istringstream iss(exportRes.body);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (!line.empty()) lines.push_back(line);
+        }
+    }
+    ASSERT_GE(lines.size(), 2u);
+    EXPECT_EQ(nlohmann::json::parse(lines[0]).value("id", ""), "ev_test_2");
+    auto snapRes = httpCall(httpPort, http::verb::get, "/v1/events/ev_test_1/snapshot", "", token);
+    ASSERT_EQ(snapRes.status, 200);
+    EXPECT_EQ(snapRes.body, snapshotText);
+    auto artRes = httpCall(httpPort, http::verb::get,
+                           "/v1/events/ev_test_1/artifacts/mask", "", token);
+    ASSERT_EQ(artRes.status, 200) << artRes.body;
+    EXPECT_EQ(artRes.body, "mask-png-bytes");
+    EXPECT_EQ(httpCall(httpPort, http::verb::get,
+                       "/v1/events/ev_test_1/artifacts/missing", "", token).status,
+              404);
+
+    // Delivery history endpoints (async worker may still be writing -> poll).
+    nlohmann::json deliveries;
+    for (int i = 0; i < 30; ++i) {
+        auto delRes = httpCall(
+            httpPort, http::verb::get,
+            "/v1/events/deliveries?eventId=ev_test_1", "", token);
+        if (delRes.status == 200) {
+            deliveries = nlohmann::json::parse(delRes.body);
+            if (!deliveries["deliveries"].empty() &&
+                deliveries["deliveries"][0].value("status", "") == "delivered") {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_FALSE(deliveries["deliveries"].empty());
+    const auto& dl = deliveries["deliveries"][0];
+    EXPECT_EQ(dl.value("status", ""), "delivered");
+    EXPECT_EQ(dl.value("attempts", 0), 1);
+    EXPECT_EQ(dl.value("httpStatus", 0), 200);
+    EXPECT_EQ(dl.value("endpointId", ""), "sub_hook");
+    auto subDelRes = httpCall(httpPort, http::verb::get,
+                              "/v1/events/subscriptions/sub_hook/deliveries", "", token);
+    ASSERT_EQ(subDelRes.status, 200);
+    EXPECT_FALSE(nlohmann::json::parse(subDelRes.body)["deliveries"].empty());
+
+    // Subscription test endpoint delivers a synthetic event.
+    auto testHookRes = httpCall(httpPort, http::verb::post,
+                                "/v1/events/subscriptions/sub_hook/test", "{}", token);
+    ASSERT_EQ(testHookRes.status, 200) << testHookRes.body;
+    EXPECT_TRUE(nlohmann::json::parse(testHookRes.body).value("ok", false));
+
+    // Update + delete subscription.
+    auto patchSubRes = httpCall(
+        httpPort, http::verb::patch, "/v1/events/subscriptions/sub_hook",
+        nlohmann::json({{"enabled", false}, {"name", "disabled-hook"}}).dump(), token);
+    ASSERT_EQ(patchSubRes.status, 200) << patchSubRes.body;
+    EXPECT_FALSE(nlohmann::json::parse(patchSubRes.body).value("enabled", true));
+    EXPECT_EQ(httpCall(httpPort, http::verb::delete_,
+                       "/v1/events/subscriptions/sub_hook", "", token).status, 200);
+    EXPECT_EQ(httpCall(httpPort, http::verb::get,
+                       "/v1/events/subscriptions/sub_hook", "", token).status, 404);
+
+    // Delete event.
+    EXPECT_EQ(httpCall(httpPort, http::verb::delete_, "/v1/events/ev_test_2", "", token).status,
+              200);
+    EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/events/ev_test_2", "", token).status, 404);
 }

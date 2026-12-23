@@ -211,7 +211,8 @@ std::vector<std::string> PolicyEngine::onFrameDAGEvent(const std::string& source
                                                      double confidence,
                                                      const nlohmann::json& deployments,
                                                      const nlohmann::json& policiesById,
-                                                     int64_t nowMs) {
+                                                     int64_t nowMs,
+                                                     const std::string& eventType) {
     std::vector<std::string> matched;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!deployments.is_array()) return matched;
@@ -230,7 +231,9 @@ std::vector<std::string> PolicyEngine::onFrameDAGEvent(const std::string& source
             const std::string reqSrc = rule.value("source_deployment_id", "");
             if (!reqSrc.empty() && reqSrc != sourceDeploymentId) continue;
             if (rule.contains("event_kinds") && rule["event_kinds"].is_array() &&
-                !rule["event_kinds"].empty() && !containsStr(rule["event_kinds"], eventKind)) {
+                !rule["event_kinds"].empty() &&
+                !containsStr(rule["event_kinds"], eventKind) &&
+                (eventType.empty() || !containsStr(rule["event_kinds"], eventType))) {
                 continue;
             }
             if (confidence < rule.value("min_confidence", 0.0)) continue;

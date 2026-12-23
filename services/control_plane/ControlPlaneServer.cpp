@@ -19,6 +19,8 @@
 
 #include "Crypto.h"
 #include "DagSpec.h"
+#include "Event.h"
+#include "EventNotifier.h"
 #include "FramePacket.h"
 #include "ZipWriter.h"
 
@@ -210,6 +212,64 @@ nlohmann::json operatorProtoToJson(const framedag::common::OperatorDescriptor& o
     };
 }
 
+nlohmann::json protoEventToPublicJson(const framedag::common::FrameDAGEvent& e)
+{
+    nlohmann::json source = {
+        {"runtime", e.source_runtime()},
+        {"backend", e.source_backend()},
+        {"precision", e.source_precision()},
+        {"operatorType", e.operator_type()},
+        {"nodeId", e.node_id()},
+        {"modelId", e.model_id()},
+    };
+    nlohmann::json arts = nlohmann::json::array();
+    for (const auto& a : e.artifacts()) {
+        arts.push_back({
+            {"kind", a.kind()},
+            {"path", a.path()},
+            {"mimeType", a.mime_type()},
+            {"sizeBytes", a.size_bytes()},
+        });
+    }
+    return {
+        {"id", e.id()},
+        {"schemaVersion", e.schema_version().empty() ? "1.0" : e.schema_version()},
+        {"eventType", e.event_type()},
+        {"category", e.category()},
+        {"kind", e.kind()},
+        {"severity", e.severity()},
+        {"label", e.label()},
+        {"subject", e.subject()},
+        {"confidence", e.confidence()},
+        {"objectCount", e.object_count()},
+        {"value", e.value()},
+        {"unit", e.unit()},
+        {"groupKey", e.group_key()},
+        {"deploymentId", e.deployment_id()},
+        {"pipelineId", e.pipeline_id()},
+        {"pipelineVersion", e.pipeline_version()},
+        {"workerId", e.worker_id()},
+        {"frameId", e.frame_id()},
+        {"streamId", e.stream_id()},
+        {"nodeId", e.node_id()},
+        {"timestampMs", e.timestamp_ms()},
+        {"durationUs", e.duration_us()},
+        {"notify", e.notify()},
+        {"isHardExample", e.is_hard_example()},
+        {"imageWidth", e.image_width()},
+        {"imageHeight", e.image_height()},
+        {"sourceRuntime", e.source_runtime()},
+        {"sourceBackend", e.source_backend()},
+        {"sourcePrecision", e.source_precision()},
+        {"operatorType", e.operator_type()},
+        {"modelId", e.model_id()},
+        {"source", source},
+        {"tags", parseJsonSafe(e.tags_json(), nlohmann::json::array())},
+        {"artifacts", arts},
+        {"payload", parseJsonSafe(e.payload_json(), nlohmann::json::object())},
+    };
+}
+
 nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
     if (!dag.is_object() || !dag.contains("nodes") || !dag["nodes"].is_array()) return dag;
     for (auto& n : dag["nodes"]) {
@@ -286,7 +346,6 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     if (!m_store.init(m_cfg.adminUser, m_cfg.adminPassword, errorOut, m_cfg.credentialKeyPath)) {
         return false;
     }
-
     m_jwtKey = framedag_auth::Ed25519KeyPair::loadOrGenerate(m_cfg.jwtKeyPath);
 
     if (!m_cfg.oidcIssuer.empty() || !m_cfg.oidcJwksUri.empty() || !m_cfg.staticJwksJson.empty()) {
@@ -420,6 +479,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     }
 
     m_running.store(true);
+    m_notifyThread = std::thread([this] { notifyLoop(); });
     m_acceptThread = std::thread([this]() { acceptLoop(); });
     m_policyThread = std::thread([this]() { policyLoop(); });
 
@@ -431,6 +491,20 @@ bool ControlPlaneServer::start(std::string& errorOut) {
 
 void ControlPlaneServer::stop() {
     if (!m_running.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> lock(m_notifyMutex);
+        m_notifyCv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_eventSubsMutex);
+        for (auto& sub : m_eventSubscribers) {
+            {
+                std::lock_guard<std::mutex> sl(sub->mutex);
+                sub->closed = true;
+            }
+            sub->cv.notify_all();
+        }
+    }
     if (m_gbServer) {
         m_gbServer->stop();
         m_gbServer.reset();
@@ -471,6 +545,9 @@ void ControlPlaneServer::stop() {
     if (m_grpcServer) {
         m_grpcServer->Shutdown();
         m_grpcServer.reset();
+    }
+    if (m_notifyThread.joinable()) {
+        m_notifyThread.join();
     }
     m_acceptor.reset();
     m_ioc.reset();
@@ -896,23 +973,103 @@ void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent
 
     auto payloadJson = parseJsonSafe(ev.payload_json(), nlohmann::json::object());
     const int64_t ts = ev.timestamp_ms() > 0 ? ev.timestamp_ms() : nowMs();
+    const std::string kind = ev.kind().empty() ? "custom" : ev.kind();
+    std::string eventType = ev.event_type();
+    if (eventType.empty()) {
+        eventType = framedag_core::canonicalEventTypeFromKind(kind);
+    }
+    std::string category = ev.category();
+    if (category.empty()) category = framedag_core::inferEventCategory(eventType);
+    const std::string severity =
+        framedag_core::normalizeEventSeverity(ev.severity(), "warning");
 
-    m_store.insertEvent({
+    nlohmann::json tags = parseJsonSafe(ev.tags_json(), nlohmann::json::array());
+    if (!tags.is_array()) tags = nlohmann::json::array();
+    nlohmann::json artifacts = nlohmann::json::array();
+    for (const auto& a : ev.artifacts()) {
+        nlohmann::json aj = {
+            {"kind", a.kind()},
+            {"path", a.path()},
+            {"mimeType", a.mime_type()},
+            {"sizeBytes", a.size_bytes()},
+        };
+        if (!a.sha256().empty()) aj["sha256"] = a.sha256();
+        auto meta = parseJsonSafe(a.metadata_json(), nlohmann::json::object());
+        if (meta.is_object() && !meta.empty()) aj["metadata"] = meta;
+        artifacts.push_back(std::move(aj));
+    }
+    if (!snapshotPath.empty()) {
+        bool hasSnapshotArtifact = false;
+        for (const auto& a : artifacts) {
+            if (a.is_object() && a.value("kind", "") == "snapshot") hasSnapshotArtifact = true;
+        }
+        if (!hasSnapshotArtifact) {
+            std::error_code ec;
+            const int64_t size = std::filesystem::exists(snapshotPath, ec)
+                                     ? static_cast<int64_t>(
+                                           std::filesystem::file_size(snapshotPath, ec))
+                                     : 0;
+            artifacts.push_back({
+                {"kind", "snapshot"},
+                {"path", snapshotPath},
+                {"mimeType", "image/jpeg"},
+                {"sizeBytes", size},
+            });
+        }
+    }
+
+    const std::string subject = ev.subject().empty() ? ev.label() : ev.subject();
+    nlohmann::json source = {
+        {"runtime", ev.source_runtime()},
+        {"backend", ev.source_backend()},
+        {"precision", ev.source_precision()},
+        {"operatorType", ev.operator_type()},
+        {"nodeId", ev.node_id()},
+        {"modelId", ev.model_id()},
+    };
+    nlohmann::json eventJson = {
         {"id", evId},
+        {"schemaVersion", ev.schema_version().empty() ? "1.0" : ev.schema_version()},
+        {"eventType", eventType},
+        {"category", category},
+        {"kind", kind},
+        {"severity", severity},
+        {"label", ev.label()},
+        {"subject", subject},
+        {"confidence", ev.confidence()},
+        {"objectCount", ev.object_count()},
+        {"value", ev.value()},
+        {"unit", ev.unit()},
+        {"groupKey", ev.group_key()},
         {"deploymentId", ev.deployment_id()},
         {"pipelineId", ev.pipeline_id()},
+        {"pipelineVersion", ev.pipeline_version()},
         {"workerId", ev.worker_id()},
-        {"kind", ev.kind().empty() ? "custom" : ev.kind()},
-        {"severity", ev.severity().empty() ? "warning" : ev.severity()},
-        {"label", ev.label()},
-        {"confidence", ev.confidence()},
-        {"payload", payloadJson},
-        {"snapshotPath", snapshotPath},
+        {"frameId", ev.frame_id()},
+        {"streamId", ev.stream_id()},
+        {"nodeId", ev.node_id()},
+        {"traceId", ev.trace_id()},
+        {"timestampMs", ts},
+        {"durationUs", ev.duration_us()},
+        {"notify", ev.notify()},
+        {"isHardExample", ev.is_hard_example()},
         {"imageWidth", ev.image_width()},
         {"imageHeight", ev.image_height()},
-        {"isHardExample", ev.is_hard_example()},
-        {"timestampMs", ts},
-    });
+        {"source", source},
+        {"sourceRuntime", ev.source_runtime()},
+        {"sourceBackend", ev.source_backend()},
+        {"sourcePrecision", ev.source_precision()},
+        {"operatorType", ev.operator_type()},
+        {"modelId", ev.model_id()},
+        {"tags", tags},
+        {"artifacts", artifacts},
+        {"hasArtifacts", !artifacts.empty()},
+        {"payload", payloadJson},
+        {"snapshotPath", snapshotPath},
+        {"hasSnapshot", !snapshotPath.empty()},
+        {"feedback", ""},
+    };
+    m_store.insertEvent(eventJson);
 
     if (ev.is_hard_example() && !ev.snapshot_jpeg().empty()) {
         const std::string hxId = "hx_" + framedag_auth::randomHex(6);
@@ -942,6 +1099,132 @@ void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent
             {"status", "pending"},
             {"timestampMs", ts},
         });
+    }
+
+    // External consumers never see local snapshot paths; hasSnapshot/snapshotUrl
+    // are provided instead.
+    nlohmann::json eventPublic = eventJson;
+    eventPublic.erase("snapshotPath");
+    broadcastEvent(eventPublic);
+    if (ev.notify()) {
+        enqueueNotification(eventPublic);
+    }
+}
+
+void ControlPlaneServer::enqueueNotification(const nlohmann::json& event) {
+    {
+        std::lock_guard<std::mutex> lock(m_notifyMutex);
+        constexpr size_t kMaxNotifyQueue = 4096;
+        while (m_notifyQueue.size() >= kMaxNotifyQueue) {
+            m_notifyQueue.pop_front();
+        }
+        m_notifyQueue.push_back(event);
+    }
+    m_notifyCv.notify_one();
+}
+
+void ControlPlaneServer::broadcastEvent(const nlohmann::json& event) {
+    std::lock_guard<std::mutex> lock(m_eventSubsMutex);
+    for (const auto& sub : m_eventSubscribers) {
+        bool matched = false;
+        {
+            std::lock_guard<std::mutex> sl(sub->mutex);
+            if (sub->closed) continue;
+            auto matches = [](const std::string& val, const std::string& filter) {
+                if (filter.empty() || filter == "*") return true;
+                if (filter == val) return true;
+                if (filter.size() > 1 && filter.back() == '*') {
+                    return val.rfind(filter.substr(0, filter.size() - 1), 0) == 0;
+                }
+                return false;
+            };
+            if (!sub->deploymentId.empty() &&
+                event.value("deploymentId", "") != sub->deploymentId) {
+                continue;
+            }
+            if (!sub->eventType.empty() &&
+                !matches(event.value("eventType", ""), sub->eventType) &&
+                !matches(event.value("kind", ""), sub->eventType)) {
+                continue;
+            }
+            if (!sub->category.empty() &&
+                !matches(event.value("category", ""), sub->category)) {
+                continue;
+            }
+            if (!sub->minSeverity.empty() &&
+                framedag_core::severityRank(event.value("severity", "info")) <
+                    framedag_core::severityRank(sub->minSeverity)) {
+                continue;
+            }
+            constexpr size_t kMaxSubQueue = 256;
+            while (sub->queue.size() >= kMaxSubQueue) sub->queue.pop_front();
+            sub->queue.push_back(event);
+            matched = true;
+        }
+        if (matched) sub->cv.notify_one();
+    }
+}
+
+void ControlPlaneServer::notifyLoop() {
+    while (true) {
+        nlohmann::json event;
+        {
+            std::unique_lock<std::mutex> lock(m_notifyMutex);
+            m_notifyCv.wait(lock, [this] {
+                return !m_running.load(std::memory_order_acquire) || !m_notifyQueue.empty();
+            });
+            if (!m_running.load(std::memory_order_acquire)) break;
+            if (m_notifyQueue.empty()) continue;
+            event = std::move(m_notifyQueue.front());
+            m_notifyQueue.pop_front();
+        }
+        const nlohmann::json subs = m_store.listEventSubscriptions(true);
+        if (!subs.is_array()) continue;
+        for (const auto& sub : subs) {
+            if (!m_running.load(std::memory_order_acquire)) break;
+            if (!eventSubscriptionMatches(sub, event)) continue;
+            const std::string endpointId = sub.value("id", "");
+            const std::string url = sub.value("url", "");
+            const std::string secret = sub.value("secret", "");
+            const nlohmann::json headers = sub.value("headers", nlohmann::json::object());
+            const int timeoutMs = sub.value("timeoutMs", 3000);
+            const int maxAttempts = std::max(1, sub.value("maxAttempts", 3));
+            const std::string deliveryId = "dl_" + framedag_auth::randomHex(8);
+            const int64_t createdAt = nowMs();
+            m_store.insertEventDelivery({
+                {"id", deliveryId},
+                {"eventId", event.value("id", "")},
+                {"endpointId", endpointId},
+                {"eventType", event.value("eventType", "")},
+                {"status", "pending"},
+                {"attempts", 0},
+                {"httpStatus", 0},
+                {"responseBody", ""},
+                {"error", ""},
+                {"createdAtMs", createdAt},
+                {"deliveredAtMs", 0},
+            });
+            WebhookPostResult lastRes;
+            int attempt = 0;
+            for (attempt = 1; attempt <= maxAttempts; ++attempt) {
+                if (!m_running.load(std::memory_order_acquire)) break;
+                const nlohmann::json payload =
+                    buildWebhookPayload(event, deliveryId, attempt, nowMs());
+                lastRes = postEventWebhook(url, payload.dump(), secret, headers, timeoutMs,
+                                           event.value("id", ""), event.value("eventType", ""),
+                                           deliveryId);
+                m_store.updateEventDelivery(deliveryId, lastRes.ok ? "delivered" : "failed",
+                                            attempt, lastRes.httpStatus, lastRes.responseBody,
+                                            lastRes.error, lastRes.ok ? nowMs() : 0);
+                if (lastRes.ok) break;
+                if (attempt < maxAttempts) {
+                    for (int i = 0; i < attempt * 2 && m_running.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+            }
+            if (lastRes.ok) m_eventsNotifiedTotal.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -999,7 +1282,8 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::ReportEvent(
         polMap[p.value("id", "")] = p;
     }
     auto woken = m_owner->m_policyEngine.onFrameDAGEvent(
-        request->deployment_id(), request->kind(), request->confidence(), deps, polMap, nowMs());
+        request->deployment_id(), request->kind(), request->confidence(), deps, polMap, nowMs(),
+        request->event_type());
     for (const auto& depId : woken) {
         if (auto d = m_owner->m_store.findDeployment(depId)) {
             m_owner->reconcileDeployment(*d, true);
@@ -1064,6 +1348,10 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
 
         framedag::worker::OverlayFrame frame;
         while (m_running.load() && reader->Read(&frame)) {
+            nlohmann::json frameEvents = nlohmann::json::array();
+            for (const auto& e : frame.events()) {
+                frameEvents.push_back(protoEventToPublicJson(e));
+            }
             nlohmann::json msg = {
                 {"deploymentId", frame.deployment_id()},
                 {"frameId", frame.frame_id()},
@@ -1075,6 +1363,7 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
                 {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
                 {"annotations", parseJsonSafe(frame.annotations_json(), nlohmann::json::object())},
                 {"nodeTimings", parseJsonSafe(frame.node_timings_json(), nlohmann::json::array())},
+                {"events", std::move(frameEvents)},
             };
             boost::system::error_code ec;
             ws.write(net::buffer(msg.dump()), ec);
@@ -1117,8 +1406,84 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         const std::string authHeader = std::string(req[http::field::authorization]);
         const std::string cookieHeader = std::string(req[http::field::cookie]);
 
-        // Handle WebSocket upgrade: /v1/ws/deployments/:id/overlay
+        // Handle WebSocket upgrade: /v1/ws/events (live canonical event stream)
         if (websocket::is_upgrade(req)) {
+            static const std::regex wsEventsRe("^/v1/ws/events$");
+            if (std::regex_match(path, wsEventsRe)) {
+                auto qtok = query.count("token") ? query["token"] : "";
+                auto principal = authenticate(authHeader, qtok);
+                if (!principal.authenticated || !principal.hasScope("events:read")) {
+                    auto r = makeJsonResp(http::status::unauthorized,
+                                          {{"error", "unauthorized"}}, cors);
+                    http::write(socket, r, ec);
+                    return;
+                }
+                auto sub = std::make_shared<EventWsSubscriber>();
+                sub->deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
+                sub->eventType = query.count("eventType") ? query["eventType"] : "";
+                sub->category = query.count("category") ? query["category"] : "";
+                sub->minSeverity = query.count("minSeverity") ? query["minSeverity"] : "info";
+                {
+                    std::lock_guard<std::mutex> lock(m_eventSubsMutex);
+                    m_eventSubscribers.push_back(sub);
+                }
+                struct UnsubGuard {
+                    ControlPlaneServer* self;
+                    std::shared_ptr<EventWsSubscriber> sub;
+                    ~UnsubGuard() {
+                        std::lock_guard<std::mutex> lock(self->m_eventSubsMutex);
+                        auto& v = self->m_eventSubscribers;
+                        v.erase(std::remove(v.begin(), v.end(), sub), v.end());
+                    }
+                } unsubGuard{this, sub};
+
+                m_wsClientsActive.fetch_add(1, std::memory_order_relaxed);
+                struct ActiveGuard {
+                    std::atomic<uint64_t>& c;
+                    ~ActiveGuard() { c.fetch_sub(1, std::memory_order_relaxed); }
+                } activeGuard{m_wsClientsActive};
+
+                try {
+                    websocket::stream<tcp::socket> ws(std::move(socket));
+                    ws.accept(req, ec);
+                    if (ec) return;
+                    ws.text(true);
+                    const nlohmann::json hello = {
+                        {"type", "subscribed"},
+                        {"filters",
+                         {{"deploymentId", sub->deploymentId},
+                          {"eventType", sub->eventType},
+                          {"category", sub->category},
+                          {"minSeverity", sub->minSeverity}}},
+                    };
+                    ws.write(net::buffer(hello.dump()), ec);
+                    while (m_running.load(std::memory_order_acquire) && !ec) {
+                        nlohmann::json ev;
+                        {
+                            std::unique_lock<std::mutex> sl(sub->mutex);
+                            sub->cv.wait_for(sl, std::chrono::milliseconds(250), [&] {
+                                return sub->closed ||
+                                       !m_running.load(std::memory_order_acquire) ||
+                                       !sub->queue.empty();
+                            });
+                            if (sub->closed || !m_running.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            if (sub->queue.empty()) continue;
+                            ev = std::move(sub->queue.front());
+                            sub->queue.pop_front();
+                        }
+                        const nlohmann::json msg = {{"type", "event"}, {"event", ev}};
+                        ws.write(net::buffer(msg.dump()), ec);
+                    }
+                    boost::system::error_code cec;
+                    ws.close(websocket::close_code::normal, cec);
+                } catch (const std::exception&) {
+                    // Client closed connection
+                }
+                return;
+            }
+
             static const std::regex wsRe("^/v1/ws/deployments/([^/]+)/overlay$");
             std::smatch m;
             if (std::regex_match(path, m, wsRe)) {
@@ -1158,6 +1523,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto reader = stub->StreamOverlay(&ctx, oreq);
                 framedag::worker::OverlayFrame frame;
                 while (m_running.load() && reader->Read(&frame)) {
+                    nlohmann::json frameEvents = nlohmann::json::array();
+                    for (const auto& e : frame.events()) {
+                        frameEvents.push_back(protoEventToPublicJson(e));
+                    }
                     nlohmann::json msg = {
                         {"deploymentId", frame.deployment_id()},
                         {"frameId", frame.frame_id()},
@@ -1174,6 +1543,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         {"activationState", frame.activation_state()},
                         {"activationReason", frame.activation_reason()},
                         {"alertEnabled", frame.alert_enabled()},
+                        {"events", std::move(frameEvents)},
                     };
                     ws.write(net::buffer(msg.dump()), ec);
                     if (ec) {
@@ -1284,6 +1654,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 << "framedag_http_requests_total " << m_httpRequestsTotal.load() << "\n"
                 << "# TYPE framedag_events_received_total counter\n"
                 << "framedag_events_received_total " << m_eventsReceivedTotal.load() << "\n"
+                << "# TYPE framedag_events_notified_total counter\n"
+                << "framedag_events_notified_total " << m_eventsNotifiedTotal.load() << "\n"
                 << "# TYPE framedag_ws_clients_active gauge\n"
                 << "framedag_ws_clients_active " << m_wsClientsActive.load() << "\n"
                 << "# TYPE framedag_models_total gauge\n"
@@ -2008,6 +2380,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         {"error", n.error()},
                     });
                 }
+                nlohmann::json eventsArr = nlohmann::json::array();
+                for (const auto& e : drep.events()) {
+                    eventsArr.push_back(protoEventToPublicJson(e));
+                }
                 send(makeJsonResp(
                     http::status::ok,
                     {{"ok", true},
@@ -2015,6 +2391,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                      {"imageWidth", drep.image_width()},
                      {"imageHeight", drep.image_height()},
                      {"nodes", std::move(nodesArr)},
+                     {"events", std::move(eventsArr)},
                      {"finalAnnotations",
                       parseJsonSafe(drep.final_annotations_json(), nlohmann::json::object())}},
                     cors));
@@ -2256,20 +2633,313 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
         }
 
-        // Events
+        // Events (unified Event v1 query, analytics, export, artifacts & subscriptions)
         if (req.method() == http::verb::get && path == "/v1/events") {
             if (!requireScope("events:read")) return;
-            const std::string depId = query.count("deploymentId") ? query["deploymentId"] : "";
-            const std::string kind = query.count("kind") ? query["kind"] : "";
-            const int limit = query.count("limit") ? std::stoi(query["limit"]) : 100;
+            framedag_cp::EventQuery q;
+            q.deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
+            q.pipelineId = query.count("pipelineId") ? query["pipelineId"] : "";
+            q.kind = query.count("kind") ? query["kind"] : "";
+            q.eventType = query.count("eventType") ? query["eventType"]
+                                                   : (query.count("event_type") ? query["event_type"] : "");
+            q.category = query.count("category") ? query["category"] : "";
+            q.severity = query.count("severity") ? query["severity"] : "";
+            q.sourceRuntime = query.count("sourceRuntime") ? query["sourceRuntime"]
+                                                           : (query.count("source_runtime") ? query["source_runtime"] : "");
+            q.sourceBackend = query.count("sourceBackend") ? query["sourceBackend"]
+                                                           : (query.count("source_backend") ? query["source_backend"] : "");
+            q.operatorType = query.count("operatorType") ? query["operatorType"]
+                                                         : (query.count("operator_type") ? query["operator_type"] : "");
+            q.nodeId = query.count("nodeId") ? query["nodeId"] : (query.count("node_id") ? query["node_id"] : "");
+            q.streamId = query.count("streamId") ? query["streamId"] : (query.count("stream_id") ? query["stream_id"] : "");
+            q.label = query.count("label") ? query["label"] : "";
+            q.groupKey = query.count("groupKey") ? query["groupKey"] : (query.count("group_key") ? query["group_key"] : "");
+            q.search = query.count("search") ? query["search"] : (query.count("q") ? query["q"] : "");
+            q.order = query.count("order") ? query["order"] : "desc";
+            auto qInt = [&](const char* key, int64_t fallback) -> int64_t {
+                if (!query.count(key)) return fallback;
+                try {
+                    return std::stoll(query[key]);
+                } catch (...) {
+                    return fallback;
+                }
+            };
+            auto qDbl = [&](const char* key, double fallback) -> double {
+                if (!query.count(key)) return fallback;
+                try {
+                    return std::stod(query[key]);
+                } catch (...) {
+                    return fallback;
+                }
+            };
+            q.limit = static_cast<int>(std::clamp<int64_t>(qInt("limit", 100), 1, 5000));
+            q.offset = static_cast<int>(std::max<int64_t>(0, qInt("offset", 0)));
+            q.minConfidence = qDbl("minConfidence", -1.0);
+            q.maxConfidence = qDbl("maxConfidence", -1.0);
+            q.fromMs = qInt("fromMs", 0);
+            q.toMs = qInt("toMs", 0);
+            int total = 0;
+            auto events = m_store.listEvents(q, &total);
             send(makeJsonResp(http::status::ok,
-                              {{"events", m_store.listEvents(depId, kind, limit)}}, cors));
+                              {{"events", events},
+                               {"total", total},
+                               {"count", events.size()},
+                               {"limit", q.limit},
+                               {"offset", q.offset}},
+                              cors));
+            return;
+        }
+        if (req.method() == http::verb::get && path == "/v1/events/stats") {
+            if (!requireScope("events:read")) return;
+            framedag_cp::EventQuery q;
+            q.deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
+            q.pipelineId = query.count("pipelineId") ? query["pipelineId"] : "";
+            q.kind = query.count("kind") ? query["kind"] : "";
+            q.eventType = query.count("eventType") ? query["eventType"] : "";
+            q.category = query.count("category") ? query["category"] : "";
+            q.severity = query.count("severity") ? query["severity"] : "";
+            q.sourceRuntime = query.count("sourceRuntime") ? query["sourceRuntime"] : "";
+            q.sourceBackend = query.count("sourceBackend") ? query["sourceBackend"] : "";
+            q.operatorType = query.count("operatorType") ? query["operatorType"] : "";
+            q.nodeId = query.count("nodeId") ? query["nodeId"] : "";
+            q.streamId = query.count("streamId") ? query["streamId"] : "";
+            q.label = query.count("label") ? query["label"] : "";
+            q.search = query.count("search") ? query["search"] : "";
+            int64_t bucketMs = 60000;
+            if (query.count("bucketMs")) {
+                try {
+                    bucketMs = std::max<int64_t>(1000, std::stoll(query["bucketMs"]));
+                } catch (...) {
+                }
+            }
+            auto stats = m_store.queryEventStats(q, bucketMs);
+            send(makeJsonResp(http::status::ok, stats, cors));
+            return;
+        }
+        if (req.method() == http::verb::get && path == "/v1/events/export") {
+            if (!requireScope("events:read")) return;
+            framedag_cp::EventQuery q;
+            q.deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
+            q.eventType = query.count("eventType") ? query["eventType"] : "";
+            q.kind = query.count("kind") ? query["kind"] : "";
+            q.severity = query.count("severity") ? query["severity"] : "";
+            q.search = query.count("search") ? query["search"] : "";
+            if (query.count("fromMs")) {
+                try { q.fromMs = std::stoll(query["fromMs"]); } catch (...) {}
+            }
+            if (query.count("toMs")) {
+                try { q.toMs = std::stoll(query["toMs"]); } catch (...) {}
+            }
+            q.limit = 1000;
+            if (query.count("limit")) {
+                try { q.limit = static_cast<int>(std::clamp<int64_t>(std::stoll(query["limit"]), 1, 5000)); } catch (...) {}
+            }
+            const std::string fmt = query.count("format") ? query["format"] : "jsonl";
+            if (fmt == "json") {
+                int total = 0;
+                auto events = m_store.listEvents(q, &total);
+                send(makeJsonResp(http::status::ok,
+                                  {{"events", events}, {"total", total}, {"format", "json"}}, cors));
+                return;
+            }
+            auto events = m_store.listEvents(q, nullptr);
+            std::ostringstream oss;
+            for (const auto& ev : events) oss << ev.dump() << "\n";
+            send(makeBinaryResp(http::status::ok, "application/x-ndjson", oss.str(), "", cors));
+            return;
+        }
+        // Event webhook subscriptions CRUD + delivery history
+        if (req.method() == http::verb::get && path == "/v1/events/subscriptions") {
+            if (!requireScope("events:read")) return;
+            send(makeJsonResp(http::status::ok,
+                              {{"subscriptions", m_store.listEventSubscriptions(false)}}, cors));
+            return;
+        }
+        if (req.method() == http::verb::post && path == "/v1/events/subscriptions") {
+            if (!requireScope("events:write")) return;
+            auto body = parseJsonSafe(req.body());
+            const std::string url = body.value("url", "");
+            if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+                send(makeJsonResp(http::status::bad_request,
+                                  {{"error", "invalid_url"},
+                                   {"detail", "url must start with http:// or https://"}},
+                                  cors));
+                return;
+            }
+            const std::string id = body.value("id", "sub_" + framedag_auth::randomHex(6));
+            body["id"] = id;
+            if (!m_store.insertEventSubscription(body)) {
+                send(makeJsonResp(http::status::internal_server_error,
+                                  {{"error", "insert_failed"}}, cors));
+                return;
+            }
+            m_store.appendAuditLog(principal.subject, principal.actorType,
+                                   "event.subscription_create", id, "ok");
+            send(makeJsonResp(http::status::created,
+                              *m_store.findEventSubscription(id, false), cors));
+            return;
+        }
+        if (req.method() == http::verb::get && path == "/v1/events/deliveries") {
+            if (!requireScope("events:read")) return;
+            const std::string evId = query.count("eventId") ? query["eventId"] : "";
+            const std::string epId = query.count("endpointId") ? query["endpointId"] : "";
+            int limit = 100;
+            if (query.count("limit")) {
+                try { limit = std::stoi(query["limit"]); } catch (...) {}
+            }
+            send(makeJsonResp(http::status::ok,
+                              {{"deliveries",
+                                m_store.listEventDeliveries(evId, epId, limit)}}, cors));
             return;
         }
         {
+            static const std::regex subItemRe("^/v1/events/subscriptions/([^/]+)$");
+            static const std::regex subDeliveriesRe("^/v1/events/subscriptions/([^/]+)/deliveries$");
+            static const std::regex subTestRe("^/v1/events/subscriptions/([^/]+)/test$");
+            std::smatch m;
+            if (req.method() == http::verb::get && std::regex_match(path, m, subItemRe)) {
+                if (!requireScope("events:read")) return;
+                auto sub = m_store.findEventSubscription(m[1].str(), false);
+                if (!sub) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                send(makeJsonResp(http::status::ok, *sub, cors));
+                return;
+            }
+            if ((req.method() == http::verb::put || req.method() == http::verb::patch) &&
+                std::regex_match(path, m, subItemRe)) {
+                if (!requireScope("events:write")) return;
+                auto body = parseJsonSafe(req.body());
+                if (body.contains("url") && body["url"].is_string()) {
+                    const std::string url = body["url"].get<std::string>();
+                    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+                        send(makeJsonResp(http::status::bad_request, {{"error", "invalid_url"}},
+                                          cors));
+                        return;
+                    }
+                }
+                if (!m_store.updateEventSubscription(m[1].str(), body)) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                m_store.appendAuditLog(principal.subject, principal.actorType,
+                                       "event.subscription_update", m[1].str(), "ok");
+                send(makeJsonResp(http::status::ok,
+                                  *m_store.findEventSubscription(m[1].str(), false), cors));
+                return;
+            }
+            if (req.method() == http::verb::delete_ && std::regex_match(path, m, subItemRe)) {
+                if (!requireScope("events:write")) return;
+                const bool ok = m_store.deleteEventSubscription(m[1].str());
+                send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
+                                  {{"ok", ok}}, cors));
+                return;
+            }
+            if (req.method() == http::verb::get && std::regex_match(path, m, subDeliveriesRe)) {
+                if (!requireScope("events:read")) return;
+                int limit = 100;
+                if (query.count("limit")) {
+                    try { limit = std::stoi(query["limit"]); } catch (...) {}
+                }
+                send(makeJsonResp(http::status::ok,
+                                  {{"deliveries", m_store.listEventDeliveries("", m[1].str(), limit)}},
+                                  cors));
+                return;
+            }
+            if (req.method() == http::verb::post && std::regex_match(path, m, subTestRe)) {
+                if (!requireScope("events:write")) return;
+                auto sub = m_store.findEventSubscription(m[1].str(), true);
+                if (!sub) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
+                    return;
+                }
+                const std::string testEvId = "ev_test_" + framedag_auth::randomHex(4);
+                nlohmann::json testEvent = {
+                    {"id", testEvId},
+                    {"schemaVersion", "1.0"},
+                    {"eventType", "system.webhook_test"},
+                    {"category", "system"},
+                    {"kind", "system.webhook_test"},
+                    {"severity", "info"},
+                    {"label", "webhook_test"},
+                    {"subject", "webhook_test"},
+                    {"confidence", 1.0},
+                    {"deploymentId", ""},
+                    {"pipelineId", ""},
+                    {"workerId", ""},
+                    {"timestampMs", nowMs()},
+                    {"notify", true},
+                    {"hasSnapshot", false},
+                    {"artifacts", nlohmann::json::array()},
+                    {"tags", nlohmann::json::array({"test"})},
+                    {"payload", {{"message", "FrameDAG webhook test"}}},
+                    {"source", {{"runtime", "system"}, {"operatorType", "event_subscription_test"}}},
+                };
+                const std::string deliveryId = "dl_" + framedag_auth::randomHex(8);
+                const nlohmann::json payload =
+                    framedag_cp::buildWebhookPayload(testEvent, deliveryId, 1, nowMs());
+                auto res = framedag_cp::postEventWebhook(
+                    sub->value("url", ""), payload.dump(), sub->value("secret", ""),
+                    sub->value("headers", nlohmann::json::object()),
+                    sub->value("timeoutMs", 3000), testEvId, "system.webhook_test", deliveryId);
+                m_store.insertEventDelivery({
+                    {"id", deliveryId},
+                    {"eventId", testEvId},
+                    {"endpointId", sub->value("id", "")},
+                    {"eventType", "system.webhook_test"},
+                    {"status", res.ok ? "delivered" : "failed"},
+                    {"attempts", 1},
+                    {"httpStatus", res.httpStatus},
+                    {"responseBody", res.responseBody},
+                    {"error", res.error},
+                    {"createdAtMs", nowMs()},
+                    {"deliveredAtMs", res.ok ? nowMs() : 0},
+                });
+                send(makeJsonResp(res.ok ? http::status::ok : http::status::bad_gateway,
+                                  {{"ok", res.ok},
+                                   {"httpStatus", res.httpStatus},
+                                   {"responseBody", res.responseBody},
+                                   {"error", res.error}},
+                                  cors));
+                return;
+            }
+        }
+        {
+            static const std::regex evItemRe("^/v1/events/([^/]+)$");
             static const std::regex evSnapRe("^/v1/events/([^/]+)/snapshot$");
             static const std::regex evFbRe("^/v1/events/([^/]+)/feedback$");
+            static const std::regex evArtifactRe("^/v1/events/([^/]+)/artifacts/([^/]+)$");
             std::smatch m;
+            if (req.method() == http::verb::get && std::regex_match(path, m, evItemRe)) {
+                if (!requireScope("events:read")) return;
+                auto ev = m_store.findEvent(m[1].str());
+                if (!ev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, cors));
+                    return;
+                }
+                auto out = *ev;
+                out.erase("snapshotPath");
+                send(makeJsonResp(http::status::ok, out, cors));
+                return;
+            }
+            if (req.method() == http::verb::delete_ && std::regex_match(path, m, evItemRe)) {
+                if (!requireScope("events:write")) return;
+                auto ev = m_store.findEvent(m[1].str());
+                if (!ev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, cors));
+                    return;
+                }
+                const std::string sp = ev->value("snapshotPath", "");
+                const bool ok = m_store.deleteEvent(m[1].str());
+                if (ok && !sp.empty()) {
+                    std::error_code dec;
+                    std::filesystem::remove(sp, dec);
+                }
+                send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
+                                  {{"ok", ok}}, cors));
+                return;
+            }
             if (req.method() == http::verb::get && std::regex_match(path, m, evSnapRe)) {
                 if (!requireScope("events:read")) return;
                 auto ev = m_store.findEvent(m[1].str());
@@ -2285,6 +2955,76 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     return;
                 }
                 send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", cors));
+                return;
+            }
+            if (req.method() == http::verb::get && std::regex_match(path, m, evArtifactRe)) {
+                if (!requireScope("events:read")) return;
+                auto ev = m_store.findEvent(m[1].str());
+                if (!ev) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, cors));
+                    return;
+                }
+                const std::string kind = m[2].str();
+                std::string path;
+                std::string mime = "application/octet-stream";
+                for (const auto& a : (*ev)["artifacts"]) {
+                    if (a.is_object() && a.value("kind", "") == kind) {
+                        path = a.value("path", "");
+                        if (!a.value("mimeType", "").empty()) mime = a.value("mimeType", "");
+                        break;
+                    }
+                }
+                if (path.empty()) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "artifact_not_found"}},
+                                      cors));
+                    return;
+                }
+                std::error_code pe;
+                auto canon = std::filesystem::weakly_canonical(path, pe);
+                auto rootAllows = [](const std::string& p, const std::string& root) {
+                    if (root.empty()) return false;
+                    if (p == root) return true;
+                    std::string prefix = root;
+                    if (prefix.back() != '/') prefix.push_back('/');
+                    return p.rfind(prefix, 0) == 0;
+                };
+                const std::string cp = pe ? path : canon.string();
+                bool allowed = false;
+                auto dataRoot = std::filesystem::weakly_canonical(m_cfg.dataDir, pe);
+                if (!pe && rootAllows(cp, dataRoot.string())) allowed = true;
+                if (!allowed && cp.rfind("/tmp/framedag_", 0) == 0) allowed = true;
+                if (const char* envRoots = std::getenv("FRAMEDAG_ARTIFACT_ROOTS");
+                    !allowed && envRoots && *envRoots) {
+                    std::string roots = envRoots;
+                    size_t pos = 0;
+                    while (pos <= roots.size()) {
+                        size_t sep = roots.find(':', pos);
+                        std::string r = roots.substr(
+                            pos, sep == std::string::npos ? std::string::npos : sep - pos);
+                        if (!r.empty()) {
+                            std::error_code re;
+                            auto rc = std::filesystem::weakly_canonical(r, re);
+                            if (!re && rootAllows(cp, rc.string())) {
+                                allowed = true;
+                                break;
+                            }
+                        }
+                        if (sep == std::string::npos) break;
+                        pos = sep + 1;
+                    }
+                }
+                if (!allowed) {
+                    send(makeJsonResp(http::status::forbidden,
+                                      {{"error", "artifact_outside_allowed_roots"}}, cors));
+                    return;
+                }
+                auto bytes = readFileBytes(cp);
+                if (bytes.empty()) {
+                    send(makeJsonResp(http::status::not_found, {{"error", "artifact_missing"}},
+                                      cors));
+                    return;
+                }
+                send(makeBinaryResp(http::status::ok, mime, std::move(bytes), "", cors));
                 return;
             }
             if (req.method() == http::verb::post && std::regex_match(path, m, evFbRe)) {

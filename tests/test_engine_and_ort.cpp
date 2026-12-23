@@ -2,6 +2,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include <filesystem>
+#include <set>
 
 #include <nlohmann/json.hpp>
 #include <onnxruntime_cxx_api.h>
@@ -115,6 +116,68 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
     // Check hard_example triggered on mid-confidence 0.48 detection from test_yolo.onnx
     EXPECT_TRUE(finalAnn.value("hard_example", false))
         << "Expected hard_example=true for 0.48 detection: " << finalAnn.dump();
+
+    // Canonical Event v1 derived from inference/algorithm outputs and explicit rules.
+    ASSERT_GT(reply.events_size(), 0);
+    bool sawInferenceDetection = false;
+    bool sawAlgorithmMeasurement = false;
+    bool sawZoneIntrusion = false;
+    bool sawNgJudgement = false;
+    for (int i = 0; i < reply.events_size(); ++i) {
+        const auto& ev = reply.events(i);
+        EXPECT_EQ(ev.schema_version(), "1.0");
+        EXPECT_FALSE(ev.event_type().empty());
+        EXPECT_FALSE(ev.category().empty());
+        if (ev.event_type() == "inference.detection") {
+            sawInferenceDetection = true;
+            EXPECT_EQ(ev.node_id(), "yolo");
+            EXPECT_EQ(ev.operator_type(), "ort.yolo_detect");
+            EXPECT_EQ(ev.source_runtime(), "onnxruntime");
+            EXPECT_FALSE(ev.source_backend().empty());
+            EXPECT_EQ(ev.category(), "inference");
+            EXPECT_GE(ev.object_count(), 2);
+            EXPECT_GT(ev.confidence(), 0.0);
+            EXPECT_NE(ev.group_key().find("yolo:"), std::string::npos);
+            auto payload = nlohmann::json::parse(ev.payload_json(), nullptr, false);
+            ASSERT_FALSE(payload.is_discarded());
+            EXPECT_TRUE(payload.contains("detections"));
+            EXPECT_TRUE(payload.contains("labels"));
+            EXPECT_NE(ev.tags_json().find("detection"), std::string::npos);
+        } else if (ev.event_type() == "inference.classification") {
+            EXPECT_EQ(ev.node_id(), "cls");
+            EXPECT_EQ(ev.operator_type(), "ort.classifier");
+            EXPECT_EQ(ev.source_runtime(), "onnxruntime");
+            EXPECT_EQ(ev.category(), "inference");
+        } else if (ev.event_type() == "algorithm.measurement") {
+            sawAlgorithmMeasurement = true;
+            EXPECT_TRUE(ev.node_id() == "contour" || ev.node_id() == "measure")
+                << ev.node_id();
+            EXPECT_TRUE(ev.operator_type() == "cv.threshold_contour" ||
+                        ev.operator_type() == "cv.geometry_measure")
+                << ev.operator_type();
+            EXPECT_EQ(ev.source_runtime(), "opencv");
+            auto payload = nlohmann::json::parse(ev.payload_json(), nullptr, false);
+            ASSERT_FALSE(payload.is_discarded());
+            EXPECT_TRUE(payload.contains("measurements"));
+        } else if (ev.event_type() == "rule.zone_intrusion") {
+            sawZoneIntrusion = true;
+            EXPECT_EQ(ev.kind(), "zone_intrusion");
+            EXPECT_EQ(ev.node_id(), "zone");
+            EXPECT_EQ(ev.category(), "rule");
+            auto payload = nlohmann::json::parse(ev.payload_json(), nullptr, false);
+            ASSERT_FALSE(payload.is_discarded());
+            EXPECT_TRUE(payload.contains("eventPayload"));
+            EXPECT_TRUE(payload.contains("detections"));
+        } else if (ev.event_type() == "quality.judgement") {
+            sawNgJudgement = true;
+            EXPECT_EQ(ev.category(), "quality");
+            EXPECT_EQ(ev.severity(), "critical");
+        }
+    }
+    EXPECT_TRUE(sawInferenceDetection);
+    EXPECT_TRUE(sawAlgorithmMeasurement);
+    EXPECT_TRUE(sawZoneIntrusion);
+    EXPECT_TRUE(sawNgJudgement);
 
     // BenchmarkModel RPC directly against WorkerService
     framedag_engine::WorkerConfig wcfg;
@@ -528,4 +591,71 @@ TEST(InferenceBackendConfigTest, TensorRtPluginRealInference) {
                               nlohmann::json({{"precision", "fp32"}, {"workspace_mb", 256},
                                               {"device_id", 0}}),
                               "/tmp/framedag_trt_test_cache");
+}
+
+TEST(EngineAndOrtTest, EventPolicyControlsDerivedOutputEvents) {
+    framedag_core::PluginLoader loader;
+    std::vector<std::string> errors;
+    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4)
+        << (errors.empty() ? "" : errors.front());
+    auto jpeg = makeSyntheticJpeg();
+
+    auto makeDag = [](const nlohmann::json& policy) {
+        nlohmann::json dag = {
+            {"id", "event-policy-test"},
+            {"execution_mode", "strict_deterministic"},
+            {"nodes",
+             nlohmann::json::array({
+                 {{"id", "contour"},
+                  {"type", "cv.threshold_contour"},
+                  {"config", {{"threshold", 150}, {"min_area", 400}, {"label", "block"}}}},
+             })},
+            {"edges", nlohmann::json::array()},
+        };
+        dag["event_policy"] = policy;
+        return dag;
+    };
+
+    {
+        // Auto emission disabled at pipeline level: no derived output events.
+        framedag::worker::DebugFrameReply reply;
+        auto dag = makeDag({{"enabled", false}});
+        ASSERT_TRUE(framedag_engine::DagExecutor::debugSingleFrame(
+            dag.dump(), jpeg.data(), jpeg.size(), {}, &loader, reply))
+            << reply.error();
+        EXPECT_TRUE(reply.ok());
+        EXPECT_EQ(reply.events_size(), 0);
+    }
+    {
+        // Default policy emits canonical algorithm.detection events with source attribution.
+        framedag::worker::DebugFrameReply reply;
+        auto dag = makeDag({{"min_interval_ms", 0}, {"severity", "info"},
+                            {"types", nlohmann::json::array({"detection"})}});
+        ASSERT_TRUE(framedag_engine::DagExecutor::debugSingleFrame(
+            dag.dump(), jpeg.data(), jpeg.size(), {}, &loader, reply))
+            << reply.error();
+        ASSERT_EQ(reply.events_size(), 1);
+        const auto& ev = reply.events(0);
+        EXPECT_EQ(ev.event_type(), "algorithm.detection");
+        EXPECT_EQ(ev.category(), "algorithm");
+        EXPECT_EQ(ev.kind(), "object_detected");
+        EXPECT_EQ(ev.node_id(), "contour");
+        EXPECT_EQ(ev.operator_type(), "cv.threshold_contour");
+        EXPECT_EQ(ev.source_runtime(), "opencv");
+        EXPECT_GE(ev.object_count(), 1);
+        auto payload = nlohmann::json::parse(ev.payload_json(), nullptr, false);
+        ASSERT_FALSE(payload.is_discarded());
+        EXPECT_TRUE(payload.contains("detections"));
+        EXPECT_EQ(payload["detections"].size(), 1u);
+    }
+    {
+        // Node-level emit_events=false overrides pipeline auto emission.
+        framedag::worker::DebugFrameReply reply;
+        auto dag = makeDag({{"min_interval_ms", 0}});
+        dag["nodes"][0]["config"]["emit_events"] = false;
+        ASSERT_TRUE(framedag_engine::DagExecutor::debugSingleFrame(
+            dag.dump(), jpeg.data(), jpeg.size(), {}, &loader, reply))
+            << reply.error();
+        EXPECT_EQ(reply.events_size(), 0);
+    }
 }

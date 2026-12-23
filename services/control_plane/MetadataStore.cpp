@@ -3,12 +3,15 @@
 
 #include "MetadataStore.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 
 #include <sqlite3.h>
 
 #include "Crypto.h"
+#include "Event.h"
 #include "PolicyEngine.h"
 
 namespace framedag_cp {
@@ -245,8 +248,62 @@ CREATE TABLE IF NOT EXISTS events (
   image_height INTEGER NOT NULL DEFAULT 0,
   is_hard_example INTEGER NOT NULL DEFAULT 0,
   feedback TEXT NOT NULL DEFAULT '',
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  schema_version TEXT NOT NULL DEFAULT '1.0',
+  event_type TEXT NOT NULL DEFAULT 'custom',
+  category TEXT NOT NULL DEFAULT 'custom',
+  source_runtime TEXT NOT NULL DEFAULT '',
+  source_backend TEXT NOT NULL DEFAULT '',
+  source_precision TEXT NOT NULL DEFAULT '',
+  operator_type TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL DEFAULT '',
+  pipeline_version TEXT NOT NULL DEFAULT '',
+  frame_id INTEGER NOT NULL DEFAULT 0,
+  stream_id TEXT NOT NULL DEFAULT '',
+  group_key TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  object_count INTEGER NOT NULL DEFAULT 0,
+  value REAL NOT NULL DEFAULT 0.0,
+  unit TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  artifacts_json TEXT NOT NULL DEFAULT '[]',
+  model_id TEXT NOT NULL DEFAULT '',
+  duration_us INTEGER NOT NULL DEFAULT 0,
+  trace_id TEXT NOT NULL DEFAULT '',
+  notify INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS event_subscriptions (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  secret_cipher TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  event_types_json TEXT NOT NULL DEFAULT '[]',
+  categories_json TEXT NOT NULL DEFAULT '[]',
+  min_severity TEXT NOT NULL DEFAULT 'info',
+  deployment_id TEXT NOT NULL DEFAULT '',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  timeout_ms INTEGER NOT NULL DEFAULT 3000,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_deliveries (
+  id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL,
+  endpoint_id TEXT NOT NULL,
+  event_type TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  http_status INTEGER NOT NULL DEFAULT 0,
+  response_body TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  delivered_at_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_event_deliveries_event ON event_deliveries(event_id);
+CREATE INDEX IF NOT EXISTS idx_event_deliveries_endpoint ON event_deliveries(endpoint_id);
 
 CREATE TABLE IF NOT EXISTS hard_examples (
   id TEXT PRIMARY KEY,
@@ -375,8 +432,44 @@ CREATE TABLE IF NOT EXISTS device_channels (
         "ALTER TABLE models ADD COLUMN precision TEXT NOT NULL DEFAULT 'fp32';",
         "ALTER TABLE models ADD COLUMN backend_options_json TEXT NOT NULL DEFAULT '{}';",
         "ALTER TABLE models ADD COLUMN cache_key TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN schema_version TEXT NOT NULL DEFAULT '1.0';",
+        "ALTER TABLE events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'custom';",
+        "ALTER TABLE events ADD COLUMN category TEXT NOT NULL DEFAULT 'custom';",
+        "ALTER TABLE events ADD COLUMN source_runtime TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN source_backend TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN source_precision TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN operator_type TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN node_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN pipeline_version TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN frame_id INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE events ADD COLUMN stream_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN group_key TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN subject TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN object_count INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE events ADD COLUMN value REAL NOT NULL DEFAULT 0.0;",
+        "ALTER TABLE events ADD COLUMN unit TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';",
+        "ALTER TABLE events ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]';",
+        "ALTER TABLE events ADD COLUMN model_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN duration_us INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE events ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE events ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;",
     };
     for (const char* sql : alterCols) {
+        char* ign = nullptr;
+        sqlite3_exec(m_db, sql, nullptr, nullptr, &ign);
+        if (ign) sqlite3_free(ign);
+    }
+    const char* eventIndexes[] = {
+        "CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at_ms DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);",
+        "CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);",
+        "CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity);",
+        "CREATE INDEX IF NOT EXISTS idx_events_deployment ON events(deployment_id);",
+        "CREATE INDEX IF NOT EXISTS idx_events_node ON events(node_id);",
+        "CREATE INDEX IF NOT EXISTS idx_events_group_key ON events(group_key);",
+    };
+    for (const char* sql : eventIndexes) {
         char* ign = nullptr;
         sqlite3_exec(m_db, sql, nullptr, nullptr, &ign);
         if (ign) sqlite3_free(ign);
@@ -1474,53 +1567,121 @@ bool MetadataStore::deleteDeployment(const std::string& id) {
     return sqlite3_changes(m_db) > 0;
 }
 
-bool MetadataStore::insertEvent(const nlohmann::json& ev) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "INSERT OR REPLACE INTO events (id, deployment_id, pipeline_id, worker_id, kind, "
-            "severity, label, confidence, payload_json, snapshot_path, image_width, image_height, "
-            "is_hard_example, feedback, created_at_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        return false;
-    }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, ev.value("id", ""));
-    bindText(stmt, 2, ev.value("deploymentId", ""));
-    bindText(stmt, 3, ev.value("pipelineId", ""));
-    bindText(stmt, 4, ev.value("workerId", ""));
-    bindText(stmt, 5, ev.value("kind", "custom"));
-    bindText(stmt, 6, ev.value("severity", "warning"));
-    bindText(stmt, 7, ev.value("label", ""));
-    sqlite3_bind_double(stmt, 8, ev.value("confidence", 0.0));
-    bindText(stmt, 9,
-             ev.contains("payload") ? ev["payload"].dump() : ev.value("payloadJson", "{}"));
-    bindText(stmt, 10, ev.value("snapshotPath", ""));
-    sqlite3_bind_int(stmt, 11, ev.value("imageWidth", 0));
-    sqlite3_bind_int(stmt, 12, ev.value("imageHeight", 0));
-    sqlite3_bind_int(stmt, 13, ev.value("isHardExample", false) ? 1 : 0);
-    bindText(stmt, 14, ev.value("feedback", ""));
-    sqlite3_bind_int64(stmt, 15, ev.value<int64_t>("timestampMs", nowMs()));
-    return sqlite3_step(stmt) == SQLITE_DONE;
+namespace {
+
+constexpr const char* kEventSelectCols =
+    "id, deployment_id, pipeline_id, worker_id, kind, severity, label, confidence, "
+    "payload_json, snapshot_path, image_width, image_height, is_hard_example, feedback, "
+    "created_at_ms, schema_version, event_type, category, source_runtime, source_backend, "
+    "source_precision, operator_type, node_id, pipeline_version, frame_id, stream_id, "
+    "group_key, subject, object_count, value, unit, tags_json, artifacts_json, model_id, "
+    "duration_us, trace_id, notify";
+
+struct EventBind {
+    enum Type { Text, Int, Double } type;
+    std::string s;
+    int64_t i = 0;
+    double d = 0.0;
+};
+
+EventBind textBind(const std::string& v)
+{
+    return EventBind{EventBind::Text, v, 0, 0.0};
+}
+EventBind intBind(int64_t v)
+{
+    return EventBind{EventBind::Int, {}, v, 0.0};
+}
+EventBind doubleBind(double v)
+{
+    return EventBind{EventBind::Double, {}, 0, v};
 }
 
-std::optional<nlohmann::json> MetadataStore::findEvent(const std::string& id) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "SELECT id, deployment_id, pipeline_id, worker_id, kind, severity, label, confidence, "
-            "payload_json, snapshot_path, image_width, image_height, is_hard_example, feedback, "
-            "created_at_ms FROM events WHERE id=?;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        return std::nullopt;
+void bindEventParams(sqlite3_stmt* stmt, const std::vector<EventBind>& binds, int startIdx = 1)
+{
+    int idx = startIdx;
+    for (const auto& p : binds) {
+        switch (p.type) {
+            case EventBind::Text: bindText(stmt, idx, p.s); break;
+            case EventBind::Int: sqlite3_bind_int64(stmt, idx, p.i); break;
+            case EventBind::Double: sqlite3_bind_double(stmt, idx, p.d); break;
+        }
+        ++idx;
     }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, id);
-    if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
-    return nlohmann::json{
+}
+
+void appendEqFilter(std::string& where,
+                    std::vector<EventBind>& binds,
+                    const char* column,
+                    const std::string& value)
+{
+    if (value.empty()) return;
+    where += " AND ";
+    where += column;
+    where += "=?";
+    binds.push_back(textBind(value));
+}
+
+void buildEventWhere(const EventQuery& q, std::string& where, std::vector<EventBind>& binds)
+{
+    where = " WHERE 1=1";
+    appendEqFilter(where, binds, "deployment_id", q.deploymentId);
+    appendEqFilter(where, binds, "pipeline_id", q.pipelineId);
+    appendEqFilter(where, binds, "kind", q.kind);
+    appendEqFilter(where, binds, "event_type", q.eventType);
+    appendEqFilter(where, binds, "category", q.category);
+    appendEqFilter(where, binds, "severity", q.severity);
+    appendEqFilter(where, binds, "source_runtime", q.sourceRuntime);
+    appendEqFilter(where, binds, "source_backend", q.sourceBackend);
+    appendEqFilter(where, binds, "operator_type", q.operatorType);
+    appendEqFilter(where, binds, "node_id", q.nodeId);
+    appendEqFilter(where, binds, "stream_id", q.streamId);
+    appendEqFilter(where, binds, "label", q.label);
+    appendEqFilter(where, binds, "group_key", q.groupKey);
+    if (q.minConfidence >= 0.0) {
+        where += " AND confidence>=?";
+        binds.push_back(doubleBind(q.minConfidence));
+    }
+    if (q.maxConfidence >= 0.0) {
+        where += " AND confidence<=?";
+        binds.push_back(doubleBind(q.maxConfidence));
+    }
+    if (q.fromMs > 0) {
+        where += " AND created_at_ms>=?";
+        binds.push_back(intBind(q.fromMs));
+    }
+    if (q.toMs > 0) {
+        where += " AND created_at_ms<=?";
+        binds.push_back(intBind(q.toMs));
+    }
+    if (!q.search.empty()) {
+        const std::string like = "%" + q.search + "%";
+        where += " AND (label LIKE ? OR subject LIKE ? OR event_type LIKE ? OR kind LIKE ? "
+                 "OR node_id LIKE ? OR operator_type LIKE ? OR payload_json LIKE ?)";
+        for (int i = 0; i < 7; ++i) binds.push_back(textBind(like));
+    }
+}
+
+nlohmann::json eventRowJson(sqlite3_stmt* stmt, bool includeSnapshotPath)
+{
+    const std::string snapshotPath = colText(stmt, 9);
+    const std::string runtime = colText(stmt, 18);
+    const std::string backend = colText(stmt, 19);
+    const std::string precision = colText(stmt, 20);
+    const std::string operatorType = colText(stmt, 21);
+    const std::string nodeId = colText(stmt, 22);
+    const std::string modelId = colText(stmt, 33);
+    nlohmann::json source = {
+        {"runtime", runtime},
+        {"backend", backend},
+        {"precision", precision},
+        {"operatorType", operatorType},
+        {"nodeId", nodeId},
+        {"modelId", modelId},
+    };
+    nlohmann::json tags = parseJsonOr(colText(stmt, 31), nlohmann::json::array());
+    nlohmann::json artifacts = parseJsonOr(colText(stmt, 32), nlohmann::json::array());
+    nlohmann::json j = {
         {"id", colText(stmt, 0)},
         {"deploymentId", colText(stmt, 1)},
         {"pipelineId", colText(stmt, 2)},
@@ -1530,58 +1691,344 @@ std::optional<nlohmann::json> MetadataStore::findEvent(const std::string& id) {
         {"label", colText(stmt, 6)},
         {"confidence", sqlite3_column_double(stmt, 7)},
         {"payload", parseJsonOr(colText(stmt, 8), nlohmann::json::object())},
-        {"snapshotPath", colText(stmt, 9)},
-        {"hasSnapshot", !colText(stmt, 9).empty()},
+        {"snapshotPath", snapshotPath},
+        {"hasSnapshot", !snapshotPath.empty()},
         {"imageWidth", sqlite3_column_int(stmt, 10)},
         {"imageHeight", sqlite3_column_int(stmt, 11)},
         {"isHardExample", sqlite3_column_int(stmt, 12) != 0},
         {"feedback", colText(stmt, 13)},
         {"timestampMs", sqlite3_column_int64(stmt, 14)},
+        {"schemaVersion", colText(stmt, 15)},
+        {"eventType", colText(stmt, 16)},
+        {"category", colText(stmt, 17)},
+        {"sourceRuntime", runtime},
+        {"sourceBackend", backend},
+        {"sourcePrecision", precision},
+        {"operatorType", operatorType},
+        {"nodeId", nodeId},
+        {"pipelineVersion", colText(stmt, 23)},
+        {"frameId", sqlite3_column_int64(stmt, 24)},
+        {"streamId", colText(stmt, 25)},
+        {"groupKey", colText(stmt, 26)},
+        {"subject", colText(stmt, 27)},
+        {"objectCount", sqlite3_column_int(stmt, 28)},
+        {"value", sqlite3_column_double(stmt, 29)},
+        {"unit", colText(stmt, 30)},
+        {"tags", tags},
+        {"artifacts", artifacts},
+        {"hasArtifacts", artifacts.is_array() && !artifacts.empty()},
+        {"modelId", modelId},
+        {"durationUs", sqlite3_column_int64(stmt, 34)},
+        {"traceId", colText(stmt, 35)},
+        {"notify", sqlite3_column_int(stmt, 36) != 0},
+        {"source", source},
     };
+    if (!includeSnapshotPath) j.erase("snapshotPath");
+    return j;
+}
+
+nlohmann::json subscriptionRowJson(sqlite3_stmt* stmt, bool includeSecret,
+                                   const framedag_auth::CredentialVault& vault)
+{
+    const std::string secretCipher = colText(stmt, 3);
+    nlohmann::json j = {
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"url", colText(stmt, 2)},
+        {"hasSecret", !secretCipher.empty()},
+        {"enabled", sqlite3_column_int(stmt, 4) != 0},
+        {"eventTypes", parseJsonOr(colText(stmt, 5), nlohmann::json::array())},
+        {"categories", parseJsonOr(colText(stmt, 6), nlohmann::json::array())},
+        {"minSeverity", colText(stmt, 7)},
+        {"deploymentId", colText(stmt, 8)},
+        {"headers", parseJsonOr(colText(stmt, 9), nlohmann::json::object())},
+        {"timeoutMs", sqlite3_column_int(stmt, 10)},
+        {"maxAttempts", sqlite3_column_int(stmt, 11)},
+        {"createdAtMs", sqlite3_column_int64(stmt, 12)},
+        {"updatedAtMs", sqlite3_column_int64(stmt, 13)},
+    };
+    if (includeSecret && !secretCipher.empty()) {
+        std::string plain;
+        if (vault.decrypt(secretCipher, plain)) j["secret"] = plain;
+        else j["secret"] = "";
+    }
+    return j;
+}
+
+} // namespace
+
+bool MetadataStore::insertEvent(const nlohmann::json& ev) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "INSERT OR REPLACE INTO events (id, deployment_id, pipeline_id, worker_id, kind, "
+            "severity, label, confidence, payload_json, snapshot_path, image_width, image_height, "
+            "is_hard_example, feedback, created_at_ms, schema_version, event_type, category, "
+            "source_runtime, source_backend, source_precision, operator_type, node_id, "
+            "pipeline_version, frame_id, stream_id, group_key, subject, object_count, value, unit, "
+            "tags_json, artifacts_json, model_id, duration_us, trace_id, notify) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    const std::string kind = ev.value("kind", "custom");
+    std::string eventType = ev.value("eventType", ev.value("event_type", ""));
+    std::string category = ev.value("category", "");
+    if (eventType.empty()) {
+        eventType = framedag_core::canonicalEventTypeFromKind(kind, category);
+    }
+    if (category.empty()) category = framedag_core::inferEventCategory(eventType);
+    const int64_t ts = ev.value<int64_t>("timestampMs", nowMs());
+    bindText(stmt, 1, ev.value("id", ""));
+    bindText(stmt, 2, ev.value("deploymentId", ""));
+    bindText(stmt, 3, ev.value("pipelineId", ""));
+    bindText(stmt, 4, ev.value("workerId", ""));
+    bindText(stmt, 5, kind);
+    bindText(stmt, 6, ev.value("severity", "warning"));
+    bindText(stmt, 7, ev.value("label", ""));
+    sqlite3_bind_double(stmt, 8, ev.value("confidence", 0.0));
+    const std::string payloadDump =
+        ev.contains("payload") ? ev["payload"].dump() : ev.value("payloadJson", "{}");
+    bindText(stmt, 9, payloadDump);
+    bindText(stmt, 10, ev.value("snapshotPath", ""));
+    sqlite3_bind_int(stmt, 11, ev.value("imageWidth", 0));
+    sqlite3_bind_int(stmt, 12, ev.value("imageHeight", 0));
+    sqlite3_bind_int(stmt, 13, ev.value("isHardExample", false) ? 1 : 0);
+    bindText(stmt, 14, ev.value("feedback", ""));
+    sqlite3_bind_int64(stmt, 15, ts);
+    bindText(stmt, 16, ev.value("schemaVersion", "1.0"));
+    bindText(stmt, 17, eventType);
+    bindText(stmt, 18, category);
+    bindText(stmt, 19, ev.value("sourceRuntime", ""));
+    bindText(stmt, 20, ev.value("sourceBackend", ""));
+    bindText(stmt, 21, ev.value("sourcePrecision", ""));
+    bindText(stmt, 22, ev.value("operatorType", ""));
+    bindText(stmt, 23, ev.value("nodeId", ""));
+    bindText(stmt, 24, ev.value("pipelineVersion", ""));
+    sqlite3_bind_int64(stmt, 25, ev.value<int64_t>("frameId", 0));
+    bindText(stmt, 26, ev.value("streamId", ""));
+    bindText(stmt, 27, ev.value("groupKey", ""));
+    bindText(stmt, 28, ev.value("subject", ""));
+    sqlite3_bind_int(stmt, 29, ev.value("objectCount", 0));
+    sqlite3_bind_double(stmt, 30, ev.value("value", 0.0));
+    bindText(stmt, 31, ev.value("unit", ""));
+    bindText(stmt, 32,
+             ev.contains("tags") ? ev["tags"].dump() : ev.value("tagsJson", "[]"));
+    bindText(stmt, 33, ev.contains("artifacts") ? ev["artifacts"].dump()
+                                                : ev.value("artifactsJson", "[]"));
+    bindText(stmt, 34, ev.value("modelId", ""));
+    sqlite3_bind_int64(stmt, 35, ev.value<int64_t>("durationUs", 0));
+    bindText(stmt, 36, ev.value("traceId", ""));
+    sqlite3_bind_int(stmt, 37, ev.value("notify", true) ? 1 : 0);
+    return sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+std::optional<nlohmann::json> MetadataStore::findEvent(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    const std::string sql = std::string("SELECT ") + kEventSelectCols +
+                            " FROM events WHERE id=?;";
+    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
+    return eventRowJson(stmt, true);
 }
 
 nlohmann::json MetadataStore::listEvents(const std::string& deploymentId,
                                          const std::string& kind,
                                          int limit) {
+    EventQuery q;
+    q.deploymentId = deploymentId;
+    q.kind = kind;
+    q.limit = limit;
+    return listEvents(q, nullptr);
+}
+
+nlohmann::json MetadataStore::listEvents(const EventQuery& q, int* totalOut) {
     std::lock_guard<std::mutex> lock(m_mutex);
     nlohmann::json arr = nlohmann::json::array();
-    std::string sql =
-        "SELECT id, deployment_id, pipeline_id, worker_id, kind, severity, label, confidence, "
-        "payload_json, snapshot_path, image_width, image_height, is_hard_example, feedback, "
-        "created_at_ms FROM events WHERE 1=1";
-    if (!deploymentId.empty()) sql += " AND deployment_id=?";
-    if (!kind.empty()) sql += " AND kind=?";
-    sql += " ORDER BY created_at_ms DESC LIMIT ?;";
+    std::string where;
+    std::vector<EventBind> binds;
+    buildEventWhere(q, where, binds);
 
+    if (totalOut) {
+        sqlite3_stmt* cnt = nullptr;
+        const std::string countSql = "SELECT COUNT(*) FROM events" + where + ";";
+        if (sqlite3_prepare_v2(m_db, countSql.c_str(), -1, &cnt, nullptr) == SQLITE_OK) {
+            StmtGuard gc{cnt};
+            bindEventParams(cnt, binds);
+            *totalOut = sqlite3_step(cnt) == SQLITE_ROW ? sqlite3_column_int(cnt, 0) : 0;
+        } else {
+            *totalOut = 0;
+        }
+    }
+
+    const int limit = std::clamp(q.limit, 1, 5000);
+    const int offset = std::max(0, q.offset);
+    const bool asc = q.order == "asc" || q.order == "ASC";
+    std::string sql = std::string("SELECT ") + kEventSelectCols + " FROM events" + where +
+                      (asc ? " ORDER BY created_at_ms ASC" : " ORDER BY created_at_ms DESC") +
+                      " LIMIT ? OFFSET ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
     StmtGuard g{stmt};
-    int idx = 1;
-    if (!deploymentId.empty()) bindText(stmt, idx++, deploymentId);
-    if (!kind.empty()) bindText(stmt, idx++, kind);
-    sqlite3_bind_int(stmt, idx, limit);
-
+    bindEventParams(stmt, binds);
+    sqlite3_bind_int(stmt, static_cast<int>(binds.size()) + 1, limit);
+    sqlite3_bind_int(stmt, static_cast<int>(binds.size()) + 2, offset);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const std::string sp = colText(stmt, 9);
-        arr.push_back({
-            {"id", colText(stmt, 0)},
-            {"deploymentId", colText(stmt, 1)},
-            {"pipelineId", colText(stmt, 2)},
-            {"workerId", colText(stmt, 3)},
-            {"kind", colText(stmt, 4)},
-            {"severity", colText(stmt, 5)},
-            {"label", colText(stmt, 6)},
-            {"confidence", sqlite3_column_double(stmt, 7)},
-            {"payload", parseJsonOr(colText(stmt, 8), nlohmann::json::object())},
-            {"hasSnapshot", !sp.empty()},
-            {"imageWidth", sqlite3_column_int(stmt, 10)},
-            {"imageHeight", sqlite3_column_int(stmt, 11)},
-            {"isHardExample", sqlite3_column_int(stmt, 12) != 0},
-            {"feedback", colText(stmt, 13)},
-            {"timestampMs", sqlite3_column_int64(stmt, 14)},
-        });
+        arr.push_back(eventRowJson(stmt, false));
     }
     return arr;
+}
+
+nlohmann::json MetadataStore::queryEventStats(const EventQuery& q, int64_t bucketMs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::string where;
+    std::vector<EventBind> binds;
+    buildEventWhere(q, where, binds);
+
+    nlohmann::json out = {
+        {"total", 0},
+        {"confidence", {{"avg", 0.0}, {"min", 0.0}, {"max", 0.0}}},
+        {"byEventType", nlohmann::json::array()},
+        {"byCategory", nlohmann::json::array()},
+        {"bySeverity", nlohmann::json::array()},
+        {"byKind", nlohmann::json::array()},
+        {"bySource", nlohmann::json::array()},
+        {"byNode", nlohmann::json::array()},
+        {"byLabel", nlohmann::json::array()},
+        {"timeline", nlohmann::json::array()},
+        {"bucketMs", bucketMs > 0 ? bucketMs : 60000},
+    };
+
+    {
+        sqlite3_stmt* stmt = nullptr;
+        const std::string sql =
+            "SELECT COUNT(*), COALESCE(AVG(confidence), 0), COALESCE(MIN(confidence), 0), "
+            "COALESCE(MAX(confidence), 0) FROM events" + where + ";";
+        if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            StmtGuard g{stmt};
+            bindEventParams(stmt, binds);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                out["total"] = sqlite3_column_int64(stmt, 0);
+                out["confidence"] = {
+                    {"avg", sqlite3_column_double(stmt, 1)},
+                    {"min", sqlite3_column_double(stmt, 2)},
+                    {"max", sqlite3_column_double(stmt, 3)},
+                };
+            }
+        }
+    }
+
+    auto runGroup = [&](const char* selectSql, const char* groupBySql, int cols,
+                        const std::function<nlohmann::json(sqlite3_stmt*)>& rowFn)
+        -> nlohmann::json {
+        nlohmann::json arr = nlohmann::json::array();
+        const std::string sql = std::string("SELECT ") + selectSql + " FROM events" + where +
+                                " GROUP BY " + groupBySql + " ORDER BY cnt DESC LIMIT 50;";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
+        StmtGuard g{stmt};
+        bindEventParams(stmt, binds);
+        (void)cols;
+        while (sqlite3_step(stmt) == SQLITE_ROW) arr.push_back(rowFn(stmt));
+        return arr;
+    };
+
+    out["byEventType"] = runGroup(
+        "event_type, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0)", "event_type", 3,
+        [](sqlite3_stmt* s) {
+            return nlohmann::json{{"eventType", colText(s, 0)},
+                                  {"count", sqlite3_column_int64(s, 1)},
+                                  {"avgConfidence", sqlite3_column_double(s, 2)}};
+        });
+    out["byCategory"] = runGroup(
+        "category, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0)", "category", 3,
+        [](sqlite3_stmt* s) {
+            return nlohmann::json{{"category", colText(s, 0)},
+                                  {"count", sqlite3_column_int64(s, 1)},
+                                  {"avgConfidence", sqlite3_column_double(s, 2)}};
+        });
+    out["bySeverity"] = runGroup(
+        "severity, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0)", "severity", 3,
+        [](sqlite3_stmt* s) {
+            return nlohmann::json{{"severity", colText(s, 0)},
+                                  {"count", sqlite3_column_int64(s, 1)},
+                                  {"avgConfidence", sqlite3_column_double(s, 2)}};
+        });
+    out["byKind"] = runGroup(
+        "kind, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0)", "kind", 3,
+        [](sqlite3_stmt* s) {
+            return nlohmann::json{{"kind", colText(s, 0)},
+                                  {"count", sqlite3_column_int64(s, 1)},
+                                  {"avgConfidence", sqlite3_column_double(s, 2)}};
+        });
+    out["bySource"] = runGroup(
+        "source_runtime, source_backend, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0)",
+        "source_runtime, source_backend", 4, [](sqlite3_stmt* s) {
+            return nlohmann::json{{"runtime", colText(s, 0)},
+                                  {"backend", colText(s, 1)},
+                                  {"count", sqlite3_column_int64(s, 2)},
+                                  {"avgConfidence", sqlite3_column_double(s, 3)}};
+        });
+    out["byNode"] = runGroup(
+        "node_id, operator_type, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0), "
+        "COALESCE(AVG(duration_us), 0)",
+        "node_id, operator_type", 5, [](sqlite3_stmt* s) {
+            return nlohmann::json{{"nodeId", colText(s, 0)},
+                                  {"operatorType", colText(s, 1)},
+                                  {"count", sqlite3_column_int64(s, 2)},
+                                  {"avgConfidence", sqlite3_column_double(s, 3)},
+                                  {"avgDurationUs", sqlite3_column_double(s, 4)}};
+        });
+    out["byLabel"] = runGroup(
+        "label, COUNT(*) AS cnt, COALESCE(AVG(confidence), 0)", "label", 3,
+        [](sqlite3_stmt* s) {
+            return nlohmann::json{{"label", colText(s, 0)},
+                                  {"count", sqlite3_column_int64(s, 1)},
+                                  {"avgConfidence", sqlite3_column_double(s, 2)}};
+        });
+
+    // Timeline buckets
+    {
+        const int64_t bucket = bucketMs > 0 ? bucketMs : 60000;
+        nlohmann::json arr = nlohmann::json::array();
+        const std::string sql =
+            "SELECT (created_at_ms / ?) * ? AS bucket_ms, COUNT(*) FROM events" + where +
+            " GROUP BY bucket_ms ORDER BY bucket_ms ASC LIMIT 1000;";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            StmtGuard g{stmt};
+            sqlite3_bind_int64(stmt, 1, bucket);
+            sqlite3_bind_int64(stmt, 2, bucket);
+            bindEventParams(stmt, binds, 3);
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                arr.push_back({{"bucketMs", sqlite3_column_int64(stmt, 0)},
+                               {"count", sqlite3_column_int64(stmt, 1)}});
+            }
+        }
+        out["timeline"] = std::move(arr);
+    }
+    return out;
+}
+
+bool MetadataStore::deleteEvent(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM events WHERE id=?;", -1, &stmt, nullptr) !=
+        SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, id);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
 }
 
 bool MetadataStore::updateEventFeedback(const std::string& id,
@@ -1598,6 +2045,235 @@ bool MetadataStore::updateEventFeedback(const std::string& id,
     bindText(stmt, 2, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
+}
+
+// ---- Event notification subscriptions & deliveries ----
+
+bool MetadataStore::insertEventSubscription(const nlohmann::json& sub) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "INSERT OR REPLACE INTO event_subscriptions (id, name, url, secret_cipher, enabled, "
+            "event_types_json, categories_json, min_severity, deployment_id, headers_json, "
+            "timeout_ms, max_attempts, created_at_ms, updated_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    const int64_t ts = nowMs();
+    const std::string secret = sub.value("secret", "");
+    bindText(stmt, 1, sub.value("id", "sub_" + framedag_auth::randomHex(6)));
+    bindText(stmt, 2, sub.value("name", "webhook"));
+    bindText(stmt, 3, sub.value("url", ""));
+    bindText(stmt, 4, secret.empty() ? "" : m_vault.encrypt(secret));
+    sqlite3_bind_int(stmt, 5, sub.value("enabled", true) ? 1 : 0);
+    bindText(stmt, 6, sub.contains("eventTypes") ? sub["eventTypes"].dump()
+                                                 : sub.value("eventTypesJson", "[]"));
+    bindText(stmt, 7, sub.contains("categories") ? sub["categories"].dump()
+                                                 : sub.value("categoriesJson", "[]"));
+    bindText(stmt, 8, sub.value("minSeverity", "info"));
+    bindText(stmt, 9, sub.value("deploymentId", ""));
+    bindText(stmt, 10, sub.contains("headers") ? sub["headers"].dump()
+                                               : sub.value("headersJson", "{}"));
+    sqlite3_bind_int(stmt, 11, std::max(100, sub.value("timeoutMs", 3000)));
+    sqlite3_bind_int(stmt, 12, std::max(1, sub.value("maxAttempts", 3)));
+    sqlite3_bind_int64(stmt, 13, sub.value<int64_t>("createdAtMs", ts));
+    sqlite3_bind_int64(stmt, 14, sub.value<int64_t>("updatedAtMs", ts));
+    return sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+std::optional<nlohmann::json> MetadataStore::findEventSubscription(const std::string& id,
+                                                                   bool includeSecret) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "SELECT id, name, url, secret_cipher, enabled, event_types_json, categories_json, "
+            "min_severity, deployment_id, headers_json, timeout_ms, max_attempts, created_at_ms, "
+            "updated_at_ms FROM event_subscriptions WHERE id=?;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
+    return subscriptionRowJson(stmt, includeSecret, m_vault);
+}
+
+nlohmann::json MetadataStore::listEventSubscriptions(bool includeSecret) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "SELECT id, name, url, secret_cipher, enabled, event_types_json, categories_json, "
+            "min_severity, deployment_id, headers_json, timeout_ms, max_attempts, created_at_ms, "
+            "updated_at_ms FROM event_subscriptions ORDER BY created_at_ms DESC;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return arr;
+    }
+    StmtGuard g{stmt};
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        arr.push_back(subscriptionRowJson(stmt, includeSecret, m_vault));
+    }
+    return arr;
+}
+
+bool MetadataStore::updateEventSubscription(const std::string& id, const nlohmann::json& patch) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::string sql = "UPDATE event_subscriptions SET updated_at_ms=?";
+    std::vector<EventBind> binds;
+    binds.push_back(intBind(nowMs()));
+    auto addText = [&](const char* col, const std::string& val) {
+        sql += ", ";
+        sql += col;
+        sql += "=?";
+        binds.push_back(textBind(val));
+    };
+    if (patch.contains("name") && patch["name"].is_string()) addText("name", patch["name"].get<std::string>());
+    if (patch.contains("url") && patch["url"].is_string()) addText("url", patch["url"].get<std::string>());
+    if (patch.contains("secret") && patch["secret"].is_string()) {
+        const std::string sec = patch["secret"].get<std::string>();
+        addText("secret_cipher", sec.empty() ? "" : m_vault.encrypt(sec));
+    }
+    if (patch.contains("enabled")) {
+        sql += ", enabled=?";
+        binds.push_back(intBind(patch["enabled"].is_boolean()
+                                    ? (patch["enabled"].get<bool>() ? 1 : 0)
+                                    : (patch["enabled"].is_number() ? (patch["enabled"].get<int64_t>() != 0 ? 1 : 0) : 1)));
+    }
+    if (patch.contains("eventTypes")) addText("event_types_json", patch["eventTypes"].dump());
+    if (patch.contains("categories")) addText("categories_json", patch["categories"].dump());
+    if (patch.contains("minSeverity") && patch["minSeverity"].is_string()) {
+        addText("min_severity", patch["minSeverity"].get<std::string>());
+    }
+    if (patch.contains("deploymentId") && patch["deploymentId"].is_string()) {
+        addText("deployment_id", patch["deploymentId"].get<std::string>());
+    }
+    if (patch.contains("headers") && patch["headers"].is_object()) {
+        addText("headers_json", patch["headers"].dump());
+    }
+    if (patch.contains("timeoutMs") && patch["timeoutMs"].is_number_integer()) {
+        sql += ", timeout_ms=?";
+        binds.push_back(intBind(std::max(100, patch["timeoutMs"].get<int>())));
+    }
+    if (patch.contains("maxAttempts") && patch["maxAttempts"].is_number_integer()) {
+        sql += ", max_attempts=?";
+        binds.push_back(intBind(std::max(1, patch["maxAttempts"].get<int>())));
+    }
+    sql += " WHERE id=?;";
+    binds.push_back(textBind(id));
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
+    StmtGuard g{stmt};
+    bindEventParams(stmt, binds);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
+}
+
+bool MetadataStore::deleteEventSubscription(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM event_subscriptions WHERE id=?;", -1, &stmt,
+                           nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, id);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
+}
+
+bool MetadataStore::insertEventDelivery(const nlohmann::json& d) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "INSERT OR REPLACE INTO event_deliveries (id, event_id, endpoint_id, event_type, "
+            "status, attempts, http_status, response_body, error, created_at_ms, delivered_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, d.value("id", "dl_" + framedag_auth::randomHex(6)));
+    bindText(stmt, 2, d.value("eventId", ""));
+    bindText(stmt, 3, d.value("endpointId", ""));
+    bindText(stmt, 4, d.value("eventType", ""));
+    bindText(stmt, 5, d.value("status", "pending"));
+    sqlite3_bind_int(stmt, 6, d.value("attempts", 0));
+    sqlite3_bind_int(stmt, 7, d.value("httpStatus", 0));
+    bindText(stmt, 8, d.value("responseBody", ""));
+    bindText(stmt, 9, d.value("error", ""));
+    sqlite3_bind_int64(stmt, 10, d.value<int64_t>("createdAtMs", nowMs()));
+    sqlite3_bind_int64(stmt, 11, d.value<int64_t>("deliveredAtMs", 0));
+    return sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+bool MetadataStore::updateEventDelivery(const std::string& id,
+                                        const std::string& status,
+                                        int attempts,
+                                        int httpStatus,
+                                        const std::string& responseBody,
+                                        const std::string& error,
+                                        int64_t deliveredAtMs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "UPDATE event_deliveries SET status=?, attempts=?, http_status=?, response_body=?, "
+            "error=?, delivered_at_ms=? WHERE id=?;",
+            -1, &stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    StmtGuard g{stmt};
+    bindText(stmt, 1, status);
+    sqlite3_bind_int(stmt, 2, attempts);
+    sqlite3_bind_int(stmt, 3, httpStatus);
+    bindText(stmt, 4, responseBody);
+    bindText(stmt, 5, error);
+    sqlite3_bind_int64(stmt, 6, deliveredAtMs);
+    bindText(stmt, 7, id);
+    sqlite3_step(stmt);
+    return sqlite3_changes(m_db) > 0;
+}
+
+nlohmann::json MetadataStore::listEventDeliveries(const std::string& eventId,
+                                                  const std::string& endpointId,
+                                                  int limit) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    std::string sql =
+        "SELECT id, event_id, endpoint_id, event_type, status, attempts, http_status, "
+        "response_body, error, created_at_ms, delivered_at_ms FROM event_deliveries WHERE 1=1";
+    if (!eventId.empty()) sql += " AND event_id=?";
+    if (!endpointId.empty()) sql += " AND endpoint_id=?";
+    sql += " ORDER BY created_at_ms DESC LIMIT ?;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
+    StmtGuard g{stmt};
+    int idx = 1;
+    if (!eventId.empty()) bindText(stmt, idx++, eventId);
+    if (!endpointId.empty()) bindText(stmt, idx++, endpointId);
+    sqlite3_bind_int(stmt, idx, std::clamp(limit, 1, 1000));
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        arr.push_back({
+            {"id", colText(stmt, 0)},
+            {"eventId", colText(stmt, 1)},
+            {"endpointId", colText(stmt, 2)},
+            {"eventType", colText(stmt, 3)},
+            {"status", colText(stmt, 4)},
+            {"attempts", sqlite3_column_int(stmt, 5)},
+            {"httpStatus", sqlite3_column_int(stmt, 6)},
+            {"responseBody", colText(stmt, 7)},
+            {"error", colText(stmt, 8)},
+            {"createdAtMs", sqlite3_column_int64(stmt, 9)},
+            {"deliveredAtMs", sqlite3_column_int64(stmt, 10)},
+        });
+    }
+    return arr;
 }
 
 bool MetadataStore::insertHardExample(const nlohmann::json& ex) {
@@ -2239,6 +2915,8 @@ nlohmann::json MetadataStore::getStats() {
         {"activeDeployments", count("SELECT COUNT(*) FROM deployments WHERE status='running';")},
         {"workers", count("SELECT COUNT(*) FROM workers;")},
         {"events", count("SELECT COUNT(*) FROM events;")},
+        {"eventSubscriptions", count("SELECT COUNT(*) FROM event_subscriptions;")},
+        {"eventDeliveries", count("SELECT COUNT(*) FROM event_deliveries;")},
         {"hardExamples", count("SELECT COUNT(*) FROM hard_examples;")},
         {"apiKeys", count("SELECT COUNT(*) FROM api_keys WHERE revoked=0;")},
     };

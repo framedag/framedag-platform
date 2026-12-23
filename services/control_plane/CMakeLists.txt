@@ -14,6 +14,7 @@ add_library(framedag_control_plane_lib STATIC
   MetadataStore.cpp
   PolicyEngine.cpp
   Gb28181SipServer.cpp
+  EventNotifier.cpp
   ControlPlaneServer.cpp
 )
 

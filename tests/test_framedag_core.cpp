@@ -22,6 +22,7 @@
 
 #include "Crypto.h"
 #include "DagSpec.h"
+#include "Event.h"
 #include "FramePacket.h"
 #include "ImageBuffer.h"
 #include "JwksClient.h"
@@ -641,4 +642,76 @@ TEST(FrameDAGAuthJwtEdgeTest, RsaAndEcJwksRoundTrip) {
     EXPECT_FALSE(framedag_auth::verifyJwtWithJwk(rsaToken, badRsaJwk, opts, out, err));
     nlohmann::json badEcJwk = {{"kty", "EC"}, {"crv", "P-256"}, {"x", "!!!"}, {"y", "!!!"}};
     EXPECT_FALSE(framedag_auth::verifyJwtWithJwk(ecToken, badEcJwk, opts, out, err));
+}
+
+TEST(EventEnvelopeTest, NormalizesLegacyAndCanonicalInferenceEvents) {
+    // Legacy alert-style event from rule.polygon_zone.
+    nlohmann::json legacy = {
+        {"kind", "zone_intrusion"},
+        {"severity", "warn"},
+        {"label", "person"},
+        {"confidence", 0.91},
+        {"payload", {{"zone", "gate"}, {"track_id", 7}}},
+    };
+    framedag_core::EventSource src;
+    src.runtime = "rule";
+    src.backend = "cpp";
+    src.operatorType = "rule.polygon_zone";
+    src.nodeId = "zone";
+    auto env = framedag_core::normalizeEventJson(legacy, src);
+    EXPECT_EQ(env.eventType, "rule.zone_intrusion");
+    EXPECT_EQ(env.category, "rule");
+    EXPECT_EQ(env.kind, "zone_intrusion");
+    EXPECT_EQ(env.severity, "warning");
+    EXPECT_EQ(env.label, "person");
+    EXPECT_DOUBLE_EQ(env.confidence, 0.91);
+    EXPECT_EQ(env.source.runtime, "rule");
+    EXPECT_EQ(env.source.nodeId, "zone");
+    EXPECT_EQ(env.payload.value("zone", ""), "gate");
+
+    // Canonical Python/ONNX event with artifacts and explicit source.
+    nlohmann::json canonical = {
+        {"schemaVersion", "1.0"},
+        {"eventType", "inference.segmentation"},
+        {"category", "inference"},
+        {"severity", "info"},
+        {"label", "widget"},
+        {"subject", "widget"},
+        {"confidence", 0.97},
+        {"objectCount", 1},
+        {"value", 12345.0},
+        {"unit", "px"},
+        {"tags", {"segmentation", "sam"}},
+        {"source", {{"runtime", "onnxruntime"}, {"backend", "CPUExecutionProvider"},
+                    {"operatorType", "sam_segment_py"}}},
+        {"artifacts", {{{"kind", "mask"}, {"path", "/tmp/mask.png"}, {"mimeType", "image/png"}}}},
+        {"payload", {{"bbox", {1, 2, 3, 4}}, {"area", 12345}}},
+    };
+    auto cenv = framedag_core::normalizeEventJson(canonical, src, "inference");
+    EXPECT_EQ(cenv.eventType, "inference.segmentation");
+    EXPECT_EQ(cenv.category, "inference");
+    EXPECT_EQ(cenv.source.runtime, "onnxruntime");
+    EXPECT_EQ(cenv.source.backend, "CPUExecutionProvider");
+    EXPECT_EQ(cenv.source.nodeId, "zone");
+    EXPECT_EQ(cenv.source.operatorType, "sam_segment_py");
+    ASSERT_EQ(cenv.artifacts.size(), 1u);
+    EXPECT_EQ(cenv.artifacts[0].kind, "mask");
+    EXPECT_EQ(cenv.artifacts[0].path, "/tmp/mask.png");
+    EXPECT_EQ(cenv.tags.size(), 2u);
+    EXPECT_TRUE(cenv.hasValue);
+
+    // Severity/category/type helpers.
+    EXPECT_EQ(framedag_core::normalizeEventSeverity("high"), "critical");
+    EXPECT_EQ(framedag_core::normalizeEventSeverity("debug"), "info");
+    EXPECT_EQ(framedag_core::severityRank("critical"), 3);
+    EXPECT_EQ(framedag_core::inferEventCategory("quality.judgement"), "quality");
+    EXPECT_EQ(framedag_core::canonicalEventTypeFromKind("ng_judgement"), "quality.judgement");
+
+    auto made = framedag_core::makeEventJson("inference.detection", "defect", 0.8, src,
+                                             {{"count", 2}}, "warning", 2, "defect");
+    auto round = framedag_core::EventEnvelope::fromJson(made);
+    EXPECT_EQ(round.eventType, "inference.detection");
+    EXPECT_EQ(round.severity, "warning");
+    EXPECT_EQ(round.objectCount, 2);
+    EXPECT_EQ(round.groupKey, "zone:inference.detection:defect");
 }

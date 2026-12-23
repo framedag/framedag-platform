@@ -22,7 +22,7 @@ framedag-platform/
 │   ├── framedag_infer/         # 公共推理预处理/后处理（Letterbox、YOLO/NMS、分类、后端选项）
 │   ├── framedag_ort/           # ONNX Runtime Execution Provider 配置与 CPU 回退
 │   ├── framedag_auth/          # Ed25519 JWT, scrypt, framedag_sk_ API Key, OIDC/JWKS, CredentialVault (AES-256-GCM)
-│   └── framedag_core/          # ImageBuffer, FramePacket, DagSpec (Kahn 拓扑排序), PluginLoader, ZipWriter
+│   └── framedag_core/          # ImageBuffer, FramePacket, Event v1, DagSpec (Kahn 拓扑排序), PluginLoader, ZipWriter
 ├── plugins/
 │   ├── builtin_cv/             # cv.preprocess, cv.threshold_contour, cv.geometry_measure
 │   ├── builtin_ort/            # ort.yolo_detect, ort.classifier (ONNX Runtime + EP 选择/回退)
@@ -58,7 +58,7 @@ ctest --test-dir build --output-on-failure --verbose --timeout 60
 
 包含 11 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据与 SAM/VGGT 基础模型算子）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
-- `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）与 `BenchmarkModel`
+- `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）、Event v1 派生/来源归因/`event_policy` 开关与 `BenchmarkModel`
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
 - `stream_hub_and_ffmpeg`：FFmpeg 探测、`StreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
 - `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
@@ -66,7 +66,7 @@ ctest --test-dir build --output-on-failure --verbose --timeout 60
 - `device_discovery_and_vault`：`CredentialVault` AES-256-GCM 静态加解密与篡改拒绝 / 回环多协议扫描（SADP / ONVIF WS-Discovery / DHIP / CIDR）与指纹去重
 - `onvif_and_isapi_clients`：Mock 海康 ISAPI HTTP MD5 Digest 与 ONVIF SOAP `WS-UsernameToken` SHA-1 Digest（含探测、通道/Profile、PTZ 与校时/重启）
 - `gb28181_native_sip_and_ps`：内置 `Gb28181SipServer` 全链路（`REGISTER` 401 MD5 Digest / `Catalog` / `DeviceControl` PTZ / `INVITE` / `Gb28181StreamIn` RTP MPEG-PS H.264 解复用与解码 / `BYE`）
-- `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / YOLO & COCO ZIP 导出
+- `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / 统一事件检索统计与 NDJSON 导出 / WebSocket 事件流 / HMAC Webhook 投递 / YOLO & COCO ZIP 导出
 
 ### 3. 启动服务与 Studio
 
@@ -99,6 +99,19 @@ FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，
 
 详细配置、算子配置示例、构建选项与缓存策略见 [`docs/INFERENCE_BACKENDS.md`](docs/INFERENCE_BACKENDS.md)。
 
+## 统一事件模型 (Event v1)
+
+FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等推理输出，
+以及 OpenCV/规则等检测算法输出统一为 **Event v1** 事件：
+
+- **结构化 Envelope**：`schemaVersion / eventType / category / severity / source{runtime,backend,precision,operatorType,nodeId,modelId} / frameId / groupKey / tags / artifacts / payload / notify`。
+- **自动事件提取**：节点新增 `detections` / `classifications` / `segmentations` / `reconstruction` / `measurements` / `judgement` / `ocr` 自动转为规范事件；支持 `event_policy` 阈值、类型过滤、节流与 `emit_events` 开关。
+- **持久化与查询分析**：SQLite `events` 扩展结构化列与索引；`GET /v1/events` 支持多条件过滤/分页，`GET /v1/events/stats` 提供置信度、分类、来源、节点分布与时间趋势，`GET /v1/events/export` 导出 NDJSON。
+- **实时与外部通知**：`WS /v1/ws/events` 实时推送；Webhook 订阅支持类型通配符、级别过滤、HMAC-SHA256 签名、失败重试与投递历史。
+- **Studio 集成**：事件中心支持筛选、统计分析、Webhook 订阅管理与难例闭环，历史/实时叠加帧均携带事件。
+
+详细事件定义、策略配置、API、Webhook 签名与验证说明见 [`docs/EVENTS.md`](docs/EVENTS.md)。
+
 ## 关键特性
 
 - **多协议设备管理与局域网发现**：
@@ -119,6 +132,7 @@ FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，
 - **双执行模式**：`realtime_stream`（`drop_oldest` 有界队列保低延迟）与 `strict_deterministic`（`block_and_preserve` 无丢帧保质检完整性）。
 - **单帧步进调试**：Studio 中一键执行 `DebugSingleFrame`，查看每个节点的耗时、预览图与标注 JSON。
 - **在线热更新**：在监控页鼠标绘制 ROI 多边形，通过 `PATCH /v1/deployments/:id/nodes/:nodeId` 不断流生效。
+- **统一事件与通知**：推理框架/检测算法输出自动生成结构化 Event v1（事件类型/来源/节点/帧/置信度/Artifacts），控制面 SQLite 落库并提供多条件检索、统计分析、NDJSON 导出、`WS /v1/ws/events` 实时推送与带 HMAC 签名的 Webhook 订阅通知。
 - **难例数据闭环**：支持置信度区间自动回流（`sink.hard_example`）与告警人工标注（确认/误报/加难例），一键导出标准 **YOLO** / **COCO** ZIP 包。
 - **安全认证**：访问令牌仅驻留内存，Refresh Token 经 `HttpOnly` Cookie 轮换与家族吊销；服务间调用使用 `framedag_sk_<id>.<secret>` 前缀化 Scoped API Key。
 

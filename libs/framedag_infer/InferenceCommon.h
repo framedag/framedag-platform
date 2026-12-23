@@ -54,6 +54,18 @@ void appendTop1Classification(nlohmann::json& ann,
                               size_t total,
                               const std::vector<std::string>& labels);
 
+// Records structured inference provenance (runtime/backend/precision/operator/
+// model/task) in annotations["inference_runs"] so the engine can build
+// canonical Event v1 envelopes with accurate source attribution.
+void appendInferenceRun(nlohmann::json& ann,
+                        const std::string& operatorType,
+                        const std::string& runtime,
+                        const std::string& backend,
+                        const std::string& precision,
+                        const std::string& task,
+                        const std::string& modelId = "",
+                        const std::string& modelPath = "");
+
 } // namespace framedag_infer
 
 #endif // FRAMEDAG_INFER_COMMON_H_

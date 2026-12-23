@@ -383,6 +383,17 @@ int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
             json outAnn = resp.contains("annotations") ? resp["annotations"] : ann;
             outAnn["python_sandbox_pid"] = st->childPid;
             outAnn["python_sandbox_restarts"] = st->restartCount;
+            if (!outAnn.contains("inference_runs") || !outAnn["inference_runs"].is_array()) {
+                outAnn["inference_runs"] = json::array();
+            }
+            const std::string device = st->opConfig.value("device", "cpu");
+            outAnn["inference_runs"].push_back(json{
+                {"operatorType", st->opName},
+                {"runtime", "python"},
+                {"backend", device.empty() ? "python_sandbox" : device},
+                {"precision", st->opConfig.value("dtype", "auto")},
+                {"task", "python_operator"},
+            });
             ctx->out_annotations_json = dupCString(outAnn.dump());
             ctx->release_output = releaseOutput;
             return 0;

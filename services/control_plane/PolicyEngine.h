@@ -52,7 +52,8 @@ public:
                                            double confidence,
                                            const nlohmann::json& deployments,
                                            const nlohmann::json& policiesById,
-                                           int64_t nowMs);
+                                           int64_t nowMs,
+                                           const std::string& eventType = "");
 
     PolicyEvalResult evaluate(const std::string& deploymentId,
                               const nlohmann::json& policy,

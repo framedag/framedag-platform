@@ -6,6 +6,7 @@ find_package(Threads REQUIRED)
 add_library(framedag_core STATIC
   ImageBuffer.cpp
   FramePacket.cpp
+  Event.cpp
   DagSpec.cpp
   PluginLoader.cpp
   ZipWriter.cpp

@@ -31,6 +31,8 @@ struct DagSpec {
     std::string name;
     std::string executionMode = "realtime_stream"; // realtime_stream | strict_deterministic
     int queueCapacity = 4;
+    std::string version;
+    nlohmann::json eventPolicy = nlohmann::json::object();
     std::vector<DagNodeSpec> nodes;
     std::vector<DagEdgeSpec> edges;
 

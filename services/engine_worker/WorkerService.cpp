@@ -179,6 +179,7 @@ bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
     m_streamHub.setStatusCallback([this](const StreamStatusUpdate& st) {
         reportStreamStatusAsync(st);
     });
+    m_eventThread = std::thread([this] { eventSenderLoop(); });
     return true;
 }
 
@@ -307,12 +308,39 @@ void WorkerService::startHeartbeatLoop(uint16_t boundPort)
 void WorkerService::reportEventAsync(const framedag::common::FrameDAGEvent& ev)
 {
     if (!m_ctrlStub) return;
-    std::lock_guard<std::mutex> lock(m_ctrlMutex);
-    if (!m_ctrlStub) return;
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    framedag::common::StatusReply rep;
-    m_ctrlStub->ReportEvent(&ctx, ev, &rep);
+    {
+        std::lock_guard<std::mutex> lock(m_eventMutex);
+        constexpr size_t kMaxQueuedEvents = 4096;
+        while (m_eventQueue.size() >= kMaxQueuedEvents) {
+            m_eventQueue.pop_front();
+        }
+        m_eventQueue.push_back(ev);
+    }
+    m_eventCv.notify_one();
+}
+
+void WorkerService::eventSenderLoop()
+{
+    while (true) {
+        framedag::common::FrameDAGEvent ev;
+        {
+            std::unique_lock<std::mutex> lock(m_eventMutex);
+            m_eventCv.wait(lock, [this] {
+                return !m_running.load(std::memory_order_acquire) || !m_eventQueue.empty();
+            });
+            if (!m_running.load(std::memory_order_acquire)) break;
+            if (m_eventQueue.empty()) continue;
+            ev = std::move(m_eventQueue.front());
+            m_eventQueue.pop_front();
+        }
+        if (!m_ctrlStub) continue;
+        std::lock_guard<std::mutex> lock(m_ctrlMutex);
+        if (!m_ctrlStub) continue;
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        framedag::common::StatusReply rep;
+        m_ctrlStub->ReportEvent(&ctx, ev, &rep);
+    }
 }
 
 void WorkerService::reportStreamStatusAsync(const StreamStatusUpdate& st)
@@ -344,6 +372,10 @@ void WorkerService::shutdown()
     }
     if (m_hbThread.joinable()) {
         m_hbThread.join();
+    }
+    m_eventCv.notify_all();
+    if (m_eventThread.joinable()) {
+        m_eventThread.join();
     }
     {
         std::lock_guard<std::mutex> lock(m_deployMutex);
@@ -651,6 +683,9 @@ grpc::Status WorkerService::StreamOverlay(
             out.set_activation_state(snap.activationState);
             out.set_activation_reason(snap.activationReason);
             out.set_alert_enabled(snap.alertEnabled);
+            for (const auto& ev : snap.events) {
+                *out.add_events() = ev;
+            }
             if (!writer->Write(out)) break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(60));

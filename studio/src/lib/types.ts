@@ -199,9 +199,21 @@ export interface FrameAnnotations {
   measurements?: MeasurementAnn[]
   classifications?: Array<{ label: string; score: number }>
   zones?: ZoneAnn[]
-  events?: Array<{ kind: string; severity?: string; label?: string; confidence?: number }>
+  events?: Array<{
+    kind?: string
+    eventType?: string
+    category?: string
+    severity?: string
+    label?: string
+    confidence?: number
+    [key: string]: unknown
+  }>
   judgement?: { ok?: boolean; pass?: boolean; reason?: string }
   hard_example?: boolean
+  segmentations?: Array<Record<string, unknown>>
+  reconstruction?: Record<string, unknown>
+  reconstruction_pending?: Record<string, unknown>
+  inference_runs?: Array<Record<string, unknown>>
 }
 
 export interface NodeDebugOutput {
@@ -219,6 +231,7 @@ export interface DebugFrameResponse {
   imageWidth: number
   imageHeight: number
   nodes: NodeDebugOutput[]
+  events?: FrameDAGEventInfo[]
   finalAnnotations: FrameAnnotations
 }
 
@@ -236,6 +249,7 @@ export interface OverlayFrameMessage {
   activationState?: string
   activationReason?: string
   alertEnabled?: boolean
+  events?: FrameDAGEventInfo[]
 }
 
 export interface StreamPreviewMessage {
@@ -362,22 +376,150 @@ export interface TriggerLogEntry {
   timestampMs: number
 }
 
+export interface EventArtifactInfo {
+  kind: string
+  path: string
+  mimeType?: string
+  sizeBytes?: number
+  sha256?: string
+  metadata?: Record<string, unknown>
+}
+
+export interface FrameDAGEventSource {
+  runtime?: string
+  backend?: string
+  precision?: string
+  operatorType?: string
+  nodeId?: string
+  modelId?: string
+  plugin?: string
+}
+
 export interface FrameDAGEventInfo {
   id: string
+  schemaVersion?: string
   deploymentId: string
   pipelineId: string
+  pipelineVersion?: string
   workerId: string
   kind: string
+  eventType?: string
+  category?: string
   severity: string
   label: string
+  subject?: string
   confidence: number
+  objectCount?: number
+  value?: number
+  unit?: string
+  groupKey?: string
+  frameId?: number
+  streamId?: string
+  nodeId?: string
+  traceId?: string
+  durationUs?: number
+  modelId?: string
+  sourceRuntime?: string
+  sourceBackend?: string
+  sourcePrecision?: string
+  operatorType?: string
+  source?: FrameDAGEventSource
+  tags?: string[]
+  artifacts?: EventArtifactInfo[]
+  hasArtifacts?: boolean
+  notify?: boolean
   payload: Record<string, unknown>
+  snapshotUrl?: string
   hasSnapshot: boolean
   imageWidth: number
   imageHeight: number
   isHardExample: boolean
   feedback: string
   timestampMs: number
+}
+
+export interface EventFilters {
+  deploymentId?: string
+  pipelineId?: string
+  kind?: string
+  eventType?: string
+  category?: string
+  severity?: string
+  sourceRuntime?: string
+  sourceBackend?: string
+  operatorType?: string
+  nodeId?: string
+  streamId?: string
+  label?: string
+  groupKey?: string
+  search?: string
+  minConfidence?: number
+  maxConfidence?: number
+  fromMs?: number
+  toMs?: number
+  limit?: number
+  offset?: number
+  order?: 'asc' | 'desc'
+}
+
+export interface EventStatsGroupRow {
+  count: number
+  avgConfidence?: number
+  eventType?: string
+  category?: string
+  severity?: string
+  kind?: string
+  runtime?: string
+  backend?: string
+  nodeId?: string
+  operatorType?: string
+  avgDurationUs?: number
+  label?: string
+}
+
+export interface EventStats {
+  total: number
+  confidence: { avg: number; min: number; max: number }
+  byEventType: EventStatsGroupRow[]
+  byCategory: EventStatsGroupRow[]
+  bySeverity: EventStatsGroupRow[]
+  byKind: EventStatsGroupRow[]
+  bySource: EventStatsGroupRow[]
+  byNode: EventStatsGroupRow[]
+  byLabel: EventStatsGroupRow[]
+  timeline: Array<{ bucketMs: number; count: number }>
+  bucketMs: number
+}
+
+export interface EventSubscriptionInfo {
+  id: string
+  name: string
+  url: string
+  hasSecret: boolean
+  enabled: boolean
+  eventTypes: string[]
+  categories: string[]
+  minSeverity: string
+  deploymentId: string
+  headers: Record<string, string>
+  timeoutMs: number
+  maxAttempts: number
+  createdAtMs: number
+  updatedAtMs: number
+}
+
+export interface EventDeliveryInfo {
+  id: string
+  eventId: string
+  endpointId: string
+  eventType: string
+  status: string
+  attempts: number
+  httpStatus: number
+  responseBody: string
+  error: string
+  createdAtMs: number
+  deliveredAtMs: number
 }
 
 export interface HardExampleInfo {

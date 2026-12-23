@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
-from framedag_sandbox.sdk import operator
+from framedag_sandbox.sdk import emit_event, operator
 
 _STATE: Dict[str, Dict[str, Any]] = {}
 _MODEL_CACHE: Dict[str, Any] = {}
@@ -353,8 +353,54 @@ def vggt_reconstruct_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
     state["frames"] = state["frames"][num_frames:]
     state["frame_ids"] = state["frame_ids"][num_frames:]
     try:
-        annotations["reconstruction"] = _reconstruct(frames, frame_ids, config)
+        recon = _reconstruct(frames, frame_ids, config)
+        annotations["reconstruction"] = recon
         annotations.pop("reconstruction_pending", None)
+        pc = recon.get("point_cloud", {}) or {}
+        artifacts = []
+        if pc.get("path"):
+            artifacts.append(
+                {
+                    "kind": "point_cloud",
+                    "path": pc["path"],
+                    "mimeType": "application/x-ply",
+                    "metadata": {"sampled_points": pc.get("sampled_points", 0)},
+                }
+            )
+        emit_event(
+            annotations,
+            "inference.reconstruction",
+            label="3d_reconstruction",
+            subject="multi_view_reconstruction",
+            confidence=1.0,
+            severity="info",
+            object_count=int(recon.get("frame_count", 0)),
+            value=float(pc.get("sampled_points", 0)),
+            unit="points",
+            tags=["reconstruction", "3d", "multi_view", "vggt"],
+            source={
+                "runtime": "python",
+                "backend": recon.get("device", "cpu"),
+                "precision": recon.get("dtype", ""),
+                "operatorType": "vggt_reconstruct_py",
+                "modelId": recon.get("model", ""),
+            },
+            group_key=f"vggt:{frame_ids[0]}:{frame_ids[-1]}",
+            payload={
+                "model": recon.get("model", ""),
+                "frame_count": recon.get("frame_count", 0),
+                "frame_ids": recon.get("frame_ids", []),
+                "input_size": recon.get("input_size", []),
+                "extrinsics": recon.get("extrinsics"),
+                "intrinsics": recon.get("intrinsics"),
+                "depth_stats": recon.get("depth_stats", []),
+                "point_cloud": pc,
+                "device": recon.get("device", ""),
+                "dtype": recon.get("dtype", ""),
+                "elapsed_ms": recon.get("elapsed_ms", 0),
+            },
+            artifacts=artifacts,
+        )
         return annotations
     except Exception:
         state["frames"].clear()

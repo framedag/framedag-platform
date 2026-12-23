@@ -170,3 +170,12 @@ Measured results:
 - `vggt_reconstruct_py` on two 518×518 views (VGGT-1B, CUDA bf16 autocast):
   ~6.6 s inference + ~1.2 s model load, 2 camera extrinsics/intrinsics,
   depth stats and a valid PLY point cloud with sampled points.
+
+## 事件输出
+
+SAM / VGGT 算子同时通过 Python SDK `emit_event` 输出规范 Event v1 事件：
+
+- `sam_segment_py` → `inference.segmentation`（bbox/area/score、`mask_path` 作为 `mask` artifact）
+- `vggt_reconstruct_py` → `inference.reconstruction`（相机内外参/深度统计、PLY 点云作为 `point_cloud` artifact）
+
+事件由 `DagExecutor` 归一化并附带节点/运行时来源信息后上报控制面，可查询、分析、WebSocket/Webhook 通知，详见 [`EVENTS.md`](EVENTS.md)。

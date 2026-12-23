@@ -126,6 +126,22 @@ TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
     ASSERT_FALSE(maskPath.empty());
     EXPECT_TRUE(std::filesystem::exists(maskPath));
     EXPECT_GT(std::filesystem::file_size(maskPath, ec), 100u);
+
+    // Python operator also emits a canonical Event v1 segmentation event.
+    ASSERT_TRUE(ann.contains("events"));
+    ASSERT_FALSE(ann["events"].empty());
+    const auto& sev = ann["events"][0];
+    EXPECT_EQ(sev.value("eventType", ""), "inference.segmentation");
+    EXPECT_EQ(sev.value("category", ""), "inference");
+    EXPECT_EQ(sev.value("label", ""), "cyan_widget");
+    EXPECT_EQ(sev.value("source", nlohmann::json::object()).value("operatorType", ""),
+              "sam_segment_py");
+    EXPECT_EQ(sev.value("source", nlohmann::json::object()).value("runtime", ""),
+              "onnxruntime");
+    ASSERT_TRUE(sev.contains("artifacts"));
+    ASSERT_FALSE(sev["artifacts"].empty());
+    EXPECT_EQ(sev["artifacts"][0].value("kind", ""), "mask");
+    EXPECT_EQ(sev["artifacts"][0].value("path", ""), maskPath);
     op->destroy(handle);
 }
 
@@ -203,5 +219,25 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
     ASSERT_FALSE(plyPath.empty());
     EXPECT_TRUE(std::filesystem::exists(plyPath));
     EXPECT_GT(std::filesystem::file_size(plyPath, ec), 1000u);
+
+    // VGGT emits a canonical Event v1 reconstruction event with PLY artifact.
+    ASSERT_TRUE(finalAnn.contains("events"));
+    bool sawReconEvent = false;
+    for (const auto& ev : finalAnn["events"]) {
+        if (!ev.is_object() || ev.value("eventType", "") != "inference.reconstruction") {
+            continue;
+        }
+        sawReconEvent = true;
+        EXPECT_EQ(ev.value("category", ""), "inference");
+        EXPECT_EQ(ev.value("objectCount", 0), 2);
+        EXPECT_EQ(ev.value("source", nlohmann::json::object()).value("operatorType", ""),
+                  "vggt_reconstruct_py");
+        EXPECT_EQ(ev.value("source", nlohmann::json::object()).value("runtime", ""), "python");
+        ASSERT_TRUE(ev.contains("artifacts"));
+        ASSERT_FALSE(ev["artifacts"].empty());
+        EXPECT_EQ(ev["artifacts"][0].value("kind", ""), "point_cloud");
+        EXPECT_EQ(ev["artifacts"][0].value("path", ""), plyPath);
+    }
+    EXPECT_TRUE(sawReconEvent);
     op->destroy(handle);
 }

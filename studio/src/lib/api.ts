@@ -23,6 +23,10 @@ import type {
   StreamProbeResult,
   TriggerLogEntry,
   FrameDAGEventInfo,
+  EventFilters,
+  EventStats,
+  EventSubscriptionInfo,
+  EventDeliveryInfo,
   WorkerInfo,
 } from './types'
 
@@ -411,9 +415,98 @@ export async function fetchTriggerHistory(limit = 50): Promise<TriggerLogEntry[]
   return d.triggers
 }
 
-export async function fetchEvents(limit = 100): Promise<FrameDAGEventInfo[]> {
-  const d = await requestJson<{ events: FrameDAGEventInfo[] }>(`/v1/events?limit=${limit}`)
+function buildEventQuery(params: EventFilters): string {
+  const sp = new URLSearchParams()
+  Object.entries(params).forEach(([k, v]) => {
+    if (v === undefined || v === null || v === '') return
+    sp.set(k, String(v))
+  })
+  return sp.toString()
+}
+
+export async function fetchEventsPage(
+  filters: EventFilters = {},
+): Promise<{ events: FrameDAGEventInfo[]; total: number; count: number }> {
+  const q = buildEventQuery(filters)
+  const d = await requestJson<{ events: FrameDAGEventInfo[]; total?: number; count?: number }>(
+    `/v1/events${q ? `?${q}` : ''}`,
+  )
+  return { events: d.events, total: d.total ?? d.events.length, count: d.count ?? d.events.length }
+}
+
+export async function fetchEvents(limit = 100, filters: EventFilters = {}): Promise<FrameDAGEventInfo[]> {
+  const d = await fetchEventsPage({ ...filters, limit: filters.limit ?? limit })
   return d.events
+}
+
+export async function fetchEventDetail(id: string): Promise<FrameDAGEventInfo> {
+  return requestJson<FrameDAGEventInfo>(`/v1/events/${encodeURIComponent(id)}`)
+}
+
+export async function fetchEventStats(filters: EventFilters = {}): Promise<EventStats> {
+  const q = buildEventQuery(filters)
+  return requestJson<EventStats>(`/v1/events/stats${q ? `?${q}` : ''}`)
+}
+
+export async function fetchEventSubscriptions(): Promise<EventSubscriptionInfo[]> {
+  const d = await requestJson<{ subscriptions: EventSubscriptionInfo[] }>('/v1/events/subscriptions')
+  return d.subscriptions
+}
+
+export async function createEventSubscription(payload: {
+  name: string
+  url: string
+  secret?: string
+  enabled?: boolean
+  eventTypes?: string[]
+  categories?: string[]
+  minSeverity?: string
+  deploymentId?: string
+  headers?: Record<string, string>
+  timeoutMs?: number
+  maxAttempts?: number
+}): Promise<EventSubscriptionInfo> {
+  return requestJson<EventSubscriptionInfo>('/v1/events/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateEventSubscription(
+  id: string,
+  patch: Partial<EventSubscriptionInfo> & { secret?: string },
+): Promise<EventSubscriptionInfo> {
+  return requestJson<EventSubscriptionInfo>(`/v1/events/subscriptions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  })
+}
+
+export async function deleteEventSubscription(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/v1/events/subscriptions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function testEventSubscription(
+  id: string,
+): Promise<{ ok: boolean; httpStatus: number; responseBody: string; error: string }> {
+  return requestJson(`/v1/events/subscriptions/${encodeURIComponent(id)}/test`, {
+    method: 'POST',
+    body: '{}',
+  })
+}
+
+export async function fetchEventDeliveries(params: {
+  eventId?: string
+  endpointId?: string
+  limit?: number
+} = {}): Promise<EventDeliveryInfo[]> {
+  const q = buildEventQuery(params)
+  const d = await requestJson<{ deliveries: EventDeliveryInfo[] }>(
+    `/v1/events/deliveries${q ? `?${q}` : ''}`,
+  )
+  return d.deliveries
 }
 
 export async function fetchAuthedBlobUrl(path: string): Promise<string> {

@@ -55,12 +55,25 @@ message NodeDebugOutput {
   string error = 6;
 }
 
+message EventArtifact {
+  string kind = 1;          // snapshot | mask | point_cloud | overlay | json | ...
+  string path = 2;          // local path or URI
+  string mime_type = 3;
+  int64 size_bytes = 4;
+  string sha256 = 5;
+  string metadata_json = 6;
+}
+
+// Canonical FrameDAG event envelope v1. Fields 1-14 are kept backward
+// compatible with the original alert-oriented event shape; fields 15+ carry
+// the unified event model used for inference/detection outputs, notification
+// and analytics.
 message FrameDAGEvent {
   string id = 1;
   string deployment_id = 2;
   string pipeline_id = 3;
   string worker_id = 4;
-  string kind = 5; // zone_intrusion | tripwire | ng_judgement | defect | custom
+  string kind = 5; // legacy kind: zone_intrusion | tripwire | ng_judgement | defect | custom
   string severity = 6; // info | warning | critical
   string label = 7;
   float confidence = 8;
@@ -70,6 +83,29 @@ message FrameDAGEvent {
   bool is_hard_example = 12;
   int32 image_width = 13;
   int32 image_height = 14;
+
+  string schema_version = 15;   // "1.0"
+  string event_type = 16;       // e.g. inference.detection | inference.segmentation | algorithm.measurement | rule.zone_intrusion
+  string category = 17;         // inference | algorithm | quality | rule | system | custom
+  string source_runtime = 18;   // onnxruntime | openvino | tensorrt | python | opencv | rule | ...
+  string source_backend = 19;   // cpu | cuda | tensorrt | openvino | python_sandbox | ...
+  string operator_type = 20;    // ort.yolo_detect | sam_segment_py | ...
+  string node_id = 21;
+  string pipeline_version = 22;
+  uint64 frame_id = 23;
+  string stream_id = 24;
+  string group_key = 25;
+  string subject = 26;
+  int32 object_count = 27;
+  double value = 28;
+  string unit = 29;
+  string tags_json = 30;        // JSON array of strings
+  repeated EventArtifact artifacts = 31;
+  string model_id = 32;
+  int64 duration_us = 33;
+  string trace_id = 34;
+  bool notify = 35;             // whether external notifications should be dispatched
+  string source_precision = 36; // fp32 | fp16 | int8 | ...
 }
 
 message StreamProbeInfo {

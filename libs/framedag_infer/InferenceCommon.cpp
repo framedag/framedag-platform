@@ -279,4 +279,29 @@ void appendTop1Classification(nlohmann::json& ann,
     });
 }
 
+void appendInferenceRun(nlohmann::json& ann,
+                        const std::string& operatorType,
+                        const std::string& runtime,
+                        const std::string& backend,
+                        const std::string& precision,
+                        const std::string& task,
+                        const std::string& modelId,
+                        const std::string& modelPath)
+{
+    if (!ann.is_object()) ann = nlohmann::json::object();
+    if (!ann.contains("inference_runs") || !ann["inference_runs"].is_array()) {
+        ann["inference_runs"] = nlohmann::json::array();
+    }
+    nlohmann::json run = {
+        {"operatorType", operatorType},
+        {"runtime", runtime},
+        {"backend", backend},
+        {"precision", precision},
+        {"task", task},
+    };
+    if (!modelId.empty()) run["modelId"] = modelId;
+    if (!modelPath.empty()) run["modelPath"] = modelPath;
+    ann["inference_runs"].push_back(std::move(run));
+}
+
 } // namespace framedag_infer

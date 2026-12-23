@@ -66,6 +66,30 @@ struct WorkerRecord {
     int64_t lastSeenMs = 0;
 };
 
+struct EventQuery {
+    std::string deploymentId;
+    std::string pipelineId;
+    std::string kind;
+    std::string eventType;
+    std::string category;
+    std::string severity;
+    std::string sourceRuntime;
+    std::string sourceBackend;
+    std::string operatorType;
+    std::string nodeId;
+    std::string streamId;
+    std::string label;
+    std::string groupKey;
+    std::string search;
+    double minConfidence = -1.0;
+    double maxConfidence = -1.0;
+    int64_t fromMs = 0;
+    int64_t toMs = 0;
+    int limit = 100;
+    int offset = 0;
+    std::string order = "desc";
+};
+
 class MetadataStore {
 public:
     explicit MetadataStore(std::string dbPath);
@@ -182,15 +206,37 @@ public:
     bool insertTriggerLog(const nlohmann::json& t);
     nlohmann::json listTriggerLogs(int limit = 100);
 
-    // Events
+    // Events (unified Event v1 envelope persistence + query + analytics)
     bool insertEvent(const nlohmann::json& ev);
     std::optional<nlohmann::json> findEvent(const std::string& id);
     nlohmann::json listEvents(const std::string& deploymentId = "",
                               const std::string& kind = "",
                               int limit = 100);
+    nlohmann::json listEvents(const EventQuery& q, int* totalOut = nullptr);
+    nlohmann::json queryEventStats(const EventQuery& q, int64_t bucketMs = 60000);
+    bool deleteEvent(const std::string& id);
     bool updateEventFeedback(const std::string& id,
                              const std::string& feedback,
                              bool markHardExample);
+
+    // Event notification subscriptions (webhooks) & delivery records
+    bool insertEventSubscription(const nlohmann::json& sub);
+    std::optional<nlohmann::json> findEventSubscription(const std::string& id,
+                                                        bool includeSecret = false);
+    nlohmann::json listEventSubscriptions(bool includeSecret = false);
+    bool updateEventSubscription(const std::string& id, const nlohmann::json& patch);
+    bool deleteEventSubscription(const std::string& id);
+    bool insertEventDelivery(const nlohmann::json& d);
+    bool updateEventDelivery(const std::string& id,
+                             const std::string& status,
+                             int attempts,
+                             int httpStatus,
+                             const std::string& responseBody,
+                             const std::string& error,
+                             int64_t deliveredAtMs);
+    nlohmann::json listEventDeliveries(const std::string& eventId = "",
+                                       const std::string& endpointId = "",
+                                       int limit = 100);
 
     // Hard Examples
     bool insertHardExample(const nlohmann::json& ex);

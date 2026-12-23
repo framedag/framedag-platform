@@ -58,6 +58,12 @@ bool DagSpec::parseAndValidate(const json& j, DagSpec& outSpec, std::string& err
         errorOut = "execution_mode must be 'realtime_stream' or 'strict_deterministic'";
         return false;
     }
+    spec.version = j.value("version", "");
+    if (j.contains("event_policy") && j["event_policy"].is_object()) {
+        spec.eventPolicy = j["event_policy"];
+    } else if (j.contains("eventPolicy") && j["eventPolicy"].is_object()) {
+        spec.eventPolicy = j["eventPolicy"];
+    }
     spec.queueCapacity = j.value("queue_capacity", 4);
     if (spec.queueCapacity < 1) spec.queueCapacity = 1;
     if (spec.queueCapacity > 256) spec.queueCapacity = 256;

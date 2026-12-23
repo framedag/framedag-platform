@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
@@ -32,3 +32,59 @@ def get_operator(name: str) -> OperatorFn | None:
 
 def list_operators() -> list[str]:
     return sorted(_REGISTRY.keys())
+
+
+def make_event(
+    event_type: str,
+    *,
+    label: str = "",
+    subject: str = "",
+    confidence: float = 0.0,
+    severity: str = "info",
+    kind: str = "",
+    category: str = "",
+    payload: Optional[Dict[str, Any]] = None,
+    artifacts: Optional[List[Dict[str, Any]]] = None,
+    source: Optional[Dict[str, Any]] = None,
+    object_count: int = 0,
+    value: Optional[float] = None,
+    unit: str = "",
+    tags: Optional[List[str]] = None,
+    group_key: str = "",
+    notify: bool = True,
+) -> Dict[str, Any]:
+    """Build a canonical FrameDAG Event v1 envelope for annotations["events"]."""
+    src = dict(source or {})
+    ev: Dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "eventType": event_type,
+        "category": category or event_type.split(".", 1)[0],
+        "kind": kind or event_type,
+        "severity": severity,
+        "label": label,
+        "subject": subject or label,
+        "confidence": float(confidence),
+        "objectCount": int(object_count),
+        "unit": unit,
+        "notify": bool(notify),
+        "source": src,
+        "payload": payload or {},
+        "artifacts": artifacts or [],
+        "tags": tags or [],
+    }
+    if value is not None:
+        ev["value"] = float(value)
+    if group_key:
+        ev["groupKey"] = group_key
+    return ev
+
+
+def emit_event(annotations: Dict[str, Any], event_type: str, **kwargs: Any) -> Dict[str, Any]:
+    """Append a canonical event to annotations["events"] and return it."""
+    events = annotations.get("events")
+    if not isinstance(events, list):
+        events = []
+        annotations["events"] = events
+    ev = make_event(event_type, **kwargs)
+    events.append(ev)
+    return ev

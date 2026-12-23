@@ -24,6 +24,7 @@
 namespace {
 
 using json = nlohmann::json;
+using framedag_infer::appendInferenceRun;
 using framedag_infer::appendTop1Classification;
 using framedag_infer::appendYoloDetections;
 using framedag_infer::copyErr;
@@ -511,6 +512,9 @@ int yoloProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     appendYoloDetections(ann, outputData.data(), compiled.outputShape, st->labels, st->conf, st->iou,
                          bgr.cols, bgr.rows, scale, padX, padY,
                          "trt_" + std::to_string(ctx->frame_id));
+    appendInferenceRun(ann, "trt.yolo_detect", "tensorrt", "cuda",
+                       st->runtimeConfig.value("precision", "fp32"), "detection",
+                       "", st->modelPath);
     ctx->out_annotations_json = dupCString(ann.dump());
     ctx->release_output = releaseOutput;
     return 0;
@@ -610,6 +614,9 @@ int clsProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 
     json ann = parseAnnotations(ctx->annotations_json);
     appendTop1Classification(ann, outputData.data(), compiled.outputElements, st->labels);
+    appendInferenceRun(ann, "trt.classifier", "tensorrt", "cuda",
+                       st->runtimeConfig.value("precision", "fp32"), "classification",
+                       "", st->modelPath);
     ctx->out_annotations_json = dupCString(ann.dump());
     ctx->release_output = releaseOutput;
     return 0;
