@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "WhepStreamIn.h"
@@ -35,7 +35,7 @@ namespace http = beast::http;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 
@@ -117,7 +117,7 @@ struct LocalCert {
         X509_set_pubkey(c->x509, c->pkey);
         X509_NAME* name = X509_get_subject_name(c->x509);
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                   reinterpret_cast<const unsigned char*>("visionflow-whep"),
+                                   reinterpret_cast<const unsigned char*>("framedag-whep"),
                                    -1, -1, 0);
         X509_set_issuer_name(c->x509, name);
         if (X509_sign(c->x509, c->pkey, EVP_sha256()) <= 0) return nullptr;
@@ -294,7 +294,7 @@ HttpReply whepHttpRequest(http::verb method,
 
         http::request<http::string_body> req{method, u.target, 11};
         req.set(http::field::host, u.host + ":" + u.port);
-        req.set(http::field::user_agent, "VisionFlow-WHEP/1.0");
+        req.set(http::field::user_agent, "FrameDAG-WHEP/1.0");
         if (!bearerToken.empty()) {
             req.set(http::field::authorization, "Bearer " + bearerToken);
         }
@@ -406,7 +406,7 @@ std::string buildWhepOffer(const std::string& ufrag,
     std::ostringstream s;
     s << "v=0\r\n"
       << "o=- 100001 2 IN IP4 127.0.0.1\r\n"
-      << "s=VisionFlow-WHEP\r\n"
+      << "s=FrameDAG-WHEP\r\n"
       << "t=0 0\r\n"
       << "a=group:BUNDLE 0\r\n"
       << "a=msid-semantic: WMS\r\n"
@@ -1124,7 +1124,7 @@ bool WhepStreamIn::probe(const StreamConfig& cfg,
     bool gotFrame = false;
     std::string lastErr;
 
-    client.setFrameCallback([&](std::shared_ptr<const vision_core::ImageBuffer> frame, uint64_t) {
+    client.setFrameCallback([&](std::shared_ptr<const framedag_core::ImageBuffer> frame, uint64_t) {
         if (!frame || frame->empty()) return;
         std::lock_guard<std::mutex> lock(m);
         if (!gotFrame) {
@@ -1158,4 +1158,4 @@ bool WhepStreamIn::probe(const StreamConfig& cfg,
     return true;
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

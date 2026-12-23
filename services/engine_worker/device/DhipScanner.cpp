@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "DhipScanner.h"
@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-namespace vision_device {
+namespace framedag_device {
 
 namespace {
 constexpr uint8_t kDhipHeaderPrefix[4] = {0x20, 0x00, 0x00, 0x00};
@@ -165,4 +165,4 @@ std::vector<DiscoveredDeviceInfo> DhipScanner::scan(
     return results;
 }
 
-} // namespace vision_device
+} // namespace framedag_device

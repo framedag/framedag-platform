@@ -30,11 +30,11 @@ std::string writeSyntheticMp4(const std::filesystem::path& path) {
 
 TEST(StreamHubTest, FfmpegProbeAndOneToNFanOutAndPreRollAndIdleReap) {
     const auto tmpMp4 =
-        std::filesystem::temp_directory_path() / "visionflow_stream_hub_test.mp4";
+        std::filesystem::temp_directory_path() / "framedag_stream_hub_test.mp4";
     const std::string mp4Path = writeSyntheticMp4(tmpMp4);
     ASSERT_FALSE(mp4Path.empty()) << "Failed to create synthetic MP4";
 
-    vision_engine::StreamConfig cfg;
+    framedag_engine::StreamConfig cfg;
     cfg.streamId = "file-test-1";
     cfg.protocol = "file";
     cfg.uri = mp4Path;
@@ -44,15 +44,15 @@ TEST(StreamHubTest, FfmpegProbeAndOneToNFanOutAndPreRollAndIdleReap) {
     cfg.extra = {{"loop", true}};
 
     // 1. FFmpeg probe extracts metadata + first frame JPEG
-    vision_engine::StreamProbeInfo info;
+    framedag_engine::StreamProbeInfo info;
     std::string err;
-    ASSERT_TRUE(vision_engine::LiveStreamIn::probe(cfg, 5000, info, err)) << err;
+    ASSERT_TRUE(framedag_engine::LiveStreamIn::probe(cfg, 5000, info, err)) << err;
     EXPECT_EQ(info.width, 320);
     EXPECT_EQ(info.height, 240);
     EXPECT_GT(info.firstFrameJpeg.size(), 500u);
 
     // 2. Single decode fanned out to 2 subscribers at independent FPS
-    vision_engine::StreamHub hub;
+    framedag_engine::StreamHub hub;
     auto subFast = hub.subscribe(cfg.streamId, {15, 4, true}, &cfg);
     auto subSlow = hub.subscribe(cfg.streamId, {3, 4, true}, nullptr);
     ASSERT_NE(subFast, nullptr);
@@ -63,7 +63,7 @@ TEST(StreamHubTest, FfmpegProbeAndOneToNFanOutAndPreRollAndIdleReap) {
     int slowCount = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1400);
     while (std::chrono::steady_clock::now() < deadline) {
-        vision_engine::HubFrame hf;
+        framedag_engine::HubFrame hf;
         if (subFast->pop(hf, 50)) ++fastCount;
         if (subSlow->pop(hf, 10)) ++slowCount;
     }

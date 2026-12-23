@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_STREAM_MOTION_DETECTOR_H_
-#define VISION_STREAM_MOTION_DETECTOR_H_
+#ifndef FRAMEDAG_STREAM_MOTION_DETECTOR_H_
+#define FRAMEDAG_STREAM_MOTION_DETECTOR_H_
 
 #include <cstdint>
 #include <mutex>
@@ -12,7 +12,7 @@
 #include "ImageBuffer.h"
 #include "StreamTypes.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 // Lightweight grayscale frame-difference motion detector for zero-latency worker wakeups.
 class MotionDetector {
@@ -22,7 +22,7 @@ public:
 
     // Evaluates motion on the incoming frame and maintains the hold_sec wake window.
     // Returns true if motion is currently active (triggered on this frame or inside hold window).
-    bool processFrame(const vision_core::ImageBuffer& frame, int64_t nowMs, bool& freshTriggerOut);
+    bool processFrame(const framedag_core::ImageBuffer& frame, int64_t nowMs, bool& freshTriggerOut);
     void reset();
 
 private:
@@ -35,6 +35,6 @@ private:
     int64_t m_activeUntilMs = 0;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_MOTION_DETECTOR_H_
+#endif // FRAMEDAG_STREAM_MOTION_DETECTOR_H_

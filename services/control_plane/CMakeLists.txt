@@ -9,7 +9,7 @@ find_package(nlohmann_json 3 REQUIRED)
 pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
 
-add_library(vision_control_plane_lib STATIC
+add_library(framedag_control_plane_lib STATIC
   ControlPlaneConfig.cpp
   MetadataStore.cpp
   PolicyEngine.cpp
@@ -17,18 +17,18 @@ add_library(vision_control_plane_lib STATIC
   ControlPlaneServer.cpp
 )
 
-target_include_directories(vision_control_plane_lib
+target_include_directories(framedag_control_plane_lib
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     ${Boost_INCLUDE_DIRS}
     ${SQLite3_INCLUDE_DIRS}
 )
 
-target_link_libraries(vision_control_plane_lib
+target_link_libraries(framedag_control_plane_lib
   PUBLIC
-    vision_auth
-    vision_core
-    vision_protos
+    framedag_auth
+    framedag_core
+    framedag_protos
     Boost::system
     OpenSSL::SSL
     OpenSSL::Crypto
@@ -40,5 +40,5 @@ target_link_libraries(vision_control_plane_lib
     Threads::Threads
 )
 
-add_executable(vision_control_plane main.cpp)
-target_link_libraries(vision_control_plane PRIVATE vision_control_plane_lib)
+add_executable(framedag_control_plane main.cpp)
+target_link_libraries(framedag_control_plane PRIVATE framedag_control_plane_lib)

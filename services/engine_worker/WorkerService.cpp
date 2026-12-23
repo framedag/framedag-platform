@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "WorkerService.h"
@@ -16,7 +16,7 @@
 #include "device/IsapiClient.h"
 #include "device/OnvifClient.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 
@@ -33,7 +33,7 @@ double percentile(std::vector<double>& sorted, double p)
 }
 
 void addBuiltInPseudoOperators(
-    google::protobuf::RepeatedPtrField<vision::common::OperatorDescriptor>* out)
+    google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out)
 {
     {
         auto* op = out->Add();
@@ -108,7 +108,7 @@ void addBuiltInPseudoOperators(
     }
 }
 
-StreamConfig protoToStreamConfig(const vision::worker::StreamConfigRequest& req)
+StreamConfig protoToStreamConfig(const framedag::worker::StreamConfigRequest& req)
 {
     StreamConfig cfg;
     cfg.streamId = req.stream_id();
@@ -131,7 +131,7 @@ StreamConfig protoToStreamConfig(const vision::worker::StreamConfigRequest& req)
     return cfg;
 }
 
-ActivationUpdate protoToActivation(const vision::worker::ActivationUpdateRequest& req)
+ActivationUpdate protoToActivation(const framedag::worker::ActivationUpdateRequest& req)
 {
     ActivationUpdate upd;
     upd.active = req.active();
@@ -172,7 +172,7 @@ bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
     if (!m_config.controlPlaneAddress.empty()) {
         auto ch = grpc::CreateChannel(
             m_config.controlPlaneAddress, grpc::InsecureChannelCredentials());
-        m_ctrlStub = vision::worker::VisionControlService::NewStub(ch);
+        m_ctrlStub = framedag::worker::FrameDAGControlService::NewStub(ch);
     }
     m_streamHub.setStatusCallback([this](const StreamStatusUpdate& st) {
         reportStreamStatusAsync(st);
@@ -181,7 +181,7 @@ bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
 }
 
 void WorkerService::fillOperators(
-    google::protobuf::RepeatedPtrField<vision::common::OperatorDescriptor>* out) const
+    google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out) const
 {
     addBuiltInPseudoOperators(out);
     for (const auto& lo : m_plugins.listOperators()) {
@@ -215,7 +215,7 @@ void WorkerService::startHeartbeatLoop(uint16_t boundPort)
         bool registered = false;
         while (m_running.load(std::memory_order_acquire)) {
             if (!registered) {
-                vision::worker::WorkerInfo info;
+                framedag::worker::WorkerInfo info;
                 info.set_worker_id(m_config.workerId);
                 info.set_host(m_config.grpcIp);
                 info.set_grpc_port(m_boundPort);
@@ -229,7 +229,7 @@ void WorkerService::startHeartbeatLoop(uint16_t boundPort)
 
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
-                vision::common::StatusReply rep;
+                framedag::common::StatusReply rep;
                 std::lock_guard<std::mutex> lock(m_ctrlMutex);
                 if (m_ctrlStub && m_ctrlStub->RegisterWorker(&ctx, info, &rep).ok() && rep.ok()) {
                     registered = true;
@@ -247,14 +247,14 @@ void WorkerService::startHeartbeatLoop(uint16_t boundPort)
                 const auto up = std::chrono::duration_cast<std::chrono::seconds>(
                                     std::chrono::steady_clock::now() - m_startTime)
                                     .count();
-                vision::worker::HeartbeatRequest hb;
+                framedag::worker::HeartbeatRequest hb;
                 hb.set_worker_id(m_config.workerId);
                 hb.set_active_deployments(active);
                 hb.set_total_fps(totalFps);
                 hb.set_uptime_sec(up);
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-                vision::common::StatusReply rep;
+                framedag::common::StatusReply rep;
                 std::lock_guard<std::mutex> lock(m_ctrlMutex);
                 if (m_ctrlStub && !m_ctrlStub->Heartbeat(&ctx, hb, &rep).ok()) {
                     registered = false;
@@ -267,14 +267,14 @@ void WorkerService::startHeartbeatLoop(uint16_t boundPort)
     });
 }
 
-void WorkerService::reportEventAsync(const vision::common::VisionEvent& ev)
+void WorkerService::reportEventAsync(const framedag::common::FrameDAGEvent& ev)
 {
     if (!m_ctrlStub) return;
     std::lock_guard<std::mutex> lock(m_ctrlMutex);
     if (!m_ctrlStub) return;
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    vision::common::StatusReply rep;
+    framedag::common::StatusReply rep;
     m_ctrlStub->ReportEvent(&ctx, ev, &rep);
 }
 
@@ -283,7 +283,7 @@ void WorkerService::reportStreamStatusAsync(const StreamStatusUpdate& st)
     if (!m_ctrlStub) return;
     std::lock_guard<std::mutex> lock(m_ctrlMutex);
     if (!m_ctrlStub) return;
-    vision::common::StreamStatusEvent ev;
+    framedag::common::StreamStatusEvent ev;
     ev.set_stream_id(st.streamId);
     ev.set_worker_id(m_config.workerId);
     ev.set_status(st.status);
@@ -296,7 +296,7 @@ void WorkerService::reportStreamStatusAsync(const StreamStatusUpdate& st)
     ev.set_timestamp_ms(st.timestampMs);
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    vision::common::StatusReply rep;
+    framedag::common::StatusReply rep;
     m_ctrlStub->ReportStreamStatus(&ctx, ev, &rep);
 }
 
@@ -319,16 +319,16 @@ void WorkerService::shutdown()
 }
 
 grpc::Status WorkerService::ListOperators(grpc::ServerContext*,
-                                          const vision::common::Empty*,
-                                          vision::worker::ListOperatorsReply* response)
+                                          const framedag::common::Empty*,
+                                          framedag::worker::ListOperatorsReply* response)
 {
     fillOperators(response->mutable_operators());
     return grpc::Status::OK;
 }
 
 grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
-                                           const vision::worker::DeployRequest* request,
-                                           vision::common::StatusReply* response)
+                                           const framedag::worker::DeployRequest* request,
+                                           framedag::common::StatusReply* response)
 {
     std::unordered_map<std::string, std::string> models;
     for (const auto& [k, v] : request->model_paths()) {
@@ -340,7 +340,7 @@ grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
         request->pipeline_id(),
         m_config.workerId,
         &m_plugins,
-        [this](const vision::common::VisionEvent& ev) { reportEventAsync(ev); });
+        [this](const framedag::common::FrameDAGEvent& ev) { reportEventAsync(ev); });
 
     std::string err;
     if (!exec->init(request->pipeline_json(), models, err)) {
@@ -380,8 +380,8 @@ grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
 }
 
 grpc::Status WorkerService::StopPipeline(grpc::ServerContext*,
-                                         const vision::worker::StopDeployRequest* request,
-                                         vision::common::StatusReply* response)
+                                         const framedag::worker::StopDeployRequest* request,
+                                         framedag::common::StatusReply* response)
 {
     std::shared_ptr<DagExecutor> exec;
     {
@@ -402,8 +402,8 @@ grpc::Status WorkerService::StopPipeline(grpc::ServerContext*,
 }
 
 grpc::Status WorkerService::UpdateNodeConfig(grpc::ServerContext*,
-                                             const vision::worker::UpdateNodeConfigRequest* request,
-                                             vision::common::StatusReply* response)
+                                             const framedag::worker::UpdateNodeConfigRequest* request,
+                                             framedag::common::StatusReply* response)
 {
     std::shared_ptr<DagExecutor> exec;
     {
@@ -428,8 +428,8 @@ grpc::Status WorkerService::UpdateNodeConfig(grpc::ServerContext*,
 }
 
 grpc::Status WorkerService::DebugSingleFrame(grpc::ServerContext*,
-                                             const vision::worker::DebugFrameRequest* request,
-                                             vision::worker::DebugFrameReply* response)
+                                             const framedag::worker::DebugFrameRequest* request,
+                                             framedag::worker::DebugFrameReply* response)
 {
     std::unordered_map<std::string, std::string> models;
     for (const auto& [k, v] : request->model_paths()) {
@@ -447,11 +447,11 @@ grpc::Status WorkerService::DebugSingleFrame(grpc::ServerContext*,
 }
 
 grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
-                                           const vision::worker::BenchmarkModelRequest* request,
-                                           vision::worker::BenchmarkModelReply* response)
+                                           const framedag::worker::BenchmarkModelRequest* request,
+                                           framedag::worker::BenchmarkModelReply* response)
 {
     try {
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "VisionBenchmark");
+        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "FrameDAGBenchmark");
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(2);
         Ort::Session session(env, request->model_path().c_str(), opts);
@@ -546,8 +546,8 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
 
 grpc::Status WorkerService::StreamOverlay(
     grpc::ServerContext* context,
-    const vision::worker::OverlayFrameRequest* request,
-    grpc::ServerWriter<vision::worker::OverlayFrame>* writer)
+    const framedag::worker::OverlayFrameRequest* request,
+    grpc::ServerWriter<framedag::worker::OverlayFrame>* writer)
 {
     uint64_t lastFrameId = 0;
     while (!context->IsCancelled() && m_running.load(std::memory_order_acquire)) {
@@ -563,7 +563,7 @@ grpc::Status WorkerService::StreamOverlay(
         auto snap = exec->latestSnapshot();
         if (snap.frameId > lastFrameId && !snap.jpeg.empty()) {
             lastFrameId = snap.frameId;
-            vision::worker::OverlayFrame out;
+            framedag::worker::OverlayFrame out;
             out.set_deployment_id(request->deployment_id());
             out.set_frame_id(snap.frameId);
             out.set_timestamp_ms(snap.timestampMs);
@@ -585,8 +585,8 @@ grpc::Status WorkerService::StreamOverlay(
 }
 
 grpc::Status WorkerService::ProbeStream(grpc::ServerContext*,
-                                        const vision::worker::ProbeStreamRequest* request,
-                                        vision::worker::ProbeStreamReply* response)
+                                        const framedag::worker::ProbeStreamRequest* request,
+                                        framedag::worker::ProbeStreamReply* response)
 {
     StreamConfig cfg;
     cfg.streamId = request->stream_id();
@@ -620,8 +620,8 @@ grpc::Status WorkerService::ProbeStream(grpc::ServerContext*,
 }
 
 grpc::Status WorkerService::StartStream(grpc::ServerContext*,
-                                        const vision::worker::StreamConfigRequest* request,
-                                        vision::common::StatusReply* response)
+                                        const framedag::worker::StreamConfigRequest* request,
+                                        framedag::common::StatusReply* response)
 {
     auto cfg = protoToStreamConfig(*request);
     std::string err;
@@ -632,8 +632,8 @@ grpc::Status WorkerService::StartStream(grpc::ServerContext*,
 }
 
 grpc::Status WorkerService::StopStream(grpc::ServerContext*,
-                                       const vision::worker::StreamIdRequest* request,
-                                       vision::common::StatusReply* response)
+                                       const framedag::worker::StreamIdRequest* request,
+                                       framedag::common::StatusReply* response)
 {
     m_streamHub.stopStream(request->stream_id());
     response->set_ok(true);
@@ -643,8 +643,8 @@ grpc::Status WorkerService::StopStream(grpc::ServerContext*,
 
 grpc::Status WorkerService::StreamPreview(
     grpc::ServerContext* context,
-    const vision::worker::StreamIdRequest* request,
-    grpc::ServerWriter<vision::worker::OverlayFrame>* writer)
+    const framedag::worker::StreamIdRequest* request,
+    grpc::ServerWriter<framedag::worker::OverlayFrame>* writer)
 {
     const std::string sid = request->stream_id();
     auto sub = m_streamHub.subscribe(sid, StreamSubscriberOptions{10, 2, true}, nullptr);
@@ -662,7 +662,7 @@ grpc::Status WorkerService::StreamPreview(
         if (!sub->pop(hf, 200)) continue;
         if (!hf.image || hf.image->empty()) continue;
         auto jpg = hf.image->encodeJpeg(75);
-        vision::worker::OverlayFrame out;
+        framedag::worker::OverlayFrame out;
         out.set_deployment_id(sid);
         out.set_frame_id(hf.frameId);
         out.set_timestamp_ms(hf.timestampMs);
@@ -682,8 +682,8 @@ grpc::Status WorkerService::StreamPreview(
 
 grpc::Status WorkerService::SetDeploymentActivation(
     grpc::ServerContext*,
-    const vision::worker::ActivationUpdateRequest* request,
-    vision::common::StatusReply* response)
+    const framedag::worker::ActivationUpdateRequest* request,
+    framedag::common::StatusReply* response)
 {
     std::shared_ptr<DagExecutor> exec;
     {
@@ -704,10 +704,10 @@ grpc::Status WorkerService::SetDeploymentActivation(
 
 grpc::Status WorkerService::ScanDevices(
     grpc::ServerContext* context,
-    const vision::worker::ScanDevicesRequest* request,
-    grpc::ServerWriter<vision::common::DiscoveredDevice>* writer)
+    const framedag::worker::ScanDevicesRequest* request,
+    grpc::ServerWriter<framedag::common::DiscoveredDevice>* writer)
 {
-    vision_device::DeviceScanOptions opts;
+    framedag_device::DeviceScanOptions opts;
     opts.protocols.clear();
     for (const auto& p : request->protocols()) {
         opts.protocols.push_back(p);
@@ -727,10 +727,10 @@ grpc::Status WorkerService::ScanDevices(
     }
 
     std::mutex wMutex;
-    vision_device::DeviceScannerHub::scan(
-        opts, [&](const vision_device::DiscoveredDeviceInfo& d) {
+    framedag_device::DeviceScannerHub::scan(
+        opts, [&](const framedag_device::DiscoveredDeviceInfo& d) {
             if (context->IsCancelled()) return;
-            vision::common::DiscoveredDevice out;
+            framedag::common::DiscoveredDevice out;
             out.set_protocol(d.protocol);
             out.set_vendor(d.vendor);
             out.set_model(d.model);
@@ -753,8 +753,8 @@ grpc::Status WorkerService::ScanDevices(
 
 grpc::Status WorkerService::ProbeDevice(
     grpc::ServerContext*,
-    const vision::worker::ProbeDeviceRequest* request,
-    vision::worker::ProbeDeviceReply* response)
+    const framedag::worker::ProbeDeviceRequest* request,
+    framedag::worker::ProbeDeviceReply* response)
 {
     json auth = json::object();
     if (!request->auth_json().empty()) {
@@ -762,22 +762,22 @@ grpc::Status WorkerService::ProbeDevice(
         if (!parsed.is_discarded() && parsed.is_object()) auth = parsed;
     }
     const int timeoutMs = request->timeout_ms() > 0 ? request->timeout_ms() : 4000;
-    vision_device::DeviceProbeResult pr;
+    framedag_device::DeviceProbeResult pr;
 
     if (request->protocol() == "hik_sadp") {
-        pr = vision_device::IsapiClient::probeDevice(
+        pr = framedag_device::IsapiClient::probeDevice(
             request->host(), request->port() > 0 ? request->port() : 80,
             request->rtsp_port() > 0 ? request->rtsp_port() : 554, auth, timeoutMs);
     } else if (request->protocol() == "onvif") {
         const std::string target = !request->xaddr().empty() ? request->xaddr() : request->host();
-        pr = vision_device::OnvifClient::probeDevice(
+        pr = framedag_device::OnvifClient::probeDevice(
             target, request->port() > 0 ? request->port() : 80, auth, timeoutMs);
     } else if (request->protocol() == "dahua_dhip") {
         pr.ok = true;
         pr.vendor = "Dahua";
         pr.model = "Dahua IPC/NVR";
         pr.capabilities = {{"rtsp", true}, {"ptz", false}};
-        vision_device::DeviceChannelInfo ch;
+        framedag_device::DeviceChannelInfo ch;
         ch.channelNo = 1;
         ch.externalId = "1";
         ch.name = "通道 1";
@@ -795,7 +795,7 @@ grpc::Status WorkerService::ProbeDevice(
         pr.vendor = "V4L2";
         pr.model = request->host();
         pr.capabilities = {{"v4l2", true}};
-        vision_device::DeviceChannelInfo ch;
+        framedag_device::DeviceChannelInfo ch;
         ch.channelNo = 1;
         ch.externalId = request->host();
         ch.name = request->host();
@@ -811,7 +811,7 @@ grpc::Status WorkerService::ProbeDevice(
         pr.vendor = "Generic";
         pr.model = "IP Camera";
         pr.capabilities = {{"rtsp", true}};
-        vision_device::DeviceChannelInfo ch;
+        framedag_device::DeviceChannelInfo ch;
         ch.channelNo = 1;
         ch.externalId = "1";
         ch.name = "通道 1";
@@ -847,10 +847,10 @@ grpc::Status WorkerService::ProbeDevice(
 
 grpc::Status WorkerService::ControlDevicePtz(
     grpc::ServerContext*,
-    const vision::worker::PtzControlRequest* request,
-    vision::common::StatusReply* response)
+    const framedag::worker::PtzControlRequest* request,
+    framedag::common::StatusReply* response)
 {
-    vision_device::PtzCommand cmd;
+    framedag_device::PtzCommand cmd;
     cmd.protocol = request->protocol();
     cmd.host = request->host();
     cmd.port = request->port() > 0 ? request->port() : 80;
@@ -868,9 +868,9 @@ grpc::Status WorkerService::ControlDevicePtz(
     std::string msg;
     bool ok = false;
     if (cmd.protocol == "hik_sadp") {
-        ok = vision_device::IsapiClient::controlPtz(cmd, msg);
+        ok = framedag_device::IsapiClient::controlPtz(cmd, msg);
     } else if (cmd.protocol == "onvif") {
-        ok = vision_device::OnvifClient::controlPtz(cmd, msg);
+        ok = framedag_device::OnvifClient::controlPtz(cmd, msg);
     } else {
         msg = "PTZ not handled by worker for protocol: " + cmd.protocol;
     }
@@ -881,10 +881,10 @@ grpc::Status WorkerService::ControlDevicePtz(
 
 grpc::Status WorkerService::DeviceMaintenance(
     grpc::ServerContext*,
-    const vision::worker::DeviceMaintenanceRequest* request,
-    vision::common::StatusReply* response)
+    const framedag::worker::DeviceMaintenanceRequest* request,
+    framedag::common::StatusReply* response)
 {
-    vision_device::MaintenanceRequest req;
+    framedag_device::MaintenanceRequest req;
     req.protocol = request->protocol();
     req.host = request->host();
     req.port = request->port() > 0 ? request->port() : 80;
@@ -898,9 +898,9 @@ grpc::Status WorkerService::DeviceMaintenance(
     std::string msg;
     bool ok = false;
     if (req.protocol == "hik_sadp") {
-        ok = vision_device::IsapiClient::maintenance(req, msg);
+        ok = framedag_device::IsapiClient::maintenance(req, msg);
     } else if (req.protocol == "onvif") {
-        ok = vision_device::OnvifClient::maintenance(req, msg);
+        ok = framedag_device::OnvifClient::maintenance(req, msg);
     } else {
         ok = true;
         msg = "maintenance_not_required";
@@ -912,8 +912,8 @@ grpc::Status WorkerService::DeviceMaintenance(
 
 grpc::Status WorkerService::OpenGb28181Receiver(
     grpc::ServerContext*,
-    const vision::worker::Gb28181ReceiverRequest* request,
-    vision::worker::Gb28181ReceiverReply* response)
+    const framedag::worker::Gb28181ReceiverRequest* request,
+    framedag::worker::Gb28181ReceiverReply* response)
 {
     std::string listenIp;
     uint16_t listenPort = 0;
@@ -935,4 +935,4 @@ grpc::Status WorkerService::OpenGb28181Receiver(
     return grpc::Status::OK;
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

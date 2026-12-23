@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "LiveStreamIn.h"
@@ -14,7 +14,7 @@ extern "C" {
 #include <libavutil/error.h>
 }
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 
@@ -186,10 +186,10 @@ void LiveStreamIn::testPatternLoop() {
 
     while (m_running.load(std::memory_order_acquire)) {
         const auto t0 = std::chrono::steady_clock::now();
-        vision_core::ImageBuffer buf;
+        framedag_core::ImageBuffer buf;
         uint64_t seq = 0;
         if (src.nextFrame(buf, seq)) {
-            auto sp = std::make_shared<const vision_core::ImageBuffer>(std::move(buf));
+            auto sp = std::make_shared<const framedag_core::ImageBuffer>(std::move(buf));
             m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
             ++framesInWin;
             FrameCallback cb;
@@ -394,7 +394,7 @@ bool LiveStreamIn::probe(const StreamConfig& cfg,
         if (!ec.contains("height")) ec["height"] = 360;
         if (!ec.contains("target_fps")) ec["target_fps"] = 15;
         if (!src.configure("source.test_pattern", ec, errorOut)) return false;
-        vision_core::ImageBuffer frame;
+        framedag_core::ImageBuffer frame;
         uint64_t seq = 0;
         if (!src.nextFrame(frame, seq)) {
             errorOut = "Failed to generate test pattern frame";
@@ -477,4 +477,4 @@ bool LiveStreamIn::probe(const StreamConfig& cfg,
     return true;
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

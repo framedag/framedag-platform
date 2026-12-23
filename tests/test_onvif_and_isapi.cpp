@@ -142,7 +142,7 @@ TEST(OnvifAndIsapiTest, MockIsapiDigestAndOnvifSoapFlow) {
     const nlohmann::json auth = {{"username", "admin"}, {"password", "cam12345"}};
 
     // 1. Test Hikvision ISAPI Digest
-    auto isapiRes = vision_device::IsapiClient::probeDevice("127.0.0.1", port, 554, auth, 3000);
+    auto isapiRes = framedag_device::IsapiClient::probeDevice("127.0.0.1", port, 554, auth, 3000);
     ASSERT_TRUE(isapiRes.ok) << isapiRes.error;
     EXPECT_TRUE(isapiAuthed.load());
     EXPECT_EQ(isapiRes.model, "DS-2CD3T47G2");
@@ -152,16 +152,16 @@ TEST(OnvifAndIsapiTest, MockIsapiDigestAndOnvifSoapFlow) {
     EXPECT_EQ(isapiRes.channels[0].profiles[0]["uri"], "rtsp://127.0.0.1:554/Streaming/Channels/101");
 
     std::string msg;
-    EXPECT_TRUE(vision_device::IsapiClient::controlPtz(
+    EXPECT_TRUE(framedag_device::IsapiClient::controlPtz(
         {"hik_sadp", "127.0.0.1", port, "", "1", 1, auth, "left", 0.6, 1}, msg));
     EXPECT_TRUE(isapiPtzOk.load());
-    EXPECT_TRUE(vision_device::IsapiClient::maintenance(
+    EXPECT_TRUE(framedag_device::IsapiClient::maintenance(
         {"hik_sadp", "127.0.0.1", port, "", auth, "sync_time"}, msg));
     EXPECT_TRUE(isapiTimeOk.load());
 
     // 2. Test ONVIF SOAP WS-UsernameToken Digest
     const std::string xaddr = "http://127.0.0.1:" + std::to_string(port) + "/onvif/device_service";
-    auto onvifRes = vision_device::OnvifClient::probeDevice(xaddr, port, auth, 3000);
+    auto onvifRes = framedag_device::OnvifClient::probeDevice(xaddr, port, auth, 3000);
     ASSERT_TRUE(onvifRes.ok) << onvifRes.error;
     EXPECT_EQ(onvifRes.vendor, "OnvifMock");
     EXPECT_EQ(onvifRes.model, "Dome-4K");
@@ -171,10 +171,10 @@ TEST(OnvifAndIsapiTest, MockIsapiDigestAndOnvifSoapFlow) {
     EXPECT_EQ(onvifRes.channels[0].profiles[0]["uri"], "rtsp://127.0.0.1:554/onvif/live");
 
     const std::string ptzAddr = onvifRes.capabilities.value("ptzXAddr", "");
-    EXPECT_TRUE(vision_device::OnvifClient::controlPtz(
+    EXPECT_TRUE(framedag_device::OnvifClient::controlPtz(
         {"onvif", "127.0.0.1", port, ptzAddr, "Profile_1", 1, auth, "right", 0.5, 1}, msg));
     EXPECT_TRUE(onvifPtzOk.load());
-    EXPECT_TRUE(vision_device::OnvifClient::maintenance(
+    EXPECT_TRUE(framedag_device::OnvifClient::maintenance(
         {"onvif", "127.0.0.1", port, xaddr, auth, "reboot"}, msg));
     EXPECT_TRUE(onvifRebootOk.load());
 

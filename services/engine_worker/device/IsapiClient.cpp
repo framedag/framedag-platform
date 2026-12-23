@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "IsapiClient.h"
@@ -23,7 +23,7 @@ namespace http = beast::http;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
-namespace vision_device {
+namespace framedag_device {
 
 namespace {
 
@@ -54,7 +54,7 @@ HttpResult sendRawHttp(http::verb method,
 
         http::request<http::string_body> req{method, target, 11};
         req.set(http::field::host, host + ":" + std::to_string(port));
-        req.set(http::field::user_agent, "VisionFlow-ISAPI/1.0");
+        req.set(http::field::user_agent, "FrameDAG-ISAPI/1.0");
         if (!authorization.empty()) req.set(http::field::authorization, authorization);
         if (!body.empty()) {
             req.set(http::field::content_type, contentType.empty() ? "application/xml" : contentType);
@@ -92,7 +92,7 @@ HttpResult sendWithDigestAuth(http::verb method,
     if (res.status == 401 && !username.empty() && !res.wwwAuth.empty()) {
         const std::string authHeader = IsapiClient::buildDigestAuthHeader(
             std::string(http::to_string(method)), target, username, password, res.wwwAuth,
-            vision_auth::randomHex(8));
+            framedag_auth::randomHex(8));
         if (!authHeader.empty()) {
             res = sendRawHttp(method, host, port, target, body, "application/xml", authHeader, timeoutMs);
         }
@@ -141,7 +141,7 @@ std::string IsapiClient::buildDigestAuthHeader(const std::string& method,
     if (wwwAuthenticate.find("Digest") == std::string::npos &&
         wwwAuthenticate.find("digest") == std::string::npos) {
         if (!username.empty()) {
-            return "Basic " + vision_auth::base64Encode(username + ":" + password);
+            return "Basic " + framedag_auth::base64Encode(username + ":" + password);
         }
         return {};
     }
@@ -150,15 +150,15 @@ std::string IsapiClient::buildDigestAuthHeader(const std::string& method,
     const std::string qop = parseDigestParam(wwwAuthenticate, "qop");
     const std::string opaque = parseDigestParam(wwwAuthenticate, "opaque");
 
-    const std::string ha1 = vision_auth::md5Hex(username + ":" + realm + ":" + password);
-    const std::string ha2 = vision_auth::md5Hex(method + ":" + uri);
+    const std::string ha1 = framedag_auth::md5Hex(username + ":" + realm + ":" + password);
+    const std::string ha2 = framedag_auth::md5Hex(method + ":" + uri);
 
     const bool useAuthQop = (qop.find("auth") != std::string::npos);
     std::string response;
     if (useAuthQop) {
-        response = vision_auth::md5Hex(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2);
+        response = framedag_auth::md5Hex(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2);
     } else {
-        response = vision_auth::md5Hex(ha1 + ":" + nonce + ":" + ha2);
+        response = framedag_auth::md5Hex(ha1 + ":" + nonce + ":" + ha2);
     }
 
     std::ostringstream oss;
@@ -384,4 +384,4 @@ bool IsapiClient::maintenance(const MaintenanceRequest& req, std::string& messag
     return false;
 }
 
-} // namespace vision_device
+} // namespace framedag_device

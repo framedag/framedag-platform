@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "MediaSource.h"
@@ -9,7 +9,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
-namespace vision_engine {
+namespace framedag_engine {
 
 bool MediaSource::configure(const std::string& sourceType,
                             const nlohmann::json& config,
@@ -36,12 +36,12 @@ bool MediaSource::configure(const std::string& sourceType,
             errorOut = "Failed to load image: " + m_url;
             return false;
         }
-        m_staticImage = vision_core::ImageBuffer::fromCvMatCopy(img, VISION_PIX_BGR8);
+        m_staticImage = framedag_core::ImageBuffer::fromCvMatCopy(img, FRAMEDAG_PIX_BGR8);
     }
     return true;
 }
 
-vision_core::ImageBuffer MediaSource::renderTestPatternFrame(uint64_t seq) const
+framedag_core::ImageBuffer MediaSource::renderTestPatternFrame(uint64_t seq) const
 {
     // Clean synthetic industrial conveyor frame with moving workpiece & defect blob
     cv::Mat frame(m_height, m_width, CV_8UC3, cv::Scalar(32, 34, 38));
@@ -69,7 +69,7 @@ vision_core::ImageBuffer MediaSource::renderTestPatternFrame(uint64_t seq) const
 
     // Stamp frame counter
     cv::putText(frame,
-                "VISIONFLOW SYNTHETIC STREAM  #" + std::to_string(seq),
+                "FRAMEDAG SYNTHETIC STREAM  #" + std::to_string(seq),
                 cv::Point(18, 30),
                 cv::FONT_HERSHEY_SIMPLEX,
                 0.55,
@@ -77,10 +77,10 @@ vision_core::ImageBuffer MediaSource::renderTestPatternFrame(uint64_t seq) const
                 1,
                 cv::LINE_AA);
 
-    return vision_core::ImageBuffer::fromCvMatCopy(frame, VISION_PIX_BGR8);
+    return framedag_core::ImageBuffer::fromCvMatCopy(frame, FRAMEDAG_PIX_BGR8);
 }
 
-bool MediaSource::nextFrame(vision_core::ImageBuffer& outFrame, uint64_t& frameIdOut)
+bool MediaSource::nextFrame(framedag_core::ImageBuffer& outFrame, uint64_t& frameIdOut)
 {
     const uint64_t seq = m_seq.fetch_add(1) + 1;
     frameIdOut = seq;
@@ -90,7 +90,7 @@ bool MediaSource::nextFrame(vision_core::ImageBuffer& outFrame, uint64_t& frameI
         if (!m_cap.read(img) || img.empty()) {
             return false;
         }
-        outFrame = vision_core::ImageBuffer::fromCvMatCopy(img, VISION_PIX_BGR8);
+        outFrame = framedag_core::ImageBuffer::fromCvMatCopy(img, FRAMEDAG_PIX_BGR8);
         return !outFrame.empty();
     }
     if (m_type == "source.image" && !m_staticImage.empty()) {
@@ -101,4 +101,4 @@ bool MediaSource::nextFrame(vision_core::ImageBuffer& outFrame, uint64_t& frameI
     return !outFrame.empty();
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

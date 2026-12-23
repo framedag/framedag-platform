@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
 // C++ ABI-isolated proxy plugin that executes Python operators inside a dedicated
@@ -27,7 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "vision_operator_v1.h"
+#include "framedag_operator_v1.h"
 
 namespace {
 
@@ -51,7 +51,7 @@ char* dupCString(const std::string& s)
     return p;
 }
 
-void releaseOutput(VisionFrameContext* ctx)
+void releaseOutput(FrameDAGFrameContext* ctx)
 {
     if (!ctx) return;
     delete[] ctx->out_annotations_json;
@@ -100,7 +100,7 @@ std::atomic<uint64_t> g_instanceSeq{1};
 
 struct PythonProxyState {
     std::string opName = "edge_defect_py";
-    std::string sandboxDir = VISION_SANDBOX_DIR;
+    std::string sandboxDir = FRAMEDAG_SANDBOX_DIR;
     json opConfig = json::object();
     int timeoutMs = 1500;
 
@@ -169,8 +169,8 @@ struct PythonProxyState {
 
         const uint64_t seq = g_instanceSeq.fetch_add(1);
         const std::string tag = std::to_string(::getpid()) + "_" + std::to_string(seq);
-        shmName = "/vision_shm_" + tag;
-        sockPath = "/tmp/vision_py_" + tag + ".sock";
+        shmName = "/framedag_shm_" + tag;
+        sockPath = "/tmp/framedag_py_" + tag + ".sock";
 
         shmFd = ::shm_open(shmName.c_str(), O_CREAT | O_RDWR, 0600);
         if (shmFd < 0 || ::ftruncate(shmFd, static_cast<off_t>(kMaxFrameBytes)) != 0) {
@@ -217,12 +217,12 @@ struct PythonProxyState {
             ::setenv("PYTHONPATH", sandboxDir.c_str(), 1);
             const std::string shmStr = shmName;
             const std::string sockStr = sockPath;
-            const char* envPy = ::getenv("VISION_PYTHON_BIN");
+            const char* envPy = ::getenv("FRAMEDAG_PYTHON_BIN");
             const char* pyBin = (envPy && *envPy)
                                     ? envPy
                                     : (::access("/usr/bin/python3", X_OK) == 0 ? "/usr/bin/python3"
                                                                                 : "python3");
-            ::execlp(pyBin, pyBin, "-m", "vision_sandbox.host",
+            ::execlp(pyBin, pyBin, "-m", "framedag_sandbox.host",
                      "--socket", sockStr.c_str(),
                      "--shm", shmStr.c_str(),
                      "--shm-size", std::to_string(kMaxFrameBytes).c_str(),
@@ -323,7 +323,7 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
     return 0;
 }
 
-int pyProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
+int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
     auto* st = static_cast<PythonProxyState*>(p);
     if (!ctx || !ctx->image.data) {
@@ -392,8 +392,8 @@ int pyProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
     return -1;
 }
 
-static const VisionOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const VisionOperatorPort kFrameOut[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
 
 static const char* kPySchema = R"JSON({
   "type": "object",
@@ -410,9 +410,9 @@ static const char* kPySchema = R"JSON({
   }
 })JSON";
 
-static const VisionOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGOperatorDescriptorV1 kOperators[] = {
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "python.sandbox_op",
         "Python 沙箱算子 (SHM)",
         "ai_infer",
@@ -427,7 +427,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
 
 } // namespace
 
-extern "C" VISION_PLUGIN_EXPORT const VisionOperatorDescriptorV1* vision_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

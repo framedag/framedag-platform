@@ -2,23 +2,23 @@ find_package(OpenCV REQUIRED)
 find_package(nlohmann_json 3 REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(vision_plugin_ort SHARED
+add_library(framedag_plugin_ort SHARED
   BuiltinOrtPlugin.cpp
 )
 
-target_include_directories(vision_plugin_ort
+target_include_directories(framedag_plugin_ort
   PRIVATE
-    "${CMAKE_SOURCE_DIR}/libs/vision_sdk"
-    "${VISION_ORT_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${FRAMEDAG_ORT_DIR}/include"
     ${OpenCV_INCLUDE_DIRS}
 )
 
-target_link_directories(vision_plugin_ort
+target_link_directories(framedag_plugin_ort
   PRIVATE
-    "${VISION_ORT_DIR}/lib"
+    "${FRAMEDAG_ORT_DIR}/lib"
 )
 
-target_link_libraries(vision_plugin_ort
+target_link_libraries(framedag_plugin_ort
   PRIVATE
     onnxruntime
     ${OpenCV_LIBS}
@@ -26,9 +26,9 @@ target_link_libraries(vision_plugin_ort
     Threads::Threads
 )
 
-set_target_properties(vision_plugin_ort PROPERTIES
+set_target_properties(framedag_plugin_ort PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
-  BUILD_RPATH "${VISION_ORT_DIR}/lib"
-  INSTALL_RPATH "${VISION_ORT_DIR}/lib"
+  BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib"
+  INSTALL_RPATH "${FRAMEDAG_ORT_DIR}/lib"
 )

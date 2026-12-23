@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_STREAM_FFMPEG_VIDEO_DECODER_H_
-#define VISION_STREAM_FFMPEG_VIDEO_DECODER_H_
+#ifndef FRAMEDAG_STREAM_FFMPEG_VIDEO_DECODER_H_
+#define FRAMEDAG_STREAM_FFMPEG_VIDEO_DECODER_H_
 
 #include <memory>
 #include <string>
@@ -14,7 +14,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-namespace vision_engine {
+namespace framedag_engine {
 
 class FFmpegVideoDecoder {
 public:
@@ -29,10 +29,10 @@ public:
 
     // Decode raw packet bytes (Annex-B for H264/HEVC, VP8/VP9 frame, MJPEG, etc.).
     // Returns nullptr if decoder needs more data; returns BGR8 ImageBuffer when a frame is ready.
-    std::shared_ptr<vision_core::ImageBuffer> decodePacket(const uint8_t* data,
+    std::shared_ptr<framedag_core::ImageBuffer> decodePacket(const uint8_t* data,
                                                            size_t size,
                                                            int64_t pts = AV_NOPTS_VALUE);
-    std::shared_ptr<vision_core::ImageBuffer> decodeAvPacket(const AVPacket* pkt);
+    std::shared_ptr<framedag_core::ImageBuffer> decodeAvPacket(const AVPacket* pkt);
 
     void reset();
     int width() const { return m_width; }
@@ -43,7 +43,7 @@ public:
     static std::string codecNameFromId(AVCodecID id);
 
 private:
-    std::shared_ptr<vision_core::ImageBuffer> convertFrame(const AVFrame* frame);
+    std::shared_ptr<framedag_core::ImageBuffer> convertFrame(const AVFrame* frame);
 
     AVCodecContext* m_ctx = nullptr;
     AVFrame* m_frame = nullptr;
@@ -57,6 +57,6 @@ private:
     std::string m_codecName;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_FFMPEG_VIDEO_DECODER_H_
+#endif // FRAMEDAG_STREAM_FFMPEG_VIDEO_DECODER_H_

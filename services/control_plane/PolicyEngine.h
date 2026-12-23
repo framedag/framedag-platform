@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_CONTROL_PLANE_POLICY_ENGINE_H_
-#define VISION_CONTROL_PLANE_POLICY_ENGINE_H_
+#ifndef FRAMEDAG_CONTROL_PLANE_POLICY_ENGINE_H_
+#define FRAMEDAG_CONTROL_PLANE_POLICY_ENGINE_H_
 
 #include <cstdint>
 #include <mutex>
@@ -12,7 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
-namespace vision_cp {
+namespace framedag_cp {
 
 struct PolicyEvalResult {
     std::string activationState = "ACTIVE"; // ACTIVE | COOLDOWN | STANDBY | MANUAL_FORCE_ON | MANUAL_SUPPRESSED | SUSPENDED_OFFLINE
@@ -45,9 +45,9 @@ public:
                                                  const nlohmann::json& policiesById,
                                                  int64_t nowMs);
 
-    // Evaluates upstream vision event cascading against all deployments.
+    // Evaluates upstream FrameDAG event cascading against all deployments.
     // Returns list of downstream deployment IDs matched & woken.
-    std::vector<std::string> onVisionEvent(const std::string& sourceDeploymentId,
+    std::vector<std::string> onFrameDAGEvent(const std::string& sourceDeploymentId,
                                            const std::string& eventKind,
                                            double confidence,
                                            const nlohmann::json& deployments,
@@ -87,6 +87,6 @@ private:
     std::unordered_map<std::string, LatchState> m_latches;
 };
 
-} // namespace vision_cp
+} // namespace framedag_cp
 
-#endif // VISION_CONTROL_PLANE_POLICY_ENGINE_H_
+#endif // FRAMEDAG_CONTROL_PLANE_POLICY_ENGINE_H_

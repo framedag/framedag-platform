@@ -1,16 +1,16 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modeled after owt-server LiveStreamIn TimeoutHandler for AVFormatContext::interrupt_callback.
 
-#ifndef VISION_STREAM_TIMEOUT_HANDLER_H_
-#define VISION_STREAM_TIMEOUT_HANDLER_H_
+#ifndef FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_
+#define FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 
-namespace vision_engine {
+namespace framedag_engine {
 
 class TimeoutHandler {
 public:
@@ -51,6 +51,6 @@ private:
     std::atomic<bool> m_stopped{false};
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_TIMEOUT_HANDLER_H_
+#endif // FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_

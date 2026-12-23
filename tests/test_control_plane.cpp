@@ -114,9 +114,9 @@ std::string readBytes(const std::string& path) {
 
 TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
     const std::vector<std::string> names = {
-        "VISION_DATA_DIR", "VISION_ADMIN_PASSWORD", "VISION_ADMIN_USER",
-        "VISION_OIDC_ISSUER", "VISION_OIDC_CLIENT_ID", "VISION_OIDC_CLIENT_SECRET",
-        "VISION_GB28181_PASSWORD", "VISION_GB28181_SIP_ID",
+        "FRAMEDAG_DATA_DIR", "FRAMEDAG_ADMIN_PASSWORD", "FRAMEDAG_ADMIN_USER",
+        "FRAMEDAG_OIDC_ISSUER", "FRAMEDAG_OIDC_CLIENT_ID", "FRAMEDAG_OIDC_CLIENT_SECRET",
+        "FRAMEDAG_GB28181_PASSWORD", "FRAMEDAG_GB28181_SIP_ID",
     };
     struct EnvGuard {
         std::vector<std::pair<std::string, std::optional<std::string>>> saved;
@@ -136,28 +136,28 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
     } guard(names);
 
     {
-        vision_cp::ControlPlaneConfig cfg;
-        cfg.dataDir = "/tmp/vision_cfg_default";
+        framedag_cp::ControlPlaneConfig cfg;
+        cfg.dataDir = "/tmp/framedag_cfg_default";
         cfg.oidcClientId = "client-a";
         cfg.finalizeDefaults();
-        EXPECT_EQ(cfg.dbPath, "/tmp/vision_cfg_default/vision.db");
-        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/vision_cfg_default/jwt_ed25519.pem");
-        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/vision_cfg_default/device_master.key");
+        EXPECT_EQ(cfg.dbPath, "/tmp/framedag_cfg_default/framedag.db");
+        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/framedag_cfg_default/jwt_ed25519.pem");
+        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/framedag_cfg_default/device_master.key");
         EXPECT_EQ(cfg.oidcAudience, "client-a");
     }
 
-    setenv("VISION_DATA_DIR", "/tmp/vision_cfg_env", 1);
-    setenv("VISION_ADMIN_PASSWORD", "env-password", 1);
-    setenv("VISION_ADMIN_USER", "env-admin", 1);
-    setenv("VISION_OIDC_ISSUER", "https://issuer.env", 1);
-    setenv("VISION_OIDC_CLIENT_ID", "env-client", 1);
-    setenv("VISION_OIDC_CLIENT_SECRET", "env-secret", 1);
-    setenv("VISION_GB28181_PASSWORD", "env-gb-password", 1);
-    setenv("VISION_GB28181_SIP_ID", "34020000002000009999", 1);
+    setenv("FRAMEDAG_DATA_DIR", "/tmp/framedag_cfg_env", 1);
+    setenv("FRAMEDAG_ADMIN_PASSWORD", "env-password", 1);
+    setenv("FRAMEDAG_ADMIN_USER", "env-admin", 1);
+    setenv("FRAMEDAG_OIDC_ISSUER", "https://issuer.env", 1);
+    setenv("FRAMEDAG_OIDC_CLIENT_ID", "env-client", 1);
+    setenv("FRAMEDAG_OIDC_CLIENT_SECRET", "env-secret", 1);
+    setenv("FRAMEDAG_GB28181_PASSWORD", "env-gb-password", 1);
+    setenv("FRAMEDAG_GB28181_SIP_ID", "34020000002000009999", 1);
     {
-        vision_cp::ControlPlaneConfig cfg;
+        framedag_cp::ControlPlaneConfig cfg;
         cfg.finalizeDefaults();
-        EXPECT_EQ(cfg.dataDir, "/tmp/vision_cfg_env");
+        EXPECT_EQ(cfg.dataDir, "/tmp/framedag_cfg_env");
         EXPECT_EQ(cfg.adminPassword, "env-password");
         EXPECT_EQ(cfg.adminUser, "env-admin");
         EXPECT_EQ(cfg.oidcIssuer, "https://issuer.env");
@@ -166,23 +166,23 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         EXPECT_EQ(cfg.oidcClientSecret, "env-secret");
         EXPECT_EQ(cfg.gb28181Password, "env-gb-password");
         EXPECT_EQ(cfg.gb28181SipId, "34020000002000009999");
-        EXPECT_EQ(cfg.dbPath, "/tmp/vision_cfg_env/vision.db");
+        EXPECT_EQ(cfg.dbPath, "/tmp/framedag_cfg_env/framedag.db");
     }
 
     for (const auto& k : names) unsetenv(k.c_str());
     {
-        vision_cp::ControlPlaneConfig cfg;
+        framedag_cp::ControlPlaneConfig cfg;
         std::vector<std::string> args = {
-            "vision_control_plane",
+            "framedag_control_plane",
             "--host", "0.0.0.0", "--port", "4100",
             "--grpc-host", "127.0.0.2", "--grpc-port", "51081",
-            "--data-dir", "/tmp/vision_args", "--db", "/tmp/vision_args/custom.db",
-            "--jwt-key", "/tmp/vision_args/jwt.pem",
+            "--data-dir", "/tmp/framedag_args", "--db", "/tmp/framedag_args/custom.db",
+            "--jwt-key", "/tmp/framedag_args/jwt.pem",
             "--admin-user", "root", "--admin-password", "root-password",
             "--oidc-issuer", "https://issuer.args", "--oidc-audience", "aud-args",
             "--oidc-client-id", "client-args", "--oidc-client-secret", "secret-args",
             "--oidc-jwks-uri", "https://issuer.args/jwks", "--static-jwks", "{\"keys\":[]}",
-            "--cookie-secure", "--credential-key", "/tmp/vision_args/master.key",
+            "--cookie-secure", "--credential-key", "/tmp/framedag_args/master.key",
             "--gb28181-disable", "--gb28181-host", "0.0.0.0", "--gb28181-port", "15060",
             "--gb28181-sip-id", "34020000002000001111", "--gb28181-realm", "realm-args",
             "--gb28181-password", "gb-password", "--gb28181-auto-adopt",
@@ -196,9 +196,9 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         EXPECT_EQ(cfg.httpPort, 4100);
         EXPECT_EQ(cfg.grpcHost, "127.0.0.2");
         EXPECT_EQ(cfg.grpcPort, 51081);
-        EXPECT_EQ(cfg.dataDir, "/tmp/vision_args");
-        EXPECT_EQ(cfg.dbPath, "/tmp/vision_args/custom.db");
-        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/vision_args/jwt.pem");
+        EXPECT_EQ(cfg.dataDir, "/tmp/framedag_args");
+        EXPECT_EQ(cfg.dbPath, "/tmp/framedag_args/custom.db");
+        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/framedag_args/jwt.pem");
         EXPECT_EQ(cfg.adminUser, "root");
         EXPECT_EQ(cfg.adminPassword, "root-password");
         EXPECT_EQ(cfg.oidcIssuer, "https://issuer.args");
@@ -208,7 +208,7 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         EXPECT_EQ(cfg.oidcJwksUri, "https://issuer.args/jwks");
         EXPECT_EQ(cfg.staticJwksJson, "{\"keys\":[]}");
         EXPECT_TRUE(cfg.cookieSecure);
-        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/vision_args/master.key");
+        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/framedag_args/master.key");
         EXPECT_FALSE(cfg.gb28181Enabled);
         EXPECT_EQ(cfg.gb28181Host, "0.0.0.0");
         EXPECT_EQ(cfg.gb28181Port, 15060);
@@ -220,15 +220,15 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
     }
 
     {
-        vision_cp::ControlPlaneConfig cfg;
-        std::vector<std::string> missing = {"vision_control_plane", "--host"};
+        framedag_cp::ControlPlaneConfig cfg;
+        std::vector<std::string> missing = {"framedag_control_plane", "--host"};
         std::vector<char*> argv;
         for (auto& a : missing) argv.push_back(a.data());
         std::string err;
         EXPECT_FALSE(cfg.applyArgs(static_cast<int>(argv.size()), argv.data(), err));
         EXPECT_NE(err.find("Missing value"), std::string::npos);
 
-        std::vector<std::string> unknown = {"vision_control_plane", "--not-a-flag"};
+        std::vector<std::string> unknown = {"framedag_control_plane", "--not-a-flag"};
         argv.clear();
         for (auto& a : unknown) argv.push_back(a.data());
         err.clear();
@@ -239,10 +239,10 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
 
 TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport) {
     const auto tmpDir =
-        std::filesystem::temp_directory_path() / ("vision_cp_test_" + vision_auth::randomHex(4));
+        std::filesystem::temp_directory_path() / ("framedag_cp_test_" + framedag_auth::randomHex(4));
     std::filesystem::create_directories(tmpDir);
 
-    vision_cp::ControlPlaneConfig cfg;
+    framedag_cp::ControlPlaneConfig cfg;
     cfg.httpHost = "127.0.0.1";
     cfg.httpPort = 0;
     cfg.grpcHost = "127.0.0.1";
@@ -252,20 +252,20 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     cfg.adminPassword = "test-password-123";
     cfg.finalizeDefaults();
 
-    vision_cp::ControlPlaneServer cp(cfg);
+    framedag_cp::ControlPlaneServer cp(cfg);
     std::string err;
     ASSERT_TRUE(cp.start(err)) << err;
     const uint16_t httpPort = cp.boundHttpPort();
     const uint16_t grpcPort = cp.boundGrpcPort();
 
-    // Start real vision_worker registering against control plane
-    vision_engine::WorkerConfig wcfg;
+    // Start real framedag_worker registering against control plane
+    framedag_engine::WorkerConfig wcfg;
     wcfg.workerId = "test-worker-1";
     wcfg.grpcIp = "127.0.0.1";
     wcfg.grpcPort = 0;
-    wcfg.pluginDir = VISION_PLUGINS_DIR;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
     wcfg.controlPlaneAddress = "127.0.0.1:" + std::to_string(grpcPort);
-    vision_engine::WorkerService wsvc(wcfg);
+    framedag_engine::WorkerService wsvc(wcfg);
     std::vector<std::string> werr;
     ASSERT_TRUE(wsvc.init(werr));
 
@@ -280,9 +280,9 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     wsvc.startHeartbeatLoop(static_cast<uint16_t>(workerPort));
 
     struct CleanupGuard {
-        vision_engine::WorkerService& wsvc;
+        framedag_engine::WorkerService& wsvc;
         grpc::Server* wserver;
-        vision_cp::ControlPlaneServer& cp;
+        framedag_cp::ControlPlaneServer& cp;
         std::filesystem::path tmpDir;
         ~CleanupGuard() {
             wsvc.shutdown();
@@ -312,7 +312,7 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     auto loginJson = nlohmann::json::parse(loginRes.body);
     const std::string token = loginJson.value("accessToken", "");
     ASSERT_FALSE(token.empty());
-    ASSERT_NE(loginRes.setCookie.find("vis_refresh="), std::string::npos);
+    ASSERT_NE(loginRes.setCookie.find("framedag_refresh="), std::string::npos);
 
     const std::string cookiePair = loginRes.setCookie.substr(0, loginRes.setCookie.find(';'));
     auto refreshRes = httpCall(httpPort, http::verb::post, "/v1/auth/refresh", "{}", "", cookiePair);
@@ -329,7 +329,7 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
                            token);
     ASSERT_EQ(keyRes.status, 201) << keyRes.body;
     const std::string roKey = nlohmann::json::parse(keyRes.body).value("key", "");
-    EXPECT_EQ(roKey.rfind("vis_sk_", 0), 0u);
+    EXPECT_EQ(roKey.rfind("framedag_sk_", 0), 0u);
     EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/pipelines", "", roKey).status, 200);
     EXPECT_EQ(httpCall(httpPort, http::verb::post, "/v1/models", "{}", roKey).status, 403);
 
@@ -344,12 +344,12 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
 
     // 5. Upload ONNX model + Benchmark
     const std::string modelBytes =
-        readBytes(std::string(VISION_TEST_MODELS_DIR) + "/test_yolo.onnx");
+        readBytes(std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx");
     auto mdlRes = httpCall(
         httpPort, http::verb::post, "/v1/models",
         nlohmann::json({{"name", "test_yolo.onnx"},
                         {"task", "detect"},
-                        {"contentBase64", vision_auth::base64Encode(modelBytes)}})
+                        {"contentBase64", framedag_auth::base64Encode(modelBytes)}})
             .dump(),
         token);
     ASSERT_EQ(mdlRes.status, 201) << mdlRes.body;
@@ -413,15 +413,15 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
 
     // Worker stream overlay RPC delivers encoded preview frames for the live deployment.
     {
-        auto workerStub = vision::worker::VisionWorkerService::NewStub(
+        auto workerStub = framedag::worker::FrameDAGWorkerService::NewStub(
             grpc::CreateChannel("127.0.0.1:" + std::to_string(workerPort),
                                 grpc::InsecureChannelCredentials()));
         grpc::ClientContext octx;
         octx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
-        vision::worker::OverlayFrameRequest oreq;
+        framedag::worker::OverlayFrameRequest oreq;
         oreq.set_deployment_id(depId);
         auto reader = workerStub->StreamOverlay(&octx, oreq);
-        vision::worker::OverlayFrame frame;
+        framedag::worker::OverlayFrame frame;
         bool gotOverlay = false;
         for (int i = 0; i < 5 && reader->Read(&frame); ++i) {
             if (frame.frame_id() > 0 && !frame.preview_jpeg().empty()) {
@@ -680,10 +680,10 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
 
 TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
     const auto tmpDir =
-        std::filesystem::temp_directory_path() / ("vision_cp_api_" + vision_auth::randomHex(4));
+        std::filesystem::temp_directory_path() / ("framedag_cp_api_" + framedag_auth::randomHex(4));
     std::filesystem::create_directories(tmpDir);
 
-    vision_cp::ControlPlaneConfig cfg;
+    framedag_cp::ControlPlaneConfig cfg;
     cfg.httpHost = "127.0.0.1";
     cfg.httpPort = 0;
     cfg.grpcHost = "127.0.0.1";
@@ -694,12 +694,12 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
     cfg.gb28181Enabled = false;
     cfg.finalizeDefaults();
 
-    vision_cp::ControlPlaneServer cp(cfg);
+    framedag_cp::ControlPlaneServer cp(cfg);
     std::string err;
     ASSERT_TRUE(cp.start(err)) << err;
     const uint16_t port = cp.boundHttpPort();
     struct Cleanup {
-        vision_cp::ControlPlaneServer& cp;
+        framedag_cp::ControlPlaneServer& cp;
         std::filesystem::path dir;
         ~Cleanup() {
             cp.stop();
@@ -739,13 +739,13 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
     ASSERT_EQ(loginRes.status, 200) << loginRes.body;
     const std::string token = nlohmann::json::parse(loginRes.body).value("accessToken", "");
     ASSERT_FALSE(token.empty());
-    ASSERT_NE(loginRes.setCookie.find("vis_refresh="), std::string::npos);
+    ASSERT_NE(loginRes.setCookie.find("framedag_refresh="), std::string::npos);
     const std::string cookie1 = loginRes.setCookie.substr(0, loginRes.setCookie.find(';'));
 
     EXPECT_EQ(call(http::verb::get, "/v1/auth/me", "", token).status, 200);
     EXPECT_EQ(call(http::verb::get, "/v1/auth/me?token=" + token).status, 200);
     EXPECT_EQ(jsonBody(http::verb::post, "/v1/auth/refresh", nlohmann::json::object()).status, 401);
-    auto badRefresh = call(http::verb::post, "/v1/auth/refresh", "{}", "", "vis_refresh=dead");
+    auto badRefresh = call(http::verb::post, "/v1/auth/refresh", "{}", "", "framedag_refresh=dead");
     EXPECT_EQ(badRefresh.status, 401);
     auto refreshRes = call(http::verb::post, "/v1/auth/refresh", "{}", "", cookie1);
     ASSERT_EQ(refreshRes.status, 200) << refreshRes.body;

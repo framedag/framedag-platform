@@ -1,11 +1,11 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
 // StreamHub: owt-server MediaFrameMulticaster-style 1-to-N zero-copy fan-out,
 // independent subscriber FPS throttling, pre-roll ring buffer, and on_demand idle reaping.
 
-#ifndef VISION_STREAM_HUB_H_
-#define VISION_STREAM_HUB_H_
+#ifndef FRAMEDAG_STREAM_HUB_H_
+#define FRAMEDAG_STREAM_HUB_H_
 
 #include <atomic>
 #include <chrono>
@@ -22,10 +22,10 @@
 #include "IStreamIn.h"
 #include "StreamTypes.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 struct HubFrame {
-    std::shared_ptr<const vision_core::ImageBuffer> image;
+    std::shared_ptr<const framedag_core::ImageBuffer> image;
     uint64_t frameId = 0;
     int64_t timestampMs = 0;
 };
@@ -139,7 +139,7 @@ private:
     void startSessionLocked(const std::shared_ptr<Session>& s);
     void stopSessionIngest(const std::shared_ptr<Session>& s);
     void onFrame(const std::shared_ptr<Session>& s,
-                 std::shared_ptr<const vision_core::ImageBuffer> img,
+                 std::shared_ptr<const framedag_core::ImageBuffer> img,
                  uint64_t seq);
     void reaperLoop();
 
@@ -151,6 +151,6 @@ private:
     std::thread m_reaperThread;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_HUB_H_
+#endif // FRAMEDAG_STREAM_HUB_H_

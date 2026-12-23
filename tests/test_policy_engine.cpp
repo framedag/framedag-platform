@@ -28,21 +28,21 @@ TEST(PolicyEngineTest, OvernightWindowAndExcludeDatesAndTimezone) {
     };
 
     // 2026-09-28 is Monday. 13:00 UTC = 21:00 Asia/Shanghai -> ACTIVE
-    EXPECT_TRUE(vision_cp::PolicyEngine::matchTimeScheduleRule(
+    EXPECT_TRUE(framedag_cp::PolicyEngine::matchTimeScheduleRule(
         rule, "Asia/Shanghai", makeUtcEpochMs(2026, 9, 28, 13, 0)));
     // 2026-09-28 23:00 UTC = 2026-09-29 (Tue) 07:00 Asia/Shanghai -> ACTIVE (overnight tail!)
-    EXPECT_TRUE(vision_cp::PolicyEngine::matchTimeScheduleRule(
+    EXPECT_TRUE(framedag_cp::PolicyEngine::matchTimeScheduleRule(
         rule, "Asia/Shanghai", makeUtcEpochMs(2026, 9, 28, 23, 0)));
     // 2026-09-29 04:00 UTC = 2026-09-29 12:00 Asia/Shanghai -> STANDBY
-    EXPECT_FALSE(vision_cp::PolicyEngine::matchTimeScheduleRule(
+    EXPECT_FALSE(framedag_cp::PolicyEngine::matchTimeScheduleRule(
         rule, "Asia/Shanghai", makeUtcEpochMs(2026, 9, 29, 4, 0)));
     // Excluded holiday 2026-10-01 21:00 Asia/Shanghai (13:00 UTC) -> FALSE
-    EXPECT_FALSE(vision_cp::PolicyEngine::matchTimeScheduleRule(
+    EXPECT_FALSE(framedag_cp::PolicyEngine::matchTimeScheduleRule(
         rule, "Asia/Shanghai", makeUtcEpochMs(2026, 10, 1, 13, 0)));
 }
 
 TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
-    vision_cp::PolicyEngine pe;
+    framedag_cp::PolicyEngine pe;
     nlohmann::json polSmart = {
         {"id", "pol_1"},
         {"timezone", "UTC"},
@@ -60,7 +60,7 @@ TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
               {"cooldown_sec", 5},
               {"pre_roll_sec", 2}},
              {{"id", "cas"},
-              {"type", "upstream_vision_event"},
+              {"type", "upstream_framedag_event"},
               {"source_deployment_id", "dep_gate"},
               {"event_kinds", {"zone_intrusion"}},
               {"min_confidence", 0.5},
@@ -78,11 +78,11 @@ TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
     EXPECT_FALSE(e0.active);
 
     // Non-matching source filter ignored
-    vision_cp::ExternalTriggerEvent bad{"plc.start", "other-1", "s1", "", {}, t0};
+    framedag_cp::ExternalTriggerEvent bad{"plc.start", "other-1", "s1", "", {}, t0};
     EXPECT_TRUE(pe.fireExternalTrigger(bad, deps, polMap, t0).empty());
 
     // Matching trigger wakes deployment + requests pre-roll flush
-    vision_cp::ExternalTriggerEvent ok{"plc.start", "line-A", "s1", "", {}, t0};
+    framedag_cp::ExternalTriggerEvent ok{"plc.start", "line-A", "s1", "", {}, t0};
     ASSERT_EQ(pe.fireExternalTrigger(ok, deps, polMap, t0).size(), 1u);
     auto e1 = pe.evaluate("dep_1", polSmart, true, {}, t0 + 1000);
     EXPECT_EQ(e1.activationState, "ACTIVE");
@@ -96,8 +96,8 @@ TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
     // Re-trigger during cooldown (12s < 10+5=15s) suppressed
     EXPECT_TRUE(pe.fireExternalTrigger(ok, deps, polMap, t0 + 12000).empty());
 
-    // Upstream vision event cascade wakes dep_1
-    auto woken = pe.onVisionEvent("dep_gate", "zone_intrusion", 0.85, deps, polMap, t0 + 20000);
+    // Upstream FrameDAG event cascade wakes dep_1
+    auto woken = pe.onFrameDAGEvent("dep_gate", "zone_intrusion", 0.85, deps, polMap, t0 + 20000);
     ASSERT_EQ(woken.size(), 1u);
     EXPECT_EQ(woken[0], "dep_1");
     auto e3 = pe.evaluate("dep_1", polSmart, true, {}, t0 + 21000);
@@ -117,7 +117,7 @@ TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
     // alert_gate keeps active=true while muting alerts
     auto polAlert = polSmart;
     polAlert["action_mode"] = "alert_gate";
-    auto simOff = vision_cp::PolicyEngine::simulate(polAlert, t0, {}, false);
+    auto simOff = framedag_cp::PolicyEngine::simulate(polAlert, t0, {}, false);
     EXPECT_TRUE(simOff.active);
     EXPECT_FALSE(simOff.alertEnabled);
 
@@ -125,18 +125,18 @@ TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
     auto polFps = polSmart;
     polFps["action_mode"] = "fps_profile";
     polFps["standby_fps"] = 2;
-    auto simFps = vision_cp::PolicyEngine::simulate(polFps, t0, {}, false);
+    auto simFps = framedag_cp::PolicyEngine::simulate(polFps, t0, {}, false);
     EXPECT_TRUE(simFps.active);
     EXPECT_EQ(simFps.targetFps, 2);
 
     // URI credential masking
-    EXPECT_EQ(vision_cp::PolicyEngine::maskUriCredentials("rtsp://admin:secret@10.0.0.5:554/ch1"),
+    EXPECT_EQ(framedag_cp::PolicyEngine::maskUriCredentials("rtsp://admin:secret@10.0.0.5:554/ch1"),
               "rtsp://***:***@10.0.0.5:554/ch1");
 }
 
 TEST(PolicyEngineTest, MotionDetectorStaticVsMoving) {
-    vision_engine::MotionDetector md;
-    vision_engine::MotionConfig cfg;
+    framedag_engine::MotionDetector md;
+    framedag_engine::MotionConfig cfg;
     cfg.enabled = true;
     cfg.sensitivity = 0.15;
     cfg.minAreaRatio = 0.02;
@@ -144,14 +144,14 @@ TEST(PolicyEngineTest, MotionDetectorStaticVsMoving) {
     md.configure(cfg);
 
     cv::Mat bg(240, 320, CV_8UC3, cv::Scalar(30, 30, 30));
-    auto b1 = vision_core::ImageBuffer::fromCvMatCopy(bg);
+    auto b1 = framedag_core::ImageBuffer::fromCvMatCopy(bg);
     bool fresh = false;
     EXPECT_FALSE(md.processFrame(b1, 1000, fresh));
     EXPECT_FALSE(md.processFrame(b1, 1100, fresh));
 
     cv::Mat moved = bg.clone();
     cv::rectangle(moved, cv::Rect(80, 60, 120, 100), cv::Scalar(240, 240, 240), -1);
-    auto b2 = vision_core::ImageBuffer::fromCvMatCopy(moved);
+    auto b2 = framedag_core::ImageBuffer::fromCvMatCopy(moved);
     EXPECT_TRUE(md.processFrame(b2, 1200, fresh));
     EXPECT_TRUE(fresh);
     // Remains active during hold_sec window even after scene becomes static again

@@ -6,12 +6,12 @@ ORT_VERSION="${ORT_VERSION:-1.32.0}"
 ORT_DIR="${ROOT_DIR}/third_party/onnxruntime"
 ORT_TGZ="${ROOT_DIR}/third_party/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
 
-echo "[VisionFlow] Installing system dependencies (OpenCV, NumPy, zlib)..."
+echo "[FrameDAG] Installing system dependencies (OpenCV, NumPy, zlib)..."
 sudo apt-get update -qq
 sudo apt-get install -y -qq libopencv-dev python3-numpy zlib1g-dev
 
 if [[ ! -f "${ORT_DIR}/lib/libonnxruntime.so" ]]; then
-  echo "[VisionFlow] Downloading ONNX Runtime C++ SDK v${ORT_VERSION}..."
+  echo "[FrameDAG] Downloading ONNX Runtime C++ SDK v${ORT_VERSION}..."
   mkdir -p "${ROOT_DIR}/third_party"
   if command -v gh >/dev/null 2>&1; then
     gh release download "v${ORT_VERSION}" --repo microsoft/onnxruntime \
@@ -27,4 +27,4 @@ if [[ ! -f "${ORT_DIR}/lib/libonnxruntime.so" ]]; then
   rm -f "${ORT_TGZ}"
 fi
 
-echo "[VisionFlow] Dependencies ready (ONNX Runtime at ${ORT_DIR})."
+echo "[FrameDAG] Dependencies ready (ONNX Runtime at ${ORT_DIR})."

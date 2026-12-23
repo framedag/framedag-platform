@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "SADPScanner.h"
@@ -14,7 +14,7 @@
 #include "Crypto.h"
 #include "XmlMini.h"
 
-namespace vision_device {
+namespace framedag_device {
 
 namespace {
 int parseIntOr(const std::string& s, int fallback) {
@@ -108,7 +108,7 @@ std::vector<DiscoveredDeviceInfo> SADPScanner::scan(
     dst.sin_port = htons(targetPort);
     ::inet_pton(AF_INET, targetIp.c_str(), &dst.sin_addr);
 
-    const std::string probe = buildProbeXml(vision_auth::randomHex(16));
+    const std::string probe = buildProbeXml(framedag_auth::randomHex(16));
     ::sendto(fd, probe.data(), probe.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
 
     const auto deadline = std::chrono::steady_clock::now() +
@@ -145,4 +145,4 @@ std::vector<DiscoveredDeviceInfo> SADPScanner::scan(
     return results;
 }
 
-} // namespace vision_device
+} // namespace framedag_device

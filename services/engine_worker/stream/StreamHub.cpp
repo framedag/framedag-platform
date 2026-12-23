@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "StreamHub.h"
@@ -9,7 +9,7 @@
 #include "LiveStreamIn.h"
 #include "WhepStreamIn.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 int64_t nowMs() {
@@ -113,7 +113,7 @@ void StreamHub::startSessionLocked(const std::shared_ptr<Session>& s) {
     if (s->running) return;
     s->ingest = createIngest(s->cfg);
     s->ingest->setFrameCallback(
-        [this, s](std::shared_ptr<const vision_core::ImageBuffer> img, uint64_t seq) {
+        [this, s](std::shared_ptr<const framedag_core::ImageBuffer> img, uint64_t seq) {
             onFrame(s, std::move(img), seq);
         });
     s->ingest->setStateCallback([this, s](const StreamStatusUpdate& upd) {
@@ -216,7 +216,7 @@ bool StreamHub::openGb28181Receiver(const std::string& streamId,
         gbRaw = gb.get();
         s->ingest = std::move(gb);
         s->ingest->setFrameCallback(
-            [this, s](std::shared_ptr<const vision_core::ImageBuffer> img, uint64_t seq) {
+            [this, s](std::shared_ptr<const framedag_core::ImageBuffer> img, uint64_t seq) {
                 onFrame(s, std::move(img), seq);
             });
         s->ingest->setStateCallback([this, s](const StreamStatusUpdate& upd) {
@@ -312,7 +312,7 @@ void StreamHub::unsubscribe(const std::shared_ptr<StreamSubscriber>& sub) {
 }
 
 void StreamHub::onFrame(const std::shared_ptr<Session>& s,
-                        std::shared_ptr<const vision_core::ImageBuffer> img,
+                        std::shared_ptr<const framedag_core::ImageBuffer> img,
                         uint64_t seq) {
     if (!img || img->empty()) return;
     HubFrame hf{std::move(img), seq, nowMs()};
@@ -430,4 +430,4 @@ bool StreamHub::probeStream(const StreamConfig& cfg,
     return LiveStreamIn::probe(cfg, timeoutMs, outInfo, errorOut);
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

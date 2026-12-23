@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "OnvifClient.h"
@@ -25,7 +25,7 @@ namespace http = beast::http;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
-namespace vision_device {
+namespace framedag_device {
 
 namespace {
 
@@ -93,7 +93,7 @@ SoapReply postSoap(const ParsedEndpoint& ep,
 
         http::request<http::string_body> req{http::verb::post, ep.path, 11};
         req.set(http::field::host, ep.host + ":" + std::to_string(ep.port));
-        req.set(http::field::user_agent, "VisionFlow-ONVIF/1.0");
+        req.set(http::field::user_agent, "FrameDAG-ONVIF/1.0");
         req.set(http::field::content_type,
                 "application/soap+xml; charset=utf-8; action=\"" + soapAction + "\"");
         req.body() = envelope;
@@ -253,7 +253,7 @@ std::vector<DiscoveredDeviceInfo> OnvifClient::discover(
     dst.sin_port = htons(targetPort);
     ::inet_pton(AF_INET, targetIp.c_str(), &dst.sin_addr);
 
-    const std::string probe = buildWsDiscoveryProbe(vision_auth::randomHex(16));
+    const std::string probe = buildWsDiscoveryProbe(framedag_auth::randomHex(16));
     ::sendto(fd, probe.data(), probe.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
 
     const auto deadline = std::chrono::steady_clock::now() +
@@ -293,12 +293,12 @@ std::string OnvifClient::buildSecurityHeader(const std::string& username,
                                              const std::string& password,
                                              int64_t timeOffsetSec) {
     if (username.empty()) return {};
-    const auto nonceBytes = vision_auth::randomBytes(16);
+    const auto nonceBytes = framedag_auth::randomBytes(16);
     const std::string nonceRaw(reinterpret_cast<const char*>(nonceBytes.data()), nonceBytes.size());
-    const std::string nonceB64 = vision_auth::base64Encode(nonceRaw);
+    const std::string nonceB64 = framedag_auth::base64Encode(nonceRaw);
     const std::string created = formatUtcIso(static_cast<int64_t>(std::time(nullptr)) + timeOffsetSec);
-    const std::string digestRaw = vision_auth::sha1Raw(nonceRaw + created + password);
-    const std::string digestB64 = vision_auth::base64Encode(digestRaw);
+    const std::string digestRaw = framedag_auth::sha1Raw(nonceRaw + created + password);
+    const std::string digestB64 = framedag_auth::base64Encode(digestRaw);
 
     return "<Security s:mustUnderstand=\"1\" "
            "xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
@@ -529,4 +529,4 @@ bool OnvifClient::maintenance(const MaintenanceRequest& req, std::string& messag
     return false;
 }
 
-} // namespace vision_device
+} // namespace framedag_device

@@ -5,7 +5,7 @@ from typing import Any, Dict
 
 import numpy as np
 
-from vision_sandbox.sdk import FrameView, operator
+from framedag_sandbox.sdk import FrameView, operator
 
 
 @operator("color_anomaly_py")

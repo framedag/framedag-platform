@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_CONTROL_PLANE_METADATA_STORE_H_
-#define VISION_CONTROL_PLANE_METADATA_STORE_H_
+#ifndef FRAMEDAG_CONTROL_PLANE_METADATA_STORE_H_
+#define FRAMEDAG_CONTROL_PLANE_METADATA_STORE_H_
 
 #include <cstdint>
 #include <mutex>
@@ -16,7 +16,7 @@
 
 struct sqlite3;
 
-namespace vision_cp {
+namespace framedag_cp {
 
 struct AdminUserRecord {
     std::string id;
@@ -225,7 +225,7 @@ public:
     // Summary counters
     nlohmann::json getStats();
 
-    const vision_auth::CredentialVault& vault() const { return m_vault; }
+    const framedag_auth::CredentialVault& vault() const { return m_vault; }
 
 private:
     bool execSql(const char* sql, std::string& errorOut);
@@ -237,10 +237,10 @@ private:
 
     std::string m_dbPath;
     sqlite3* m_db = nullptr;
-    vision_auth::CredentialVault m_vault;
+    framedag_auth::CredentialVault m_vault;
     mutable std::mutex m_mutex;
 };
 
-} // namespace vision_cp
+} // namespace framedag_cp
 
-#endif // VISION_CONTROL_PLANE_METADATA_STORE_H_
+#endif // FRAMEDAG_CONTROL_PLANE_METADATA_STORE_H_

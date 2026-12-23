@@ -10,8 +10,8 @@ set(PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 
 set(PROTO_FILES
-  vision_common.proto
-  vision_worker.proto
+  framedag_common.proto
+  framedag_worker.proto
 )
 
 set(GEN_SRCS "")
@@ -39,6 +39,6 @@ foreach(PF ${PROTO_FILES})
   list(APPEND GEN_HDRS "${PB_H}" "${GRPC_H}")
 endforeach()
 
-add_library(vision_protos STATIC ${GEN_SRCS} ${GEN_HDRS})
-target_include_directories(vision_protos PUBLIC "${PROTO_GEN_DIR}")
-target_link_libraries(vision_protos PUBLIC PkgConfig::GRPC Threads::Threads)
+add_library(framedag_protos STATIC ${GEN_SRCS} ${GEN_HDRS})
+target_include_directories(framedag_protos PUBLIC "${PROTO_GEN_DIR}")
+target_link_libraries(framedag_protos PUBLIC PkgConfig::GRPC Threads::Threads)

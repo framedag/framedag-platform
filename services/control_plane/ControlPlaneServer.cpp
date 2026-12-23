@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ControlPlaneServer.h"
@@ -26,7 +26,7 @@ namespace websocket = beast::websocket;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
-namespace vision_cp {
+namespace framedag_cp {
 
 namespace {
 
@@ -187,7 +187,7 @@ std::string buildCorsOrigin(const ControlPlaneConfig& cfg, const std::string& or
     return {};
 }
 
-nlohmann::json operatorProtoToJson(const vision::common::OperatorDescriptor& op) {
+nlohmann::json operatorProtoToJson(const framedag::common::OperatorDescriptor& op) {
     nlohmann::json ins = nlohmann::json::array();
     for (const auto& p : op.input_ports()) {
         ins.push_back({{"name", p.name()}, {"type", p.type()}});
@@ -237,15 +237,15 @@ bool ControlPlaneServer::start(std::string& errorOut) {
         return false;
     }
 
-    m_jwtKey = vision_auth::Ed25519KeyPair::loadOrGenerate(m_cfg.jwtKeyPath);
+    m_jwtKey = framedag_auth::Ed25519KeyPair::loadOrGenerate(m_cfg.jwtKeyPath);
 
     if (!m_cfg.oidcIssuer.empty() || !m_cfg.oidcJwksUri.empty() || !m_cfg.staticJwksJson.empty()) {
-        vision_auth::JwksClient::Options opts;
+        framedag_auth::JwksClient::Options opts;
         opts.oidcIssuer = m_cfg.oidcIssuer;
         opts.jwksUri = m_cfg.oidcJwksUri;
         opts.staticJwksJson = m_cfg.staticJwksJson;
         opts.tlsVerify = m_cfg.oidcTlsVerify;
-        m_oidcJwks = std::make_unique<vision_auth::JwksClient>(opts);
+        m_oidcJwks = std::make_unique<framedag_auth::JwksClient>(opts);
     }
 
     // Start gRPC control service
@@ -259,7 +259,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     builder.RegisterService(m_grpcImpl.get());
     m_grpcServer = builder.BuildAndStart();
     if (!m_grpcServer || selectedGrpcPort <= 0) {
-        errorOut = "Failed to bind gRPC VisionControlService on " + grpcAddr;
+        errorOut = "Failed to bind gRPC FrameDAGControlService on " + grpcAddr;
         return false;
     }
     m_boundGrpcPort = static_cast<uint16_t>(selectedGrpcPort);
@@ -300,7 +300,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
                     m_store.updateDevice(existing->value("id", ""), {{"host", sess.remoteIp}, {"port", sess.remotePort}});
                 }
             } else if (m_cfg.gb28181AutoAdopt) {
-                const std::string devId = "dev_gb_" + vision_auth::randomHex(4);
+                const std::string devId = "dev_gb_" + framedag_auth::randomHex(4);
                 m_store.insertDevice({
                     {"id", devId},
                     {"name", "国标设备 " + sess.gbDeviceId},
@@ -373,9 +373,9 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     m_acceptThread = std::thread([this]() { acceptLoop(); });
     m_policyThread = std::thread([this]() { policyLoop(); });
 
-    spdlog::info("VisionControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
+    spdlog::info("FrameDAGControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
                  m_boundHttpPort);
-    spdlog::info("VisionControlPlane gRPC listening on {}:{}", m_cfg.grpcHost, m_boundGrpcPort);
+    spdlog::info("FrameDAGControlPlane gRPC listening on {}:{}", m_cfg.grpcHost, m_boundGrpcPort);
     return true;
 }
 
@@ -427,7 +427,7 @@ void ControlPlaneServer::stop() {
 }
 
 void ControlPlaneServer::fillStreamConfigProto(const nlohmann::json& s,
-                                               vision::worker::StreamConfigRequest* out) {
+                                               framedag::worker::StreamConfigRequest* out) {
     if (!out) return;
     out->set_stream_id(s.value("id", ""));
     out->set_protocol(s.value("protocol", "test_pattern"));
@@ -471,11 +471,11 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
         const uint32_t ssrc = static_cast<uint32_t>(
             std::chrono::steady_clock::now().time_since_epoch().count() & 0x0FFFFFFF);
         grpc::ClientContext rctx;
-        vision::worker::Gb28181ReceiverRequest rreq;
+        framedag::worker::Gb28181ReceiverRequest rreq;
         rreq.set_stream_id(sid);
         rreq.set_bind_ip("127.0.0.1");
         rreq.set_ssrc(ssrc);
-        vision::worker::Gb28181ReceiverReply rrep;
+        framedag::worker::Gb28181ReceiverReply rrep;
         auto rst = stub->OpenGb28181Receiver(&rctx, rreq, &rrep);
         if (!rst.ok() || !rrep.ok()) {
             errorOut = rst.ok() ? rrep.error() : rst.error_message();
@@ -496,9 +496,9 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
     }
 
     grpc::ClientContext ctx;
-    vision::worker::StreamConfigRequest sreq;
+    framedag::worker::StreamConfigRequest sreq;
     fillStreamConfigProto(streamDoc, &sreq);
-    vision::common::StatusReply rep;
+    framedag::common::StatusReply rep;
     auto st = stub->StartStream(&ctx, sreq, &rep);
     if (!st.ok() || !rep.ok()) {
         errorOut = st.ok() ? rep.message() : st.error_message();
@@ -532,9 +532,9 @@ bool ControlPlaneServer::stopStreamInternal(const std::string& streamId, std::st
     if (!waddr.empty()) {
         auto stub = getWorkerStub(waddr);
         grpc::ClientContext ctx;
-        vision::worker::StreamIdRequest sr;
+        framedag::worker::StreamIdRequest sr;
         sr.set_stream_id(streamId);
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         stub->StopStream(&ctx, sr, &rep);
     }
     m_store.updateStreamStatus(streamId, "stopped", 0, 0, 0, 0, "", "", 0);
@@ -617,7 +617,7 @@ void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool for
     auto stub = getWorkerStub(waddr);
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    vision::worker::ActivationUpdateRequest req;
+    framedag::worker::ActivationUpdateRequest req;
     req.set_deployment_id(depId);
     req.set_active(eval.active);
     req.set_target_fps(eval.targetFps);
@@ -626,7 +626,7 @@ void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool for
     req.set_reason(eval.reason);
     req.set_flush_pre_roll(eval.flushPreRoll);
     req.set_motion_config_json(eval.motionConfig.dump());
-    vision::common::StatusReply rep;
+    framedag::common::StatusReply rep;
     stub->SetDeploymentActivation(&ctx, req, &rep);
 }
 
@@ -679,7 +679,7 @@ void ControlPlaneServer::acceptLoop() {
     }
 }
 
-std::shared_ptr<vision::worker::VisionWorkerService::Stub> ControlPlaneServer::getWorkerStub(
+std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> ControlPlaneServer::getWorkerStub(
     const std::string& address) {
     std::lock_guard<std::mutex> lock(m_stubMutex);
     auto it = m_workerStubs.find(address);
@@ -688,8 +688,8 @@ std::shared_ptr<vision::worker::VisionWorkerService::Stub> ControlPlaneServer::g
     args.SetMaxReceiveMessageSize(64 * 1024 * 1024);
     args.SetMaxSendMessageSize(64 * 1024 * 1024);
     auto ch = grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(), args);
-    auto stub = vision::worker::VisionWorkerService::NewStub(ch);
-    std::shared_ptr<vision::worker::VisionWorkerService::Stub> sp(std::move(stub));
+    auto stub = framedag::worker::FrameDAGWorkerService::NewStub(ch);
+    std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> sp(std::move(stub));
     m_workerStubs[address] = sp;
     return sp;
 }
@@ -728,15 +728,15 @@ AuthPrincipal ControlPlaneServer::authenticate(const std::string& authHeader,
     }
     if (token.empty()) return p;
 
-    // 1. Prefixed scoped API Key (vis_sk_<id>.<secret>)
-    if (vision_auth::isApiKeyFormat(token)) {
-        auto parsed = vision_auth::parseApiKey(token);
+    // 1. Prefixed scoped API Key (framedag_sk_<id>.<secret>)
+    if (framedag_auth::isApiKeyFormat(token)) {
+        auto parsed = framedag_auth::parseApiKey(token);
         if (!parsed) return p;
         auto rec = m_store.findApiKeyById(parsed->id);
         if (!rec || rec->revoked) return p;
         if (rec->expiresAt > 0 && rec->expiresAt <= nowSec()) return p;
-        const std::string gotHash = vision_auth::sha256Hex(parsed->secret);
-        if (!vision_auth::constantTimeEquals(gotHash, rec->secretHash)) return p;
+        const std::string gotHash = framedag_auth::sha256Hex(parsed->secret);
+        if (!framedag_auth::constantTimeEquals(gotHash, rec->secretHash)) return p;
         m_store.touchApiKeyLastUsed(rec->id, nowSec());
         p.authenticated = true;
         p.subject = rec->prefix;
@@ -748,13 +748,13 @@ AuthPrincipal ControlPlaneServer::authenticate(const std::string& authHeader,
 
     // 2. Local Ed25519 JWT
     {
-        vision_auth::JwtVerifyOptions opts;
+        framedag_auth::JwtVerifyOptions opts;
         opts.expectedIssuer = m_cfg.jwtIssuer;
         opts.expectedAudience = m_cfg.jwtAudience;
         opts.expectedType = "access";
         nlohmann::json payload;
         std::string err;
-        if (vision_auth::verifyJwtWithJwk(token, m_jwtKey.toPublicJwk(), opts, payload, err)) {
+        if (framedag_auth::verifyJwtWithJwk(token, m_jwtKey.toPublicJwk(), opts, payload, err)) {
             p.authenticated = true;
             p.subject = payload.value("username", payload.value("sub", "admin"));
             p.actorType = "user";
@@ -770,7 +770,7 @@ AuthPrincipal ControlPlaneServer::authenticate(const std::string& authHeader,
 
     // 3. External OIDC / JWKS Bearer JWT
     if (m_oidcJwks) {
-        vision_auth::JwtVerifyOptions opts;
+        framedag_auth::JwtVerifyOptions opts;
         opts.expectedIssuer = m_cfg.oidcIssuer;
         opts.expectedAudience = m_cfg.oidcAudience;
         nlohmann::json payload;
@@ -802,21 +802,21 @@ std::string ControlPlaneServer::issueAccessToken(const std::string& userId,
         {"role", role},
         {"type", "access"},
         {"scopes", scopes},
-        {"jti", vision_auth::randomHex(8)},
+        {"jti", framedag_auth::randomHex(8)},
         {"iat", now},
         {"exp", now + m_cfg.accessTokenTtlSec},
     };
-    return vision_auth::signJwtEd25519(payload, m_jwtKey);
+    return framedag_auth::signJwtEd25519(payload, m_jwtKey);
 }
 
 std::string ControlPlaneServer::createRefreshCookie(const std::string& userId,
                                                     const std::string& familyId) {
-    const std::string rawToken = vision_auth::randomBase64Url(32);
+    const std::string rawToken = framedag_auth::randomBase64Url(32);
     RefreshSessionRecord rec;
-    rec.id = "rt_" + vision_auth::randomHex(8);
+    rec.id = "rt_" + framedag_auth::randomHex(8);
     rec.userId = userId;
-    rec.tokenHash = vision_auth::sha256Hex(rawToken);
-    rec.familyId = familyId.empty() ? ("fam_" + vision_auth::randomHex(8)) : familyId;
+    rec.tokenHash = framedag_auth::sha256Hex(rawToken);
+    rec.familyId = familyId.empty() ? ("fam_" + framedag_auth::randomHex(8)) : familyId;
     rec.revoked = false;
     rec.expiresAt = nowSec() + m_cfg.refreshTokenTtlSec;
     rec.createdAt = nowSec();
@@ -827,15 +827,15 @@ std::string ControlPlaneServer::createRefreshCookie(const std::string& userId,
 std::string ControlPlaneServer::buildSetRefreshCookie(const std::string& rawToken,
                                                       int maxAgeSec) const {
     std::ostringstream oss;
-    oss << "vis_refresh=" << rawToken << "; Path=/v1/auth; HttpOnly; SameSite=Lax; Max-Age="
+    oss << "framedag_refresh=" << rawToken << "; Path=/v1/auth; HttpOnly; SameSite=Lax; Max-Age="
         << maxAgeSec;
     if (m_cfg.cookieSecure) oss << "; Secure";
     return oss.str();
 }
 
-void ControlPlaneServer::handleReportEvent(const vision::common::VisionEvent& ev) {
+void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent& ev) {
     m_eventsReceivedTotal.fetch_add(1, std::memory_order_relaxed);
-    const std::string evId = ev.id().empty() ? ("ev_" + vision_auth::randomHex(6)) : ev.id();
+    const std::string evId = ev.id().empty() ? ("ev_" + framedag_auth::randomHex(6)) : ev.id();
 
     std::string snapshotPath;
     if (!ev.snapshot_jpeg().empty()) {
@@ -865,12 +865,12 @@ void ControlPlaneServer::handleReportEvent(const vision::common::VisionEvent& ev
     });
 
     if (ev.is_hard_example() && !ev.snapshot_jpeg().empty()) {
-        const std::string hxId = "hx_" + vision_auth::randomHex(6);
+        const std::string hxId = "hx_" + framedag_auth::randomHex(6);
         const std::string imgPath =
             (std::filesystem::path(m_cfg.dataDir) / "hard_examples" / (hxId + ".jpg")).string();
         writeFileBytes(imgPath, ev.snapshot_jpeg().data(), ev.snapshot_jpeg().size());
 
-        nlohmann::json anns = vision_core::FramePacket::makeEmptyAnnotations();
+        nlohmann::json anns = framedag_core::FramePacket::makeEmptyAnnotations();
         if (payloadJson.contains("detections") && payloadJson["detections"].is_array()) {
             anns["detections"] = payloadJson["detections"];
         } else if (payloadJson.contains("detection") && payloadJson["detection"].is_object()) {
@@ -897,8 +897,8 @@ void ControlPlaneServer::handleReportEvent(const vision::common::VisionEvent& ev
 
 grpc::Status ControlPlaneServer::GrpcControlImpl::RegisterWorker(
     grpc::ServerContext* /*context*/,
-    const vision::worker::WorkerInfo* request,
-    vision::common::StatusReply* response) {
+    const framedag::worker::WorkerInfo* request,
+    framedag::common::StatusReply* response) {
     WorkerRecord w;
     w.id = request->worker_id();
     w.host = request->host().empty() ? "127.0.0.1" : request->host();
@@ -926,8 +926,8 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::RegisterWorker(
 
 grpc::Status ControlPlaneServer::GrpcControlImpl::Heartbeat(
     grpc::ServerContext* /*context*/,
-    const vision::worker::HeartbeatRequest* request,
-    vision::common::StatusReply* response) {
+    const framedag::worker::HeartbeatRequest* request,
+    framedag::common::StatusReply* response) {
     const bool updated = m_owner->m_store.updateWorkerHeartbeat(
         request->worker_id(), request->cpu_load(), request->active_deployments(),
         request->total_fps(), request->uptime_sec(), nowMs());
@@ -938,8 +938,8 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::Heartbeat(
 
 grpc::Status ControlPlaneServer::GrpcControlImpl::ReportEvent(
     grpc::ServerContext* /*context*/,
-    const vision::common::VisionEvent* request,
-    vision::common::StatusReply* response) {
+    const framedag::common::FrameDAGEvent* request,
+    framedag::common::StatusReply* response) {
     m_owner->handleReportEvent(*request);
 
     // Evaluate cross-stream visual cascade rules
@@ -948,7 +948,7 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::ReportEvent(
     for (const auto& p : m_owner->m_store.listPolicies()) {
         polMap[p.value("id", "")] = p;
     }
-    auto woken = m_owner->m_policyEngine.onVisionEvent(
+    auto woken = m_owner->m_policyEngine.onFrameDAGEvent(
         request->deployment_id(), request->kind(), request->confidence(), deps, polMap, nowMs());
     for (const auto& depId : woken) {
         if (auto d = m_owner->m_store.findDeployment(depId)) {
@@ -963,8 +963,8 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::ReportEvent(
 
 grpc::Status ControlPlaneServer::GrpcControlImpl::ReportStreamStatus(
     grpc::ServerContext* /*context*/,
-    const vision::common::StreamStatusEvent* request,
-    vision::common::StatusReply* response) {
+    const framedag::common::StreamStatusEvent* request,
+    framedag::common::StatusReply* response) {
     const int64_t ts = request->timestamp_ms() > 0 ? request->timestamp_ms() : nowMs();
     m_owner->m_store.updateStreamStatus(
         request->stream_id(), request->status(), request->fps(), request->bitrate_kbps(),
@@ -1008,11 +1008,11 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
 
         auto stub = getWorkerStub(workerAddr);
         grpc::ClientContext ctx;
-        vision::worker::OverlayFrameRequest req;
+        framedag::worker::OverlayFrameRequest req;
         req.set_deployment_id(deploymentId);
         auto reader = stub->StreamOverlay(&ctx, req);
 
-        vision::worker::OverlayFrame frame;
+        framedag::worker::OverlayFrame frame;
         while (m_running.load() && reader->Read(&frame)) {
             nlohmann::json msg = {
                 {"deploymentId", frame.deployment_id()},
@@ -1022,7 +1022,7 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
                 {"height", frame.height()},
                 {"fps", frame.fps()},
                 {"droppedFrames", frame.dropped_frames()},
-                {"previewJpegBase64", vision_auth::base64Encode(frame.preview_jpeg())},
+                {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
                 {"annotations", parseJsonSafe(frame.annotations_json(), nlohmann::json::object())},
                 {"nodeTimings", parseJsonSafe(frame.node_timings_json(), nlohmann::json::array())},
             };
@@ -1103,10 +1103,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
                 auto stub = getWorkerStub(workerAddr);
                 grpc::ClientContext ctx;
-                vision::worker::OverlayFrameRequest oreq;
+                framedag::worker::OverlayFrameRequest oreq;
                 oreq.set_deployment_id(m[1].str());
                 auto reader = stub->StreamOverlay(&ctx, oreq);
-                vision::worker::OverlayFrame frame;
+                framedag::worker::OverlayFrame frame;
                 while (m_running.load() && reader->Read(&frame)) {
                     nlohmann::json msg = {
                         {"deploymentId", frame.deployment_id()},
@@ -1116,7 +1116,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         {"height", frame.height()},
                         {"fps", frame.fps()},
                         {"droppedFrames", frame.dropped_frames()},
-                        {"previewJpegBase64", vision_auth::base64Encode(frame.preview_jpeg())},
+                        {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
                         {"annotations",
                          parseJsonSafe(frame.annotations_json(), nlohmann::json::object())},
                         {"nodeTimings",
@@ -1159,9 +1159,9 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 // Ensure stream is started before previewing
                 {
                     grpc::ClientContext sctx;
-                    vision::worker::StreamConfigRequest sreq;
+                    framedag::worker::StreamConfigRequest sreq;
                     fillStreamConfigProto(*streamDoc, &sreq);
-                    vision::common::StatusReply srep;
+                    framedag::common::StatusReply srep;
                     stub->StartStream(&sctx, sreq, &srep);
                 }
 
@@ -1171,10 +1171,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 ws.text(true);
 
                 grpc::ClientContext ctx;
-                vision::worker::StreamIdRequest preq;
+                framedag::worker::StreamIdRequest preq;
                 preq.set_stream_id(sid);
                 auto reader = stub->StreamPreview(&ctx, preq);
-                vision::worker::OverlayFrame frame;
+                framedag::worker::OverlayFrame frame;
                 while (m_running.load() && reader->Read(&frame)) {
                     nlohmann::json msg = {
                         {"streamId", sid},
@@ -1183,7 +1183,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         {"width", frame.width()},
                         {"height", frame.height()},
                         {"fps", frame.fps()},
-                        {"previewJpegBase64", vision_auth::base64Encode(frame.preview_jpeg())},
+                        {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
                     };
                     ws.write(net::buffer(msg.dump()), ec);
                     if (ec) {
@@ -1221,7 +1221,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::get && path == "/health") {
             send(makeJsonResp(http::status::ok,
                               {{"status", "ok"},
-                               {"service", "vision_control_plane"},
+                               {"service", "framedag_control_plane"},
                                {"stats", m_store.getStats()}},
                               cors));
             return;
@@ -1230,24 +1230,24 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::get && path == "/metrics") {
             auto stats = m_store.getStats();
             std::ostringstream oss;
-            oss << "# TYPE vision_http_requests_total counter\n"
-                << "vision_http_requests_total " << m_httpRequestsTotal.load() << "\n"
-                << "# TYPE vision_events_received_total counter\n"
-                << "vision_events_received_total " << m_eventsReceivedTotal.load() << "\n"
-                << "# TYPE vision_ws_clients_active gauge\n"
-                << "vision_ws_clients_active " << m_wsClientsActive.load() << "\n"
-                << "# TYPE vision_models_total gauge\n"
-                << "vision_models_total " << stats.value("models", 0) << "\n"
-                << "# TYPE vision_pipelines_total gauge\n"
-                << "vision_pipelines_total " << stats.value("pipelines", 0) << "\n"
-                << "# TYPE vision_deployments_active gauge\n"
-                << "vision_deployments_active " << stats.value("activeDeployments", 0) << "\n"
-                << "# TYPE vision_workers_total gauge\n"
-                << "vision_workers_total " << stats.value("workers", 0) << "\n"
-                << "# TYPE vision_hard_examples_total gauge\n"
-                << "vision_hard_examples_total " << stats.value("hardExamples", 0) << "\n";
+            oss << "# TYPE framedag_http_requests_total counter\n"
+                << "framedag_http_requests_total " << m_httpRequestsTotal.load() << "\n"
+                << "# TYPE framedag_events_received_total counter\n"
+                << "framedag_events_received_total " << m_eventsReceivedTotal.load() << "\n"
+                << "# TYPE framedag_ws_clients_active gauge\n"
+                << "framedag_ws_clients_active " << m_wsClientsActive.load() << "\n"
+                << "# TYPE framedag_models_total gauge\n"
+                << "framedag_models_total " << stats.value("models", 0) << "\n"
+                << "# TYPE framedag_pipelines_total gauge\n"
+                << "framedag_pipelines_total " << stats.value("pipelines", 0) << "\n"
+                << "# TYPE framedag_deployments_active gauge\n"
+                << "framedag_deployments_active " << stats.value("activeDeployments", 0) << "\n"
+                << "# TYPE framedag_workers_total gauge\n"
+                << "framedag_workers_total " << stats.value("workers", 0) << "\n"
+                << "# TYPE framedag_hard_examples_total gauge\n"
+                << "framedag_hard_examples_total " << stats.value("hardExamples", 0) << "\n";
             for (const auto& w : m_store.listWorkers()) {
-                oss << "vision_worker_fps{worker_id=\"" << w.id << "\"} " << w.totalFps << "\n";
+                oss << "framedag_worker_fps{worker_id=\"" << w.id << "\"} " << w.totalFps << "\n";
             }
             send(makeBinaryResp(http::status::ok, "text/plain; version=0.0.4", oss.str(), "",
                                 cors));
@@ -1269,7 +1269,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             send(makeJsonResp(http::status::ok,
                               {{"passwordLogin", true},
-                               {"apiKeyPrefix", "vis_sk_"},
+                               {"apiKeyPrefix", "framedag_sk_"},
                                {"availableScopes", kAllAdminScopes},
                                {"oidc", oidcCfg}},
                               cors));
@@ -1281,7 +1281,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             const std::string username = body.value("username", "");
             const std::string password = body.value("password", "");
             auto user = m_store.findUserByUsername(username);
-            if (!user || !vision_auth::verifyPasswordScrypt(password, user->passwordHash)) {
+            if (!user || !framedag_auth::verifyPasswordScrypt(password, user->passwordHash)) {
                 m_store.appendAuditLog(username.empty() ? "unknown" : username, "user",
                                        "auth.login", "session", "denied", "invalid_credentials");
                 send(makeJsonResp(http::status::unauthorized,
@@ -1305,13 +1305,13 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
 
         if (req.method() == http::verb::post && path == "/v1/auth/refresh") {
-            const std::string rawTok = extractCookie(cookieHeader, "vis_refresh");
+            const std::string rawTok = extractCookie(cookieHeader, "framedag_refresh");
             if (rawTok.empty()) {
                 send(makeJsonResp(http::status::unauthorized,
                                   {{"error", "missing_refresh_cookie"}}, cors));
                 return;
             }
-            const std::string hash = vision_auth::sha256Hex(rawTok);
+            const std::string hash = framedag_auth::sha256Hex(rawTok);
             auto sess = m_store.findRefreshSessionByHash(hash);
             if (!sess) {
                 send(makeJsonResp(http::status::unauthorized,
@@ -1347,9 +1347,9 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
 
         if (req.method() == http::verb::post && path == "/v1/auth/logout") {
-            const std::string rawTok = extractCookie(cookieHeader, "vis_refresh");
+            const std::string rawTok = extractCookie(cookieHeader, "framedag_refresh");
             if (!rawTok.empty()) {
-                auto sess = m_store.findRefreshSessionByHash(vision_auth::sha256Hex(rawTok));
+                auto sess = m_store.findRefreshSessionByHash(framedag_auth::sha256Hex(rawTok));
                 if (sess) m_store.revokeRefreshFamily(sess->familyId);
             }
             send(makeJsonResp(http::status::ok, {{"ok", true}}, cors,
@@ -1384,7 +1384,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (!m_cfg.oidcClientSecret.empty())
                 form.emplace_back("client_secret", m_cfg.oidcClientSecret);
             auto tokRes =
-                vision_auth::httpPostFormJson(disc->tokenEndpoint, form, 4000, m_cfg.oidcTlsVerify);
+                framedag_auth::httpPostFormJson(disc->tokenEndpoint, form, 4000, m_cfg.oidcTlsVerify);
             if (!tokRes.ok || !tokRes.body.contains("id_token")) {
                 send(makeJsonResp(http::status::unauthorized,
                                   {{"error", "oidc_exchange_failed"}, {"detail", tokRes.error}},
@@ -1392,7 +1392,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 return;
             }
             const std::string idToken = tokRes.body.value("id_token", "");
-            vision_auth::JwtVerifyOptions vopts;
+            framedag_auth::JwtVerifyOptions vopts;
             vopts.expectedIssuer = m_cfg.oidcIssuer;
             vopts.expectedAudience = m_cfg.oidcClientId;
             nlohmann::json claims;
@@ -1404,7 +1404,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             const std::string uname =
                 claims.value("preferred_username", claims.value("email", claims.value("sub", "oidc")));
-            const std::string uid = "oidc_" + vision_auth::sha256Hex(uname).substr(0, 12);
+            const std::string uid = "oidc_" + framedag_auth::sha256Hex(uname).substr(0, 12);
             m_store.upsertUser(uid, uname, "oidc-external", "admin");
             const std::string accessToken = issueAccessToken(uid, uname, "admin", kAllAdminScopes);
             const std::string cookie = createRefreshCookie(uid);
@@ -1470,7 +1470,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::post && path == "/v1/api-keys") {
             if (!requireScope("keys:manage")) return;
             auto body = parseJsonSafe(req.body());
-            auto gen = vision_auth::generateApiKey();
+            auto gen = framedag_auth::generateApiKey();
             ApiKeyRecord rec;
             rec.id = gen.id;
             rec.name = body.value("name", "api-key");
@@ -1583,7 +1583,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/models") {
             if (!requireScope("models:write")) return;
-            const std::string modelId = "mdl_" + vision_auth::randomHex(6);
+            const std::string modelId = "mdl_" + framedag_auth::randomHex(6);
             std::string name = "model.onnx";
             std::string version = "v1";
             std::string task = "detect";
@@ -1599,7 +1599,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 if (body.contains("labels") && body["labels"].is_array()) labels = body["labels"];
                 const std::string b64 = body.value("contentBase64", "");
                 if (!b64.empty()) {
-                    auto decoded = vision_auth::base64Decode(b64);
+                    auto decoded = framedag_auth::base64Decode(b64);
                     if (!decoded) {
                         send(makeJsonResp(http::status::bad_request,
                                           {{"error", "invalid_base64"}}, cors));
@@ -1628,7 +1628,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                   {{"error", "failed_to_save_model"}}, cors));
                 return;
             }
-            const std::string sha = vision_auth::sha256Hex(rawBytes);
+            const std::string sha = framedag_auth::sha256Hex(rawBytes);
             nlohmann::json modelDoc = {
                 {"id", modelId},
                 {"name", name},
@@ -1692,7 +1692,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto body = parseJsonSafe(req.body());
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
-                vision::worker::BenchmarkModelRequest breq;
+                framedag::worker::BenchmarkModelRequest breq;
                 breq.set_model_id(m[1].str());
                 breq.set_model_path(mdl->value("filePath", ""));
                 breq.set_backend(body.value("backend", "cpu"));
@@ -1700,7 +1700,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 breq.set_input_height(body.value("inputHeight", 64));
                 breq.set_warmup_runs(body.value("warmupRuns", 3));
                 breq.set_benchmark_runs(body.value("benchmarkRuns", 10));
-                vision::worker::BenchmarkModelReply brep;
+                framedag::worker::BenchmarkModelReply brep;
                 auto status = stub->BenchmarkModel(&ctx, breq, &brep);
                 if (!status.ok() || !brep.ok()) {
                     send(makeJsonResp(
@@ -1711,7 +1711,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     return;
                 }
                 nlohmann::json rec = {
-                    {"id", "bm_" + vision_auth::randomHex(6)},
+                    {"id", "bm_" + framedag_auth::randomHex(6)},
                     {"modelId", m[1].str()},
                     {"backend", brep.backend()},
                     {"workerId", w->id},
@@ -1742,11 +1742,11 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::post && path == "/v1/pipelines") {
             if (!requireScope("pipelines:write")) return;
             auto body = parseJsonSafe(req.body());
-            const std::string id = body.value("id", "pipe_" + vision_auth::randomHex(6));
+            const std::string id = body.value("id", "pipe_" + framedag_auth::randomHex(6));
             auto dag = body.contains("dag") ? body["dag"] : body;
-            vision_core::DagSpec parsed;
+            framedag_core::DagSpec parsed;
             std::string verr;
-            if (!vision_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
+            if (!framedag_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
                 send(makeJsonResp(http::status::bad_request,
                                   {{"error", "invalid_dag"}, {"detail", verr}}, cors));
                 return;
@@ -1789,9 +1789,9 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     return;
                 }
                 auto dag = body.contains("dag") ? body["dag"] : (*existing)["dag"];
-                vision_core::DagSpec parsed;
+                framedag_core::DagSpec parsed;
                 std::string verr;
-                if (!vision_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
+                if (!framedag_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
                     send(makeJsonResp(http::status::bad_request,
                                       {{"error", "invalid_dag"}, {"detail", verr}}, cors));
                     return;
@@ -1829,13 +1829,13 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 }
                 std::string imageBytes;
                 if (body.contains("imageBase64") && body["imageBase64"].is_string()) {
-                    auto dec = vision_auth::base64Decode(body["imageBase64"].get<std::string>());
+                    auto dec = framedag_auth::base64Decode(body["imageBase64"].get<std::string>());
                     if (dec) imageBytes = std::move(*dec);
                 }
                 const auto dagJson = body.contains("dag") ? body["dag"] : (*p)["dag"];
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
-                vision::worker::DebugFrameRequest dreq;
+                framedag::worker::DebugFrameRequest dreq;
                 dreq.set_pipeline_json(dagJson.dump());
                 if (!imageBytes.empty()) {
                     dreq.set_image_bytes(imageBytes.data(), imageBytes.size());
@@ -1843,7 +1843,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 for (const auto& [mid, mp] : collectModelPaths()) {
                     (*dreq.mutable_model_paths())[mid] = mp;
                 }
-                vision::worker::DebugFrameReply drep;
+                framedag::worker::DebugFrameReply drep;
                 auto st = stub->DebugSingleFrame(&ctx, dreq, &drep);
                 if (!st.ok() || !drep.ok()) {
                     send(makeJsonResp(
@@ -1859,7 +1859,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                         {"nodeId", n.node_id()},
                         {"nodeType", n.node_type()},
                         {"durationUs", n.duration_us()},
-                        {"previewJpegBase64", vision_auth::base64Encode(n.preview_jpeg())},
+                        {"previewJpegBase64", framedag_auth::base64Encode(n.preview_jpeg())},
                         {"annotations",
                          parseJsonSafe(n.annotations_json(), nlohmann::json::object())},
                         {"error", n.error()},
@@ -1904,7 +1904,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                   {{"error", "no_worker_available"}}, cors));
                 return;
             }
-            const std::string depId = body.value("id", "dep_" + vision_auth::randomHex(6));
+            const std::string depId = body.value("id", "dep_" + framedag_auth::randomHex(6));
             const std::string streamId = body.value("streamId", "");
             const std::string policyId = body.value("policyId", "");
             auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
@@ -1940,7 +1940,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (body.value("autoStart", true)) {
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
-                vision::worker::DeployRequest dreq;
+                framedag::worker::DeployRequest dreq;
                 dreq.set_deployment_id(depId);
                 dreq.set_pipeline_id(pipeId);
                 dreq.set_pipeline_json(dag.dump());
@@ -1962,7 +1962,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 ia->set_reason(initEval.reason);
                 ia->set_motion_config_json(initEval.motionConfig.dump());
 
-                vision::common::StatusReply drep;
+                framedag::common::StatusReply drep;
                 auto st = stub->DeployPipeline(&ctx, dreq, &drep);
                 if (st.ok() && drep.ok()) {
                     m_store.updateDeploymentStatus(depId, "running");
@@ -1998,9 +1998,9 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (!waddr.empty()) {
                         auto stub = getWorkerStub(waddr);
                         grpc::ClientContext ctx;
-                        vision::worker::StopDeployRequest sreq;
+                        framedag::worker::StopDeployRequest sreq;
                         sreq.set_deployment_id(m[1].str());
-                        vision::common::StatusReply srep;
+                        framedag::common::StatusReply srep;
                         stub->StopPipeline(&ctx, sreq, &srep);
                     }
                 }
@@ -2026,10 +2026,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 }
                 auto stub = getWorkerStub(waddr);
                 grpc::ClientContext ctx;
-                vision::common::StatusReply rep;
+                framedag::common::StatusReply rep;
                 grpc::Status st;
                 if (act == "start") {
-                    vision::worker::DeployRequest dreq;
+                    framedag::worker::DeployRequest dreq;
                     dreq.set_deployment_id(depId);
                     dreq.set_pipeline_id(d->value("pipelineId", ""));
                     dreq.set_pipeline_json((*d)["dag"].dump());
@@ -2039,7 +2039,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     st = stub->DeployPipeline(&ctx, dreq, &rep);
                     if (st.ok() && rep.ok()) m_store.updateDeploymentStatus(depId, "running");
                 } else {
-                    vision::worker::StopDeployRequest sreq;
+                    framedag::worker::StopDeployRequest sreq;
                     sreq.set_deployment_id(depId);
                     st = stub->StopPipeline(&ctx, sreq, &rep);
                     if (st.ok()) m_store.updateDeploymentStatus(depId, "stopped");
@@ -2091,11 +2091,11 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (!waddr.empty()) {
                         auto stub = getWorkerStub(waddr);
                         grpc::ClientContext ctx;
-                        vision::worker::UpdateNodeConfigRequest ureq;
+                        framedag::worker::UpdateNodeConfigRequest ureq;
                         ureq.set_deployment_id(depId);
                         ureq.set_node_id(nodeId);
                         ureq.set_patch_json(patch.dump());
-                        vision::common::StatusReply urep;
+                        framedag::common::StatusReply urep;
                         auto st = stub->UpdateNodeConfig(&ctx, ureq, &urep);
                         liveUpdated = st.ok() && urep.ok();
                         detail = st.ok() ? urep.message() : st.error_message();
@@ -2157,7 +2157,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 const bool addHard = (fb == "add_hard_example" || body.value("addHardExample", false));
                 m_store.updateEventFeedback(m[1].str(), fb, addHard);
                 if (addHard && !ev->value("snapshotPath", "").empty()) {
-                    const std::string hxId = "hx_" + vision_auth::randomHex(6);
+                    const std::string hxId = "hx_" + framedag_auth::randomHex(6);
                     const std::string dstPath =
                         (std::filesystem::path(m_cfg.dataDir) / "hard_examples" / (hxId + ".jpg"))
                             .string();
@@ -2217,7 +2217,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (!requireScope("datasets:export")) return;
             const std::string fmt = query.count("format") ? query["format"] : "yolo";
             auto items = m_store.listHardExamples("", 500);
-            vision_core::ZipWriter zip;
+            framedag_core::ZipWriter zip;
 
             if (fmt == "coco") {
                 nlohmann::json images = nlohmann::json::array();
@@ -2238,7 +2238,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     const int h = full->value("imageHeight", 360);
                     images.push_back(
                         {{"id", imgId}, {"file_name", fname}, {"width", w}, {"height", h}});
-                    auto anns = vision_core::FramePacket::toCocoAnnotations(
+                    auto anns = framedag_core::FramePacket::toCocoAnnotations(
                         imgId, (*full)["annotations"], w, h, annId);
                     for (auto& a : anns) {
                         const std::string lbl = full->value("label", "object");
@@ -2277,7 +2277,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     }
                     zip.addFile("images/train/" + id + ".jpg",
                                 reinterpret_cast<const uint8_t*>(imgBytes.data()), imgBytes.size());
-                    const std::string txt = vision_core::FramePacket::toYoloTxt(
+                    const std::string txt = framedag_core::FramePacket::toYoloTxt(
                         (*full)["annotations"], full->value("imageWidth", 640),
                         full->value("imageHeight", 360));
                     zip.addText("labels/train/" + id + ".txt", txt);
@@ -2295,7 +2295,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                    "ok", std::to_string(items.size()) + " items");
             std::string body(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size());
             send(makeBinaryResp(http::status::ok, "application/zip", std::move(body),
-                                "attachment; filename=\"visionflow_" + fmt + ".zip\"", cors));
+                                "attachment; filename=\"framedag_" + fmt + ".zip\"", cors));
             return;
         }
 
@@ -2339,7 +2339,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::post && path == "/v1/streams") {
             if (!requireScope("streams:write")) return;
             auto body = parseJsonSafe(req.body());
-            const std::string sid = body.value("id", "str_" + vision_auth::randomHex(6));
+            const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(6));
             body["id"] = sid;
             if (!m_store.insertStream(body)) {
                 send(makeJsonResp(http::status::conflict, {{"error", "stream_exists"}}, cors));
@@ -2387,9 +2387,9 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (!waddr.empty()) {
                         auto stub = getWorkerStub(waddr);
                         grpc::ClientContext ctx;
-                        vision::worker::StreamIdRequest sr;
+                        framedag::worker::StreamIdRequest sr;
                         sr.set_stream_id(sid);
-                        vision::common::StatusReply rep;
+                        framedag::common::StatusReply rep;
                         stub->StopStream(&ctx, sr, &rep);
                     }
                 }
@@ -2417,14 +2417,14 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto stub = getWorkerStub(waddr);
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
-                vision::worker::ProbeStreamRequest preq;
+                framedag::worker::ProbeStreamRequest preq;
                 preq.set_stream_id(sid);
                 preq.set_protocol(s->value("protocol", "test_pattern"));
                 preq.set_uri(s->value("uri", ""));
                 preq.set_auth_json(s->value("auth", nlohmann::json::object()).dump());
                 preq.set_extra_json(s->value("extra", nlohmann::json::object()).dump());
                 preq.set_timeout_ms(8000);
-                vision::worker::ProbeStreamReply prep;
+                framedag::worker::ProbeStreamReply prep;
                 auto st = stub->ProbeStream(&ctx, preq, &prep);
                 if (!st.ok() || !prep.ok()) {
                     const std::string emsg = st.ok() ? prep.error() : st.error_message();
@@ -2455,7 +2455,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     http::status::ok,
                     {{"ok", true},
                      {"info", pinfo},
-                     {"firstFrameJpegBase64", vision_auth::base64Encode(info.first_frame_jpeg())},
+                     {"firstFrameJpegBase64", framedag_auth::base64Encode(info.first_frame_jpeg())},
                      {"stream", *m_store.findStream(sid, false)}},
                     cors));
                 return;
@@ -2505,7 +2505,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::post && path == "/v1/policies") {
             if (!requireScope("policies:write")) return;
             auto body = parseJsonSafe(req.body());
-            const std::string pid = body.value("id", "pol_" + vision_auth::randomHex(6));
+            const std::string pid = body.value("id", "pol_" + framedag_auth::randomHex(6));
             body["id"] = pid;
             if (!m_store.insertPolicy(body)) {
                 send(makeJsonResp(http::status::conflict, {{"error", "policy_exists"}}, cors));
@@ -2653,7 +2653,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             for (const auto& depId : matched) {
                 if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
             }
-            const std::string trgId = "trg_" + vision_auth::randomHex(6);
+            const std::string trgId = "trg_" + framedag_auth::randomHex(6);
             m_store.insertTriggerLog({
                 {"id", trgId},
                 {"eventType", ev.eventType},
@@ -2732,13 +2732,13 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                   {{"error", "no_worker_available"}}, cors));
                 return;
             }
-            const std::string scanId = "scan_" + vision_auth::randomHex(5);
+            const std::string scanId = "scan_" + framedag_auth::randomHex(5);
             auto stub = getWorkerStub(waddr);
             grpc::ClientContext ctx;
             const int timeoutMs = body.value("timeoutMs", 2000);
             ctx.set_deadline(std::chrono::system_clock::now() +
                              std::chrono::milliseconds(timeoutMs + 4000));
-            vision::worker::ScanDevicesRequest sreq;
+            framedag::worker::ScanDevicesRequest sreq;
             if (body.contains("protocols") && body["protocols"].is_array()) {
                 for (const auto& p : body["protocols"]) {
                     if (p.is_string()) sreq.add_protocols(p.get<std::string>());
@@ -2752,7 +2752,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
             nlohmann::json items = nlohmann::json::array();
             auto reader = stub->ScanDevices(&ctx, sreq);
-            vision::common::DiscoveredDevice d;
+            framedag::common::DiscoveredDevice d;
             while (reader->Read(&d)) {
                 nlohmann::json item = {
                     {"protocol", d.protocol()},
@@ -2805,7 +2805,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::post && path == "/v1/devices") {
             if (!requireScope("devices:write")) return;
             auto body = parseJsonSafe(req.body());
-            const std::string id = body.value("id", "dev_" + vision_auth::randomHex(5));
+            const std::string id = body.value("id", "dev_" + framedag_auth::randomHex(5));
             body["id"] = id;
             if (!body.contains("name") || body.value("name", "").empty()) {
                 body["name"] = body.value("host", body.value("gbDeviceId", id));
@@ -2881,7 +2881,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                             m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
                         }
                     } else {
-                        devId = "dev_" + vision_auth::randomHex(5);
+                        devId = "dev_" + framedag_auth::randomHex(5);
                         nlohmann::json doc = item;
                         doc["id"] = devId;
                         if (!doc.contains("name") || doc.value("name", "").empty()) {
@@ -2928,7 +2928,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                             const auto& ch = chs[0];
                             if (ch["streams"].empty() && !ch["profiles"].empty()) {
                                 const auto& prof = ch["profiles"][0];
-                                const std::string sid = "str_" + vision_auth::randomHex(5);
+                                const std::string sid = "str_" + framedag_auth::randomHex(5);
                                 const std::string proto = item.value("protocol", "rtsp");
                                 const std::string sProto = (proto == "v4l2") ? "v4l2"
                                                            : (proto == "gb28181") ? "gb28181"
@@ -3067,7 +3067,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto stub = getWorkerStub(waddr);
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(8));
-                vision::worker::ProbeDeviceRequest preq;
+                framedag::worker::ProbeDeviceRequest preq;
                 preq.set_protocol(proto);
                 preq.set_host(dev->value("host", ""));
                 preq.set_port(dev->value("port", 80));
@@ -3075,7 +3075,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 preq.set_xaddr(dev->value("xaddr", ""));
                 preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
                 preq.set_timeout_ms(5000);
-                vision::worker::ProbeDeviceReply prep;
+                framedag::worker::ProbeDeviceReply prep;
                 auto st = stub->ProbeDevice(&ctx, preq, &prep);
                 if (!st.ok() || !prep.ok()) {
                     send(makeJsonResp(http::status::bad_gateway,
@@ -3138,7 +3138,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 const std::string sProto = (devProto == "gb28181") ? "gb28181"
                                            : (devProto == "v4l2") ? "v4l2"
                                                                   : "rtsp";
-                const std::string sid = body.value("id", "str_" + vision_auth::randomHex(5));
+                const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(5));
                 const std::string sName = body.value(
                     "name", ch->value("name", sid) + (wantProfile == "sub" ? " (子码流)" : " (主码流)"));
                 m_store.insertStream({
@@ -3194,7 +3194,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto stub = getWorkerStub(waddr);
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
-                vision::worker::PtzControlRequest preq;
+                framedag::worker::PtzControlRequest preq;
                 preq.set_protocol(proto);
                 preq.set_host(dev->value("host", ""));
                 preq.set_port(dev->value("port", 80));
@@ -3205,7 +3205,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 preq.set_action(action);
                 preq.set_speed(speed);
                 preq.set_preset_id(presetId);
-                vision::common::StatusReply rep;
+                framedag::common::StatusReply rep;
                 auto st = stub->ControlDevicePtz(&ctx, preq, &rep);
                 const bool ok = st.ok() && rep.ok();
                 send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
@@ -3232,14 +3232,14 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto stub = getWorkerStub(waddr);
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
-                vision::worker::DeviceMaintenanceRequest mreq;
+                framedag::worker::DeviceMaintenanceRequest mreq;
                 mreq.set_protocol(dev->value("protocol", "onvif"));
                 mreq.set_host(dev->value("host", ""));
                 mreq.set_port(dev->value("port", 80));
                 mreq.set_xaddr(dev->value("xaddr", ""));
                 mreq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
                 mreq.set_action(action);
-                vision::common::StatusReply rep;
+                framedag::common::StatusReply rep;
                 auto st = stub->DeviceMaintenance(&ctx, mreq, &rep);
                 const bool ok = st.ok() && rep.ok();
                 m_store.appendAuditLog(principal.subject, principal.actorType,
@@ -3265,4 +3265,4 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
     }
 }
 
-} // namespace vision_cp
+} // namespace framedag_cp

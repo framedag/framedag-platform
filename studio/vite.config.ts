@@ -13,13 +13,13 @@ export default defineConfig({
   server: {
     port: 5174,
     proxy: {
-      '/vision-api': {
+      '/framedag-api': {
         target: 'http://127.0.0.1:4000',
         changeOrigin: true,
         ws: true,
-        rewrite: (p) => p.replace(/^\/vision-api/, ''),
+        rewrite: (p) => p.replace(/^\/framedag-api/, ''),
         cookiePathRewrite: {
-          '/v1/auth': '/vision-api/v1/auth',
+          '/v1/auth': '/framedag-api/v1/auth',
         },
       },
     },

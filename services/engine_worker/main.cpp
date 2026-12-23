@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include <atomic>
@@ -20,7 +20,7 @@ void onSignal(int) { g_stop.store(true); }
 
 int main(int argc, char** argv)
 {
-    vision_engine::WorkerConfig cfg;
+    framedag_engine::WorkerConfig cfg;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--worker-id" && i + 1 < argc) cfg.workerId = argv[++i];
@@ -36,11 +36,11 @@ int main(int argc, char** argv)
         }
     }
 
-    vision_engine::WorkerService service(cfg);
+    framedag_engine::WorkerService service(cfg);
     std::vector<std::string> pluginErrs;
     service.init(pluginErrs);
     for (const auto& e : pluginErrs) {
-        std::cerr << "[vision_worker] plugin warning: " << e << "\n";
+        std::cerr << "[framedag_worker] plugin warning: " << e << "\n";
     }
 
     int boundPort = 0;
@@ -52,7 +52,7 @@ int main(int argc, char** argv)
     builder.RegisterService(&service);
     auto server = builder.BuildAndStart();
     if (!server) {
-        std::cerr << "Failed to start vision_worker gRPC server\n";
+        std::cerr << "Failed to start framedag_worker gRPC server\n";
         return 1;
     }
 
@@ -60,7 +60,7 @@ int main(int argc, char** argv)
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    std::cout << "vision_worker (" << cfg.workerId << ") listening on "
+    std::cout << "framedag_worker (" << cfg.workerId << ") listening on "
               << cfg.grpcIp << ":" << boundPort
               << " operators=" << service.plugins()->listOperators().size() << std::endl;
 

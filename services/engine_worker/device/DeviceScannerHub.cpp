@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "DeviceScannerHub.h"
@@ -15,7 +15,7 @@
 #include "OnvifClient.h"
 #include "SADPScanner.h"
 
-namespace vision_device {
+namespace framedag_device {
 
 namespace {
 std::string normKey(std::string s) {
@@ -80,4 +80,4 @@ std::vector<DiscoveredDeviceInfo> DeviceScannerHub::scan(
     return merged;
 }
 
-} // namespace vision_device
+} // namespace framedag_device

@@ -100,7 +100,7 @@ def _model_proto(graph_bytes: bytes, opset_ver: int = 17) -> bytes:
     opset = _int_field(2, opset_ver)  # version = 2, domain default ""
     return (
         _int_field(1, 8)  # ir_version = 8
-        + _str_field(2, "visionflow-test-gen")
+        + _str_field(2, "framedag-test-gen")
         + _bytes_field(7, graph_bytes)
         + _bytes_field(8, opset)
     )

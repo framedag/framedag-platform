@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_STREAM_TYPES_H_
-#define VISION_STREAM_TYPES_H_
+#ifndef FRAMEDAG_STREAM_TYPES_H_
+#define FRAMEDAG_STREAM_TYPES_H_
 
 #include <cstdint>
 #include <string>
@@ -10,7 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
-namespace vision_engine {
+namespace framedag_engine {
 
 struct StreamConfig {
     std::string streamId;
@@ -92,6 +92,6 @@ struct ActivationUpdate {
     MotionConfig motion;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_TYPES_H_
+#endif // FRAMEDAG_STREAM_TYPES_H_

@@ -12,7 +12,7 @@ pkg_check_modules(NICE REQUIRED IMPORTED_TARGET nice)
 pkg_check_modules(SRTP2 REQUIRED IMPORTED_TARGET libsrtp2)
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 
-add_library(vision_engine_lib STATIC
+add_library(framedag_engine_lib STATIC
   MediaSource.cpp
   DagExecutor.cpp
   WorkerService.cpp
@@ -30,25 +30,25 @@ add_library(vision_engine_lib STATIC
   device/DeviceScannerHub.cpp
 )
 
-target_include_directories(vision_engine_lib
+target_include_directories(framedag_engine_lib
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/stream"
     "${CMAKE_CURRENT_SOURCE_DIR}/device"
-    "${VISION_ORT_DIR}/include"
+    "${FRAMEDAG_ORT_DIR}/include"
     ${Boost_INCLUDE_DIRS}
 )
 
-target_link_directories(vision_engine_lib
+target_link_directories(framedag_engine_lib
   PUBLIC
-    "${VISION_ORT_DIR}/lib"
+    "${FRAMEDAG_ORT_DIR}/lib"
 )
 
-target_link_libraries(vision_engine_lib
+target_link_libraries(framedag_engine_lib
   PUBLIC
-    vision_core
-    vision_protos
-    vision_auth
+    framedag_core
+    framedag_protos
+    framedag_auth
     onnxruntime
     ${OpenCV_LIBS}
     Boost::system
@@ -64,13 +64,13 @@ target_link_libraries(vision_engine_lib
     Threads::Threads
 )
 
-set_target_properties(vision_engine_lib PROPERTIES
-  BUILD_RPATH "${VISION_ORT_DIR}/lib"
+set_target_properties(framedag_engine_lib PROPERTIES
+  BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib"
 )
 
-add_executable(vision_worker main.cpp)
-target_link_libraries(vision_worker PRIVATE vision_engine_lib)
-set_target_properties(vision_worker PROPERTIES
-  BUILD_RPATH "${VISION_ORT_DIR}/lib"
-  INSTALL_RPATH "${VISION_ORT_DIR}/lib"
+add_executable(framedag_worker main.cpp)
+target_link_libraries(framedag_worker PRIVATE framedag_engine_lib)
+set_target_properties(framedag_worker PROPERTIES
+  BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib"
+  INSTALL_RPATH "${FRAMEDAG_ORT_DIR}/lib"
 )

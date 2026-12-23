@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Gb28181SipServer.h"
@@ -21,7 +21,7 @@
 
 #include "Crypto.h"
 
-namespace vision_cp {
+namespace framedag_cp {
 
 namespace {
 
@@ -366,7 +366,7 @@ void Gb28181SipServer::handleRegister(const std::map<std::string, std::string>& 
 
     if (!m_cfg.password.empty()) {
         if (!hdrs.count("authorization")) {
-            const std::string nonce = vision_auth::randomHex(12);
+            const std::string nonce = framedag_auth::randomHex(12);
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_pendingNonces[gbId] = nonce;
@@ -389,11 +389,11 @@ void Gb28181SipServer::handleRegister(const std::map<std::string, std::string>& 
             if (m_pendingNonces.count(gbId)) expectedNonce = m_pendingNonces[gbId];
         }
         if (expectedNonce.empty()) expectedNonce = nonce;
-        const std::string ha1 = vision_auth::md5Hex(user + ":" + realm + ":" + m_cfg.password);
-        const std::string ha2 = vision_auth::md5Hex("REGISTER:" + uri);
-        const std::string expected = toLower(vision_auth::md5Hex(ha1 + ":" + expectedNonce + ":" + ha2));
+        const std::string ha1 = framedag_auth::md5Hex(user + ":" + realm + ":" + m_cfg.password);
+        const std::string ha2 = framedag_auth::md5Hex("REGISTER:" + uri);
+        const std::string expected = toLower(framedag_auth::md5Hex(ha1 + ":" + expectedNonce + ":" + ha2));
 
-        if (!vision_auth::constantTimeEquals(resp, expected)) {
+        if (!framedag_auth::constantTimeEquals(resp, expected)) {
             sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
             return;
         }
@@ -516,7 +516,7 @@ void Gb28181SipServer::handleResponse(int statusCode,
             std::ostringstream ack;
             ack << "ACK sip:" << dlg.channelId << "@" << srcIp << ":" << srcPort << " SIP/2.0\r\n"
                 << "Via: SIP/2.0/UDP " << m_cfg.bindHost << ":" << m_boundPort.load()
-                << ";rport;branch=z9hG4bK-" << vision_auth::randomHex(6) << "\r\n"
+                << ";rport;branch=z9hG4bK-" << framedag_auth::randomHex(6) << "\r\n"
                 << "Max-Forwards: 70\r\n"
                 << "From: " << fromHdr << "\r\n"
                 << "To: " << toHdr << "\r\n"
@@ -558,11 +558,11 @@ bool Gb28181SipServer::queryCatalog(const std::string& gbDeviceId, std::string& 
     std::ostringstream msg;
     msg << "MESSAGE sip:" << gbDeviceId << "@" << s.remoteIp << ":" << s.remotePort << " SIP/2.0\r\n"
         << "Via: SIP/2.0/UDP " << m_cfg.bindHost << ":" << m_boundPort.load()
-        << ";rport;branch=z9hG4bK-" << vision_auth::randomHex(6) << "\r\n"
+        << ";rport;branch=z9hG4bK-" << framedag_auth::randomHex(6) << "\r\n"
         << "Max-Forwards: 70\r\n"
-        << "From: <sip:" << m_cfg.sipId << "@" << m_cfg.realm << ">;tag=" << vision_auth::randomHex(6) << "\r\n"
+        << "From: <sip:" << m_cfg.sipId << "@" << m_cfg.realm << ">;tag=" << framedag_auth::randomHex(6) << "\r\n"
         << "To: <sip:" << gbDeviceId << "@" << m_cfg.realm << ">\r\n"
-        << "Call-ID: cat-" << vision_auth::randomHex(8) << "@" << m_cfg.bindHost << "\r\n"
+        << "Call-ID: cat-" << framedag_auth::randomHex(8) << "@" << m_cfg.bindHost << "\r\n"
         << "CSeq: " << sn << " MESSAGE\r\n"
         << "Content-Type: Application/MANSCDP+xml\r\n"
         << "Content-Length: " << body.size() << "\r\n\r\n"
@@ -590,8 +590,8 @@ bool Gb28181SipServer::sendInvite(const std::string& gbDeviceId,
         s = it->second;
     }
 
-    const std::string callId = "inv-" + vision_auth::randomHex(8) + "@" + m_cfg.bindHost;
-    const std::string fromTag = vision_auth::randomHex(6);
+    const std::string callId = "inv-" + framedag_auth::randomHex(8) + "@" + m_cfg.bindHost;
+    const std::string fromTag = framedag_auth::randomHex(6);
     const std::string ssrcStr = formatSsrc10(ssrc);
     const std::string targetCh = channelId.empty() ? gbDeviceId : channelId;
 
@@ -616,7 +616,7 @@ bool Gb28181SipServer::sendInvite(const std::string& gbDeviceId,
     std::ostringstream msg;
     msg << "INVITE sip:" << targetCh << "@" << s.remoteIp << ":" << s.remotePort << " SIP/2.0\r\n"
         << "Via: SIP/2.0/UDP " << m_cfg.bindHost << ":" << m_boundPort.load()
-        << ";rport;branch=z9hG4bK-" << vision_auth::randomHex(6) << "\r\n"
+        << ";rport;branch=z9hG4bK-" << framedag_auth::randomHex(6) << "\r\n"
         << "Max-Forwards: 70\r\n"
         << "From: <sip:" << m_cfg.sipId << "@" << m_cfg.realm << ">;tag=" << fromTag << "\r\n"
         << "To: <sip:" << targetCh << "@" << m_cfg.realm << ">\r\n"
@@ -653,7 +653,7 @@ bool Gb28181SipServer::sendBye(const std::string& callId, std::string& errorOut)
     std::ostringstream msg;
     msg << "BYE sip:" << dlg.channelId << "@" << dlg.remoteIp << ":" << dlg.remotePort << " SIP/2.0\r\n"
         << "Via: SIP/2.0/UDP " << m_cfg.bindHost << ":" << m_boundPort.load()
-        << ";rport;branch=z9hG4bK-" << vision_auth::randomHex(6) << "\r\n"
+        << ";rport;branch=z9hG4bK-" << framedag_auth::randomHex(6) << "\r\n"
         << "Max-Forwards: 70\r\n"
         << "From: <sip:" << m_cfg.sipId << "@" << m_cfg.realm << ">;tag=" << dlg.fromTag << "\r\n"
         << "To: <sip:" << dlg.channelId << "@" << m_cfg.realm << ">"
@@ -695,11 +695,11 @@ bool Gb28181SipServer::sendPtzControl(const std::string& gbDeviceId,
     std::ostringstream msg;
     msg << "MESSAGE sip:" << targetCh << "@" << s.remoteIp << ":" << s.remotePort << " SIP/2.0\r\n"
         << "Via: SIP/2.0/UDP " << m_cfg.bindHost << ":" << m_boundPort.load()
-        << ";rport;branch=z9hG4bK-" << vision_auth::randomHex(6) << "\r\n"
+        << ";rport;branch=z9hG4bK-" << framedag_auth::randomHex(6) << "\r\n"
         << "Max-Forwards: 70\r\n"
-        << "From: <sip:" << m_cfg.sipId << "@" << m_cfg.realm << ">;tag=" << vision_auth::randomHex(6) << "\r\n"
+        << "From: <sip:" << m_cfg.sipId << "@" << m_cfg.realm << ">;tag=" << framedag_auth::randomHex(6) << "\r\n"
         << "To: <sip:" << targetCh << "@" << m_cfg.realm << ">\r\n"
-        << "Call-ID: ptz-" << vision_auth::randomHex(8) << "@" << m_cfg.bindHost << "\r\n"
+        << "Call-ID: ptz-" << framedag_auth::randomHex(8) << "@" << m_cfg.bindHost << "\r\n"
         << "CSeq: " << sn << " MESSAGE\r\n"
         << "Content-Type: Application/MANSCDP+xml\r\n"
         << "Content-Length: " << body.size() << "\r\n\r\n"
@@ -708,4 +708,4 @@ bool Gb28181SipServer::sendPtzControl(const std::string& gbDeviceId,
     return true;
 }
 
-} // namespace vision_cp
+} // namespace framedag_cp

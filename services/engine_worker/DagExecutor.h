@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_ENGINE_DAG_EXECUTOR_H_
-#define VISION_ENGINE_DAG_EXECUTOR_H_
+#ifndef FRAMEDAG_ENGINE_DAG_EXECUTOR_H_
+#define FRAMEDAG_ENGINE_DAG_EXECUTOR_H_
 
 #include <atomic>
 #include <condition_variable>
@@ -24,14 +24,14 @@
 #include "stream/MotionDetector.h"
 #include "stream/StreamHub.h"
 #include "stream/StreamTypes.h"
-#include "vision_worker.pb.h"
+#include "framedag_worker.pb.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 struct NodeInstance {
     std::string id;
     std::string type;
-    const VisionOperatorDescriptorV1* desc = nullptr;
+    const FrameDAGOperatorDescriptorV1* desc = nullptr;
     void* handle = nullptr;
     nlohmann::json config;
     std::mutex mutex;
@@ -52,14 +52,14 @@ struct OverlaySnapshot {
     bool alertEnabled = true;
 };
 
-using EventCallback = std::function<void(const vision::common::VisionEvent&)>;
+using EventCallback = std::function<void(const framedag::common::FrameDAGEvent&)>;
 
 class DagExecutor {
 public:
     DagExecutor(std::string deploymentId,
                 std::string pipelineId,
                 std::string workerId,
-                vision_core::PluginLoader* plugins,
+                framedag_core::PluginLoader* plugins,
                 EventCallback onEvent = {});
     ~DagExecutor();
 
@@ -87,21 +87,21 @@ public:
                                  const uint8_t* imageBytes,
                                  size_t imageSize,
                                  const std::unordered_map<std::string, std::string>& modelPaths,
-                                 vision_core::PluginLoader* plugins,
-                                 vision::worker::DebugFrameReply& replyOut);
+                                 framedag_core::PluginLoader* plugins,
+                                 framedag::worker::DebugFrameReply& replyOut);
 
 private:
     static bool isVirtualSourceOrSink(const std::string& type);
     void sourceLoop();
     void processLoop();
-    void executePacket(vision_core::FramePacket& pkt,
-                       std::vector<vision::common::NodeDebugOutput>* debugOut,
-                       std::vector<vision::common::VisionEvent>* eventsOut);
+    void executePacket(framedag_core::FramePacket& pkt,
+                       std::vector<framedag::common::NodeDebugOutput>* debugOut,
+                       std::vector<framedag::common::FrameDAGEvent>* eventsOut);
 
     std::string m_deploymentId;
     std::string m_pipelineId;
     std::string m_workerId;
-    vision_core::PluginLoader* m_plugins;
+    framedag_core::PluginLoader* m_plugins;
     EventCallback m_onEvent;
 
     StreamHub* m_streamHub = nullptr;
@@ -110,7 +110,7 @@ private:
     StreamConfig m_autoStartCfg;
     std::shared_ptr<StreamSubscriber> m_subscriber;
 
-    vision_core::DagSpec m_spec;
+    framedag_core::DagSpec m_spec;
     std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_nodes;
     std::string m_sourceType = "source.test_pattern";
     nlohmann::json m_sourceConfig = nlohmann::json::object();
@@ -135,12 +135,12 @@ private:
     std::mutex m_qMutex;
     std::condition_variable m_qNotEmpty;
     std::condition_variable m_qNotFull;
-    std::deque<vision_core::FramePacket> m_queue;
+    std::deque<framedag_core::FramePacket> m_queue;
 
     mutable std::mutex m_snapMutex;
     OverlaySnapshot m_latest;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_ENGINE_DAG_EXECUTOR_H_
+#endif // FRAMEDAG_ENGINE_DAG_EXECUTOR_H_

@@ -12,7 +12,7 @@ import {
   fetchHardExamples,
   submitEventFeedback,
 } from '@/lib/api'
-import type { HardExampleInfo, VisionEventInfo } from '@/lib/types'
+import type { HardExampleInfo, FrameDAGEventInfo } from '@/lib/types'
 
 function AuthedImage({ path, alt, className }: { path: string; alt: string; className?: string }) {
   const [url, setUrl] = useState<string>('')
@@ -35,7 +35,7 @@ function AuthedImage({ path, alt, className }: { path: string; alt: string; clas
 }
 
 export function EventsAndDataPage() {
-  const [events, setEvents] = useState<VisionEventInfo[]>([])
+  const [events, setEvents] = useState<FrameDAGEventInfo[]>([])
   const [hardExamples, setHardExamples] = useState<HardExampleInfo[]>([])
   const [exporting, setExporting] = useState(false)
 
@@ -73,7 +73,7 @@ export function EventsAndDataPage() {
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
-      a.download = `visionflow_${fmt}.zip`
+      a.download = `framedag_${fmt}.zip`
       a.click()
       URL.revokeObjectURL(url)
       toast.success(`已导出 ${fmt.toUpperCase()} 数据集 ZIP`)

@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "FFmpegVideoDecoder.h"
@@ -7,7 +7,7 @@
 #include <cctype>
 #include <cstring>
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 std::string toLower(std::string s) {
@@ -140,7 +140,7 @@ bool FFmpegVideoDecoder::initFromCodecParameters(const AVCodecParameters* par,
     return true;
 }
 
-std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::convertFrame(const AVFrame* frame) {
+std::shared_ptr<framedag_core::ImageBuffer> FFmpegVideoDecoder::convertFrame(const AVFrame* frame) {
     if (!frame || frame->width <= 0 || frame->height <= 0) return nullptr;
     const auto srcFmt = static_cast<AVPixelFormat>(frame->format);
     if (!m_sws || m_swsW != frame->width || m_swsH != frame->height || m_swsFmt != srcFmt) {
@@ -156,8 +156,8 @@ std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::convertFrame(const
     m_width = frame->width;
     m_height = frame->height;
 
-    auto out = std::make_shared<vision_core::ImageBuffer>(
-        vision_core::ImageBuffer::allocateCpu(frame->width, frame->height, VISION_PIX_BGR8));
+    auto out = std::make_shared<framedag_core::ImageBuffer>(
+        framedag_core::ImageBuffer::allocateCpu(frame->width, frame->height, FRAMEDAG_PIX_BGR8));
     if (out->empty()) return nullptr;
 
     uint8_t* dstData[4] = {out->data(), nullptr, nullptr, nullptr};
@@ -166,7 +166,7 @@ std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::convertFrame(const
     return out;
 }
 
-std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::decodePacket(const uint8_t* data,
+std::shared_ptr<framedag_core::ImageBuffer> FFmpegVideoDecoder::decodePacket(const uint8_t* data,
                                                                            size_t size,
                                                                            int64_t pts) {
     if (!m_ctx || !m_pkt || !m_frame || !data || size == 0) return nullptr;
@@ -180,13 +180,13 @@ std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::decodePacket(const
     return res;
 }
 
-std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::decodeAvPacket(const AVPacket* pkt) {
+std::shared_ptr<framedag_core::ImageBuffer> FFmpegVideoDecoder::decodeAvPacket(const AVPacket* pkt) {
     if (!m_ctx || !m_frame || !pkt) return nullptr;
     const int sendRet = avcodec_send_packet(m_ctx, pkt);
     if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) {
         return nullptr;
     }
-    std::shared_ptr<vision_core::ImageBuffer> latest;
+    std::shared_ptr<framedag_core::ImageBuffer> latest;
     while (avcodec_receive_frame(m_ctx, m_frame) == 0) {
         latest = convertFrame(m_frame);
         av_frame_unref(m_frame);
@@ -194,4 +194,4 @@ std::shared_ptr<vision_core::ImageBuffer> FFmpegVideoDecoder::decodeAvPacket(con
     return latest;
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

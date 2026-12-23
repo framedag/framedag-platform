@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_CONTROL_PLANE_GB28181_SIP_SERVER_H_
-#define VISION_CONTROL_PLANE_GB28181_SIP_SERVER_H_
+#ifndef FRAMEDAG_CONTROL_PLANE_GB28181_SIP_SERVER_H_
+#define FRAMEDAG_CONTROL_PLANE_GB28181_SIP_SERVER_H_
 
 #include <atomic>
 #include <cstdint>
@@ -15,14 +15,14 @@
 
 #include <nlohmann/json.hpp>
 
-namespace vision_cp {
+namespace framedag_cp {
 
 struct Gb28181Config {
     std::string bindHost = "127.0.0.1";
     uint16_t port = 5060;
     std::string sipId = "34020000002000000001";
     std::string realm = "3402000000";
-    std::string password = "vision28181";
+    std::string password = "framedag28181";
     int keepaliveTimeoutSec = 180;
 };
 
@@ -143,6 +143,6 @@ private:
     AlarmCallback m_onAlarm;
 };
 
-} // namespace vision_cp
+} // namespace framedag_cp
 
-#endif // VISION_CONTROL_PLANE_GB28181_SIP_SERVER_H_
+#endif // FRAMEDAG_CONTROL_PLANE_GB28181_SIP_SERVER_H_

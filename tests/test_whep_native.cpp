@@ -135,7 +135,7 @@ std::vector<std::vector<uint8_t>> splitAnnexBNalus(const std::vector<uint8_t>& b
 } // namespace
 
 TEST(WhepNativeTest, H264DepacketizerSingleStapAFuA) {
-    vision_engine::WhepStreamIn::H264Depacketizer dep;
+    framedag_engine::WhepStreamIn::H264Depacketizer dep;
     std::vector<uint8_t> out;
 
     // Single NAL (SPS type 7) + FU-A fragmented IDR (type 5)
@@ -379,18 +379,18 @@ TEST(WhepNativeTest, LoopbackWhepIceDtlsSrtpH264EndToEnd) {
     });
 
     // Connect native WhepStreamIn client
-    vision_engine::StreamConfig cfg;
+    framedag_engine::StreamConfig cfg;
     cfg.streamId = "whep-loopback";
     cfg.protocol = "whep";
     cfg.ingestMode = "webrtc";
     cfg.uri = "http://127.0.0.1:" + std::to_string(port) + "/whep/demo";
     cfg.extra = {{"include_loopback", true}};
 
-    vision_engine::WhepStreamIn client(cfg);
+    framedag_engine::WhepStreamIn client(cfg);
     std::mutex fm;
     std::condition_variable fcv;
     int gotW = 0, gotH = 0;
-    client.setFrameCallback([&](std::shared_ptr<const vision_core::ImageBuffer> frame, uint64_t) {
+    client.setFrameCallback([&](std::shared_ptr<const framedag_core::ImageBuffer> frame, uint64_t) {
         if (!frame || frame->empty()) return;
         std::lock_guard<std::mutex> lk(fm);
         gotW = frame->width();

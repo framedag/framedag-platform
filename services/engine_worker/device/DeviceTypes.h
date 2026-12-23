@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_DEVICE_TYPES_H_
-#define VISION_DEVICE_TYPES_H_
+#ifndef FRAMEDAG_DEVICE_TYPES_H_
+#define FRAMEDAG_DEVICE_TYPES_H_
 
 #include <cstdint>
 #include <string>
@@ -10,7 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
-namespace vision_device {
+namespace framedag_device {
 
 struct DiscoveredDeviceInfo {
     std::string protocol; // hik_sadp | onvif | gb28181 | dahua_dhip | mdns | v4l2 | cidr
@@ -87,6 +87,6 @@ struct MaintenanceRequest {
     std::string action; // sync_time | reboot | test_connection
 };
 
-} // namespace vision_device
+} // namespace framedag_device
 
-#endif // VISION_DEVICE_TYPES_H_
+#endif // FRAMEDAG_DEVICE_TYPES_H_

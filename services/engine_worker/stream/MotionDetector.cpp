@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "MotionDetector.h"
@@ -8,7 +8,7 @@
 
 #include <opencv2/imgproc.hpp>
 
-namespace vision_engine {
+namespace framedag_engine {
 
 void MotionDetector::configure(const MotionConfig& cfg) {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -33,7 +33,7 @@ void MotionDetector::reset() {
     m_activeUntilMs = 0;
 }
 
-bool MotionDetector::processFrame(const vision_core::ImageBuffer& frame,
+bool MotionDetector::processFrame(const framedag_core::ImageBuffer& frame,
                                   int64_t nowMs,
                                   bool& freshTriggerOut) {
     freshTriggerOut = false;
@@ -105,4 +105,4 @@ bool MotionDetector::processFrame(const vision_core::ImageBuffer& frame,
     return nowMs < m_activeUntilMs;
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

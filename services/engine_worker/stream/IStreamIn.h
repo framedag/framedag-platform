@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_STREAM_ISTREAM_IN_H_
-#define VISION_STREAM_ISTREAM_IN_H_
+#ifndef FRAMEDAG_STREAM_ISTREAM_IN_H_
+#define FRAMEDAG_STREAM_ISTREAM_IN_H_
 
 #include <functional>
 #include <memory>
@@ -10,10 +10,10 @@
 #include "ImageBuffer.h"
 #include "StreamTypes.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 using PacketCallback = std::function<void(const EncodedVideoPacket&)>;
-using FrameCallback = std::function<void(std::shared_ptr<const vision_core::ImageBuffer>, uint64_t seq)>;
+using FrameCallback = std::function<void(std::shared_ptr<const framedag_core::ImageBuffer>, uint64_t seq)>;
 using StateCallback = std::function<void(const StreamStatusUpdate&)>;
 
 class IStreamIn {
@@ -28,6 +28,6 @@ public:
     virtual void setStateCallback(StateCallback cb) = 0;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_ISTREAM_IN_H_
+#endif // FRAMEDAG_STREAM_ISTREAM_IN_H_

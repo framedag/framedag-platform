@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
@@ -15,7 +15,7 @@
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/imgproc.hpp>
 
-#include "vision_operator_v1.h"
+#include "framedag_operator_v1.h"
 
 namespace {
 
@@ -37,7 +37,7 @@ char* dupCString(const std::string& s)
     return p;
 }
 
-void releaseOutput(VisionFrameContext* ctx)
+void releaseOutput(FrameDAGFrameContext* ctx)
 {
     if (!ctx) return;
     delete[] ctx->out_annotations_json;
@@ -109,7 +109,7 @@ public:
 
 private:
     ModelSessionPool()
-        : m_env(ORT_LOGGING_LEVEL_WARNING, "VisionFlowORT")
+        : m_env(ORT_LOGGING_LEVEL_WARNING, "FrameDAGORT")
     {
     }
 
@@ -245,7 +245,7 @@ int yoloConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
     return 0;
 }
 
-int yoloProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
+int yoloProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
     auto* st = static_cast<YoloState*>(p);
     if (!ctx || !ctx->image.data) {
@@ -401,7 +401,7 @@ int clsConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
     return 0;
 }
 
-int clsProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
+int clsProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
     auto* st = static_cast<ClsState*>(p);
     if (!ctx || !ctx->image.data || !st->session) {
@@ -458,8 +458,8 @@ int clsProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
     return 0;
 }
 
-static const VisionOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const VisionOperatorPort kFrameOut[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
 
 static const char* kYoloSchema = R"JSON({
   "type": "object",
@@ -481,9 +481,9 @@ static const char* kClsSchema = R"JSON({
   }
 })JSON";
 
-static const VisionOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGOperatorDescriptorV1 kOperators[] = {
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "ort.yolo_detect",
         "ONNX 目标检测 (YOLO)",
         "ai_infer",
@@ -495,7 +495,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
         yoloCreate, yoloConfigure, yoloConfigure, yoloProcess, yoloDestroy,
     },
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "ort.classifier",
         "ONNX 图像分类",
         "ai_infer",
@@ -510,7 +510,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
 
 } // namespace
 
-extern "C" VISION_PLUGIN_EXPORT const VisionOperatorDescriptorV1* vision_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

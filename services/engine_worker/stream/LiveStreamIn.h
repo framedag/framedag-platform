@@ -1,10 +1,10 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
 // Multi-protocol FFmpeg pull ingest modeled after owt-server LiveStreamIn & StreamingDemuxer.
 
-#ifndef VISION_STREAM_LIVE_STREAM_IN_H_
-#define VISION_STREAM_LIVE_STREAM_IN_H_
+#ifndef FRAMEDAG_STREAM_LIVE_STREAM_IN_H_
+#define FRAMEDAG_STREAM_LIVE_STREAM_IN_H_
 
 #include <atomic>
 #include <cstdint>
@@ -22,7 +22,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 }
 
-namespace vision_engine {
+namespace framedag_engine {
 
 class LiveStreamIn final : public IStreamIn {
 public:
@@ -71,6 +71,6 @@ private:
     StateCallback m_onState;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_LIVE_STREAM_IN_H_
+#endif // FRAMEDAG_STREAM_LIVE_STREAM_IN_H_

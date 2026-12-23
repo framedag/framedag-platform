@@ -307,7 +307,7 @@ export interface ScheduleWindow {
 
 export interface PolicyRule {
   id: string
-  type: 'time_schedule' | 'external_event' | 'motion_detect' | 'upstream_vision_event'
+  type: 'time_schedule' | 'external_event' | 'motion_detect' | 'upstream_framedag_event'
   windows?: ScheduleWindow[]
   exclude_dates?: string[]
   event_types?: string[]
@@ -357,7 +357,7 @@ export interface TriggerLogEntry {
   timestampMs: number
 }
 
-export interface VisionEventInfo {
+export interface FrameDAGEventInfo {
   id: string
   deploymentId: string
   pipelineId: string

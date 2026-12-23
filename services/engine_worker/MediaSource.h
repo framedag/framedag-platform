@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_ENGINE_MEDIA_SOURCE_H_
-#define VISION_ENGINE_MEDIA_SOURCE_H_
+#ifndef FRAMEDAG_ENGINE_MEDIA_SOURCE_H_
+#define FRAMEDAG_ENGINE_MEDIA_SOURCE_H_
 
 #include <atomic>
 #include <cstdint>
@@ -13,7 +13,7 @@
 
 #include "ImageBuffer.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 class MediaSource {
 public:
@@ -23,11 +23,11 @@ public:
     bool configure(const std::string& sourceType,
                    const nlohmann::json& config,
                    std::string& errorOut);
-    bool nextFrame(vision_core::ImageBuffer& outFrame, uint64_t& frameIdOut);
+    bool nextFrame(framedag_core::ImageBuffer& outFrame, uint64_t& frameIdOut);
     int targetFps() const { return m_targetFps; }
 
 private:
-    vision_core::ImageBuffer renderTestPatternFrame(uint64_t seq) const;
+    framedag_core::ImageBuffer renderTestPatternFrame(uint64_t seq) const;
 
     std::string m_type = "source.test_pattern";
     int m_width = 640;
@@ -35,10 +35,10 @@ private:
     int m_targetFps = 10;
     std::string m_url;
     cv::VideoCapture m_cap;
-    vision_core::ImageBuffer m_staticImage;
+    framedag_core::ImageBuffer m_staticImage;
     std::atomic<uint64_t> m_seq{0};
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_ENGINE_MEDIA_SOURCE_H_
+#endif // FRAMEDAG_ENGINE_MEDIA_SOURCE_H_

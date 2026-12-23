@@ -1,11 +1,11 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
 // Native C++20 WebRTC WHEP (RFC 9725) client using libnice + OpenSSL DTLS + libsrtp2 + FFmpeg.
 // Aligned with owt-server's lightweight WebRtcTransport stack without heavy libwebrtc dependency.
 
-#ifndef VISION_STREAM_WHEP_STREAM_IN_H_
-#define VISION_STREAM_WHEP_STREAM_IN_H_
+#ifndef FRAMEDAG_STREAM_WHEP_STREAM_IN_H_
+#define FRAMEDAG_STREAM_WHEP_STREAM_IN_H_
 
 #include <atomic>
 #include <cstdint>
@@ -18,7 +18,7 @@
 #include "FFmpegVideoDecoder.h"
 #include "IStreamIn.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 class WhepStreamIn final : public IStreamIn {
 public:
@@ -77,6 +77,6 @@ private:
                    const std::string& err = "");
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_STREAM_WHEP_STREAM_IN_H_
+#endif // FRAMEDAG_STREAM_WHEP_STREAM_IN_H_

@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "DagExecutor.h"
@@ -8,7 +8,7 @@
 
 #include "MediaSource.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 
@@ -53,7 +53,7 @@ void resolveModelPath(json& cfg, const std::unordered_map<std::string, std::stri
 DagExecutor::DagExecutor(std::string deploymentId,
                          std::string pipelineId,
                          std::string workerId,
-                         vision_core::PluginLoader* plugins,
+                         framedag_core::PluginLoader* plugins,
                          EventCallback onEvent)
     : m_deploymentId(std::move(deploymentId))
     , m_pipelineId(std::move(pipelineId))
@@ -83,7 +83,7 @@ bool DagExecutor::init(const std::string& pipelineJson,
                        const std::unordered_map<std::string, std::string>& modelPaths,
                        std::string& errorOut)
 {
-    if (!vision_core::DagSpec::parseAndValidate(pipelineJson, m_spec, errorOut)) {
+    if (!framedag_core::DagSpec::parseAndValidate(pipelineJson, m_spec, errorOut)) {
         return false;
     }
 
@@ -167,12 +167,12 @@ void DagExecutor::setActivation(const ActivationUpdate& upd)
             const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity)) + pre.size();
             for (auto& hf : pre) {
                 if (!hf.image || hf.image->empty()) continue;
-                vision_core::FramePacket pkt;
+                framedag_core::FramePacket pkt;
                 pkt.frameId = hf.frameId;
                 pkt.timestampNs = hf.timestampMs * 1000000LL;
                 pkt.streamId = m_streamId;
                 pkt.image = *hf.image;
-                pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+                pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
                 if (m_queue.size() < maxQ) m_queue.push_back(std::move(pkt));
             }
             m_qNotEmpty.notify_all();
@@ -270,12 +270,12 @@ void DagExecutor::sourceLoop()
             if (!m_subscriber->pop(hf, 150)) continue;
             if (!hf.image || hf.image->empty()) continue;
 
-            vision_core::FramePacket pkt;
+            framedag_core::FramePacket pkt;
             pkt.frameId = hf.frameId;
             pkt.timestampNs = hf.timestampMs * 1000000LL;
             pkt.streamId = m_streamId;
             pkt.image = *hf.image;
-            pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+            pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
             {
                 std::unique_lock<std::mutex> lock(m_qMutex);
                 if (dropOldest) {
@@ -306,10 +306,10 @@ void DagExecutor::sourceLoop()
 
     while (m_running.load(std::memory_order_acquire)) {
         const auto t0 = std::chrono::steady_clock::now();
-        vision_core::FramePacket pkt;
+        framedag_core::FramePacket pkt;
         pkt.timestampNs = nowNs();
         pkt.streamId = m_deploymentId;
-        pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+        pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
         if (!source.nextFrame(pkt.image, pkt.frameId)) {
             if (m_sourceType == "source.video_or_rtsp" || m_sourceType == "source.rtsp") {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -342,13 +342,13 @@ void DagExecutor::sourceLoop()
     }
 }
 
-void DagExecutor::executePacket(vision_core::FramePacket& pkt,
-                                std::vector<vision::common::NodeDebugOutput>* debugOut,
-                                std::vector<vision::common::VisionEvent>* eventsOut)
+void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
+                                std::vector<framedag::common::NodeDebugOutput>* debugOut,
+                                std::vector<framedag::common::FrameDAGEvent>* eventsOut)
 {
     json timings = json::object();
     if (!pkt.annotations.is_object()) {
-        pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+        pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
     }
 
     for (const auto& nodeId : m_spec.topoOrder) {
@@ -357,7 +357,7 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
 
         if (isVirtualSourceOrSink(specNode->type)) {
             if (debugOut) {
-                vision::common::NodeDebugOutput dbg;
+                framedag::common::NodeDebugOutput dbg;
                 dbg.set_node_id(nodeId);
                 dbg.set_node_type(specNode->type);
                 dbg.set_duration_us(0);
@@ -377,7 +377,7 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
         std::string nodeErr;
         {
             std::lock_guard<std::mutex> lock(ni.mutex);
-            VisionFrameContext ctx{};
+            FrameDAGFrameContext ctx{};
             ctx.frame_id = pkt.frameId;
             ctx.timestamp_ns = pkt.timestampNs;
             ctx.stream_id = pkt.streamId.c_str();
@@ -397,7 +397,7 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
                     }
                 }
                 if (ctx.out_image_data && ctx.out_width > 0 && ctx.out_height > 0) {
-                    auto copied = vision_core::ImageBuffer::allocateCpu(
+                    auto copied = framedag_core::ImageBuffer::allocateCpu(
                         ctx.out_width, ctx.out_height, ctx.out_format);
                     const size_t rowBytes =
                         static_cast<size_t>(ctx.out_width) * static_cast<size_t>(ctx.out_channels);
@@ -420,7 +420,7 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
         pkt.annotations["node_timings_us"] = timings;
 
         if (debugOut) {
-            vision::common::NodeDebugOutput dbg;
+            framedag::common::NodeDebugOutput dbg;
             dbg.set_node_id(nodeId);
             dbg.set_node_type(specNode->type);
             dbg.set_duration_us(durUs);
@@ -439,7 +439,7 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
         if (pkt.annotations.contains("events") && pkt.annotations["events"].is_array()) {
             for (const auto& evj : pkt.annotations["events"]) {
                 if (!evj.is_object()) continue;
-                vision::common::VisionEvent ev;
+                framedag::common::FrameDAGEvent ev;
                 ev.set_deployment_id(m_deploymentId);
                 ev.set_pipeline_id(m_pipelineId);
                 ev.set_worker_id(m_workerId);
@@ -457,7 +457,7 @@ void DagExecutor::executePacket(vision_core::FramePacket& pkt,
                 if (m_onEvent) m_onEvent(ev);
             }
         } else if (pkt.annotations.value("hard_example", false) && m_onEvent) {
-            vision::common::VisionEvent ev;
+            framedag::common::FrameDAGEvent ev;
             ev.set_deployment_id(m_deploymentId);
             ev.set_pipeline_id(m_pipelineId);
             ev.set_worker_id(m_workerId);
@@ -507,7 +507,7 @@ void DagExecutor::processLoop()
     uint64_t fpsFrames = 0;
 
     while (m_running.load(std::memory_order_acquire)) {
-        vision_core::FramePacket pkt;
+        framedag_core::FramePacket pkt;
         {
             std::unique_lock<std::mutex> lock(m_qMutex);
             m_qNotEmpty.wait(lock, [this] {
@@ -548,7 +548,7 @@ void DagExecutor::processLoop()
             m_latest.fps = 0.0;
             m_latest.droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
             m_latest.jpeg = snapJpeg;
-            m_latest.annotationsJson = vision_core::FramePacket::makeEmptyAnnotations().dump();
+            m_latest.annotationsJson = framedag_core::FramePacket::makeEmptyAnnotations().dump();
             m_latest.nodeTimingsJson = "{}";
             m_latest.activationState = actState;
             m_latest.activationReason = actReason;
@@ -573,19 +573,19 @@ bool DagExecutor::debugSingleFrame(const std::string& pipelineJson,
                                    const uint8_t* imageBytes,
                                    size_t imageSize,
                                    const std::unordered_map<std::string, std::string>& modelPaths,
-                                   vision_core::PluginLoader* plugins,
-                                   vision::worker::DebugFrameReply& replyOut)
+                                   framedag_core::PluginLoader* plugins,
+                                   framedag::worker::DebugFrameReply& replyOut)
 {
     const auto t0 = std::chrono::steady_clock::now();
-    std::optional<vision_core::ImageBuffer> img;
+    std::optional<framedag_core::ImageBuffer> img;
     if (imageBytes && imageSize > 0) {
-        img = vision_core::ImageBuffer::decodeEncoded(imageBytes, imageSize);
+        img = framedag_core::ImageBuffer::decodeEncoded(imageBytes, imageSize);
     } else {
         MediaSource src;
         std::string srcErr;
         if (src.configure("source.test_pattern",
                           nlohmann::json{{"width", 640}, {"height", 360}}, srcErr)) {
-            vision_core::ImageBuffer synth;
+            framedag_core::ImageBuffer synth;
             uint64_t fid = 0;
             if (src.nextFrame(synth, fid)) {
                 img = std::move(synth);
@@ -606,14 +606,14 @@ bool DagExecutor::debugSingleFrame(const std::string& pipelineJson,
         return false;
     }
 
-    vision_core::FramePacket pkt;
+    framedag_core::FramePacket pkt;
     pkt.frameId = 1;
     pkt.timestampNs = nowNs();
     pkt.streamId = "debug";
     pkt.image = std::move(*img);
-    pkt.annotations = vision_core::FramePacket::makeEmptyAnnotations();
+    pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
 
-    std::vector<vision::common::NodeDebugOutput> nodeOutputs;
+    std::vector<framedag::common::NodeDebugOutput> nodeOutputs;
     exec.executePacket(pkt, &nodeOutputs, nullptr);
 
     replyOut.set_ok(true);
@@ -630,4 +630,4 @@ bool DagExecutor::debugSingleFrame(const std::string& pipelineJson,
     return true;
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

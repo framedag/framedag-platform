@@ -10,9 +10,9 @@
 #include "PluginLoader.h"
 
 TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
-    vision_core::PluginLoader loader;
+    framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
-    loader.loadPluginsFromDir(VISION_PLUGINS_DIR, errors);
+    loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
     const auto* op = loader.findOperator("python.sandbox_op");
     ASSERT_NE(op, nullptr) << "python.sandbox_op not loaded";
 
@@ -21,7 +21,7 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
 
     nlohmann::json cfg = {
         {"operator", "edge_defect_py"},
-        {"sandbox_dir", VISION_SANDBOX_DIR},
+        {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
         {"edge_threshold", 40},
         {"min_area", 200},
         {"timeout_ms", 3000},
@@ -34,14 +34,14 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
     cv::rectangle(frame, cv::Rect(300, 240, 160, 120), cv::Scalar(255, 255, 255), -1);
 
     auto runOnce = [&](nlohmann::json& outAnn) -> bool {
-        VisionFrameContext ctx{};
+        FrameDAGFrameContext ctx{};
         ctx.frame_id = 1;
         ctx.image.data = frame.data;
         ctx.image.width = frame.cols;
         ctx.image.height = frame.rows;
         ctx.image.stride = static_cast<int32_t>(frame.step);
         ctx.image.channels = 3;
-        ctx.image.format = VISION_PIX_BGR8;
+        ctx.image.format = FRAMEDAG_PIX_BGR8;
         std::string initAnn = R"({"detections":[],"events":[]})";
         ctx.annotations_json = initAnn.c_str();
 
@@ -80,7 +80,7 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
     // Switch dynamically to color_anomaly_py
     nlohmann::json cfg2 = {
         {"operator", "color_anomaly_py"},
-        {"sandbox_dir", VISION_SANDBOX_DIR},
+        {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
         {"min_area", 200},
     };
     ASSERT_EQ(op->configure(handle, cfg2.dump().c_str(), err, sizeof(err)), 0) << err;

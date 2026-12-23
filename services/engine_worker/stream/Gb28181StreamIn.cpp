@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Gb28181StreamIn.h"
@@ -21,7 +21,7 @@ extern "C" {
 
 #include "FFmpegVideoDecoder.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 namespace {
 
@@ -433,4 +433,4 @@ void Gb28181StreamIn::decodeLoop() {
     avio_context_free(&avioCtx);
 }
 
-} // namespace vision_engine
+} // namespace framedag_engine

@@ -19,15 +19,15 @@ std::vector<uint8_t> makeSyntheticJpeg() {
 } // namespace
 
 TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
-    vision_core::PluginLoader loader;
+    framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
-    const int loaded = loader.loadPluginsFromDir(VISION_PLUGINS_DIR, errors);
+    const int loaded = loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
     EXPECT_EQ(loaded, 4) << "Expected 4 plugin libraries (CV + ORT + Tracking + Python)";
     EXPECT_GE(loader.listOperators().size(), 6u) << "Expected >= 6 operators registered";
     EXPECT_TRUE(errors.empty()) << (errors.empty() ? "" : errors[0]);
 
-    const std::string yoloPath = std::string(VISION_TEST_MODELS_DIR) + "/test_yolo.onnx";
-    const std::string clsPath = std::string(VISION_TEST_MODELS_DIR) + "/test_cls.onnx";
+    const std::string yoloPath = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx";
+    const std::string clsPath = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_cls.onnx";
 
     nlohmann::json dag = {
         {"id", "ort-test"},
@@ -85,8 +85,8 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
     };
 
     auto jpeg = makeSyntheticJpeg();
-    vision::worker::DebugFrameReply reply;
-    const bool ok = vision_engine::DagExecutor::debugSingleFrame(
+    framedag::worker::DebugFrameReply reply;
+    const bool ok = framedag_engine::DagExecutor::debugSingleFrame(
         dag.dump(), jpeg.data(), jpeg.size(), {}, &loader, reply);
     ASSERT_TRUE(ok) << reply.error();
     EXPECT_TRUE(reply.ok()) << reply.error();
@@ -110,13 +110,13 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
         << "Expected hard_example=true for 0.48 detection: " << finalAnn.dump();
 
     // BenchmarkModel RPC directly against WorkerService
-    vision_engine::WorkerConfig wcfg;
-    wcfg.pluginDir = VISION_PLUGINS_DIR;
-    vision_engine::WorkerService svc(wcfg);
+    framedag_engine::WorkerConfig wcfg;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
+    framedag_engine::WorkerService svc(wcfg);
     std::vector<std::string> werr;
     ASSERT_TRUE(svc.init(werr));
 
-    vision::worker::BenchmarkModelRequest breq;
+    framedag::worker::BenchmarkModelRequest breq;
     breq.set_model_id("test_yolo");
     breq.set_model_path(yoloPath);
     breq.set_backend("cpu");
@@ -124,7 +124,7 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
     breq.set_input_height(64);
     breq.set_warmup_runs(2);
     breq.set_benchmark_runs(5);
-    vision::worker::BenchmarkModelReply brep;
+    framedag::worker::BenchmarkModelReply brep;
     auto st = svc.BenchmarkModel(nullptr, &breq, &brep);
     ASSERT_TRUE(st.ok());
     ASSERT_TRUE(brep.ok()) << brep.error();
@@ -133,22 +133,22 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
 }
 
 TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
-    vision_engine::WorkerConfig wcfg;
-    wcfg.pluginDir = VISION_PLUGINS_DIR;
-    vision_engine::WorkerService svc(wcfg);
+    framedag_engine::WorkerConfig wcfg;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
+    framedag_engine::WorkerService svc(wcfg);
     std::vector<std::string> werr;
     ASSERT_TRUE(svc.init(werr));
 
     // ProbeDevice fast synthetic protocols and generic fallback.
     {
-        vision::worker::ProbeDeviceRequest req;
+        framedag::worker::ProbeDeviceRequest req;
         req.set_protocol("dahua_dhip");
         req.set_host("10.0.0.10");
         req.set_port(80);
         req.set_rtsp_port(554);
         req.set_auth_json("{bad-json"); // parse failure falls back to empty auth
         req.set_timeout_ms(0);
-        vision::worker::ProbeDeviceReply rep;
+        framedag::worker::ProbeDeviceReply rep;
         ASSERT_TRUE(svc.ProbeDevice(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok());
         EXPECT_EQ(rep.vendor(), "Dahua");
@@ -156,10 +156,10 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
         EXPECT_NE(rep.channels(0).profiles_json().find("subtype=1"), std::string::npos);
     }
     {
-        vision::worker::ProbeDeviceRequest req;
+        framedag::worker::ProbeDeviceRequest req;
         req.set_protocol("v4l2");
         req.set_host("/dev/video0");
-        vision::worker::ProbeDeviceReply rep;
+        framedag::worker::ProbeDeviceReply rep;
         ASSERT_TRUE(svc.ProbeDevice(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok());
         EXPECT_EQ(rep.vendor(), "V4L2");
@@ -167,11 +167,11 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
         EXPECT_EQ(rep.channels(0).external_id(), "/dev/video0");
     }
     {
-        vision::worker::ProbeDeviceRequest req;
+        framedag::worker::ProbeDeviceRequest req;
         req.set_protocol("rtsp");
         req.set_host("192.168.1.50");
         req.set_rtsp_port(8554);
-        vision::worker::ProbeDeviceReply rep;
+        framedag::worker::ProbeDeviceReply rep;
         ASSERT_TRUE(svc.ProbeDevice(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok());
         EXPECT_EQ(rep.vendor(), "Generic");
@@ -181,22 +181,22 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
 
     // PTZ unknown protocol and maintenance generic fallback.
     {
-        vision::worker::PtzControlRequest req;
+        framedag::worker::PtzControlRequest req;
         req.set_protocol("not-supported");
         req.set_host("10.0.0.1");
         req.set_action("up");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         ASSERT_TRUE(svc.ControlDevicePtz(nullptr, &req, &rep).ok());
         EXPECT_FALSE(rep.ok());
         EXPECT_NE(rep.message().find("not handled"), std::string::npos);
     }
     {
-        vision::worker::DeviceMaintenanceRequest req;
+        framedag::worker::DeviceMaintenanceRequest req;
         req.set_protocol("v4l2");
         req.set_host("/dev/video0");
         req.set_action("test_connection");
         req.set_auth_json("{not-json");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         ASSERT_TRUE(svc.DeviceMaintenance(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok());
         EXPECT_EQ(rep.message(), "maintenance_not_required");
@@ -204,17 +204,17 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
 
     // Activation/status RPC error branches for missing entities.
     {
-        vision::worker::ActivationUpdateRequest req;
+        framedag::worker::ActivationUpdateRequest req;
         req.set_deployment_id("missing-deploy");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         ASSERT_TRUE(svc.SetDeploymentActivation(nullptr, &req, &rep).ok());
         EXPECT_FALSE(rep.ok());
         EXPECT_EQ(rep.message(), "deployment not found");
     }
     {
-        vision::worker::StreamIdRequest req;
+        framedag::worker::StreamIdRequest req;
         req.set_stream_id("missing-stream");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         ASSERT_TRUE(svc.StopStream(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok());
         EXPECT_EQ(rep.message(), "stream_stopped");
@@ -222,12 +222,12 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
 
     // GB28181 receiver open + stop lifecycle.
     {
-        vision::worker::Gb28181ReceiverRequest req;
+        framedag::worker::Gb28181ReceiverRequest req;
         req.set_stream_id("gb-unit-stream");
         req.set_bind_ip("127.0.0.1");
         req.set_preferred_port(0);
         req.set_ssrc(123456);
-        vision::worker::Gb28181ReceiverReply rep;
+        framedag::worker::Gb28181ReceiverReply rep;
         ASSERT_TRUE(svc.OpenGb28181Receiver(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok()) << rep.error();
         EXPECT_EQ(rep.listen_ip(), "127.0.0.1");
@@ -235,18 +235,18 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
         EXPECT_EQ(rep.ssrc(), 123456u);
     }
     {
-        vision::worker::StreamIdRequest req;
+        framedag::worker::StreamIdRequest req;
         req.set_stream_id("gb-unit-stream");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         ASSERT_TRUE(svc.StopStream(nullptr, &req, &rep).ok());
         EXPECT_TRUE(rep.ok());
     }
 }
 
 TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
-    vision_engine::WorkerConfig wcfg;
-    wcfg.pluginDir = VISION_PLUGINS_DIR;
-    vision_engine::WorkerService svc(wcfg);
+    framedag_engine::WorkerConfig wcfg;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
+    framedag_engine::WorkerService svc(wcfg);
     std::vector<std::string> werr;
     ASSERT_TRUE(svc.init(werr));
 
@@ -258,7 +258,7 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
     ASSERT_NE(server, nullptr);
     ASSERT_GT(port, 0);
     struct Cleanup {
-        vision_engine::WorkerService& svc;
+        framedag_engine::WorkerService& svc;
         grpc::Server* server;
         ~Cleanup() {
             svc.shutdown();
@@ -266,17 +266,17 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
         }
     } cleanup{svc, server.get()};
 
-    auto stub = vision::worker::VisionWorkerService::NewStub(
+    auto stub = framedag::worker::FrameDAGWorkerService::NewStub(
         grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
 
     // Start a synthetic stream and consume one preview frame over gRPC stream.
     {
         grpc::ClientContext ctx;
-        vision::worker::StreamConfigRequest req;
+        framedag::worker::StreamConfigRequest req;
         req.set_stream_id("unit-preview-stream");
         req.set_protocol("test_pattern");
         req.set_extra_json(R"({"width":96,"height":64,"fps":10})");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         auto st = stub->StartStream(&ctx, req, &rep);
         ASSERT_TRUE(st.ok());
         ASSERT_TRUE(rep.ok()) << rep.message();
@@ -284,10 +284,10 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
     {
         grpc::ClientContext ctx;
         ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
-        vision::worker::StreamIdRequest req;
+        framedag::worker::StreamIdRequest req;
         req.set_stream_id("unit-preview-stream");
         auto reader = stub->StreamPreview(&ctx, req);
-        vision::worker::OverlayFrame frame;
+        framedag::worker::OverlayFrame frame;
         bool got = false;
         for (int i = 0; i < 5 && reader->Read(&frame); ++i) {
             if (frame.frame_id() > 0 && !frame.preview_jpeg().empty()) {
@@ -302,9 +302,9 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
     }
     {
         grpc::ClientContext ctx;
-        vision::worker::StreamIdRequest req;
+        framedag::worker::StreamIdRequest req;
         req.set_stream_id("unit-preview-stream");
-        vision::common::StatusReply rep;
+        framedag::common::StatusReply rep;
         ASSERT_TRUE(stub->StopStream(&ctx, req, &rep).ok());
         EXPECT_TRUE(rep.ok());
     }
@@ -312,19 +312,19 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
     // Stream preview/overlay error statuses.
     {
         grpc::ClientContext ctx;
-        vision::worker::StreamIdRequest req;
+        framedag::worker::StreamIdRequest req;
         req.set_stream_id("missing-preview-stream");
         auto reader = stub->StreamPreview(&ctx, req);
-        vision::worker::OverlayFrame frame;
+        framedag::worker::OverlayFrame frame;
         EXPECT_FALSE(reader->Read(&frame));
         EXPECT_EQ(reader->Finish().error_code(), grpc::StatusCode::NOT_FOUND);
     }
     {
         grpc::ClientContext ctx;
-        vision::worker::OverlayFrameRequest req;
+        framedag::worker::OverlayFrameRequest req;
         req.set_deployment_id("missing-deployment");
         auto reader = stub->StreamOverlay(&ctx, req);
-        vision::worker::OverlayFrame frame;
+        framedag::worker::OverlayFrame frame;
         EXPECT_FALSE(reader->Read(&frame));
         EXPECT_EQ(reader->Finish().error_code(), grpc::StatusCode::NOT_FOUND);
     }
@@ -332,13 +332,13 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
     // ScanDevices request-field parsing and a quick unsupported-protocol scan.
     {
         grpc::ClientContext ctx;
-        vision::worker::ScanDevicesRequest req;
+        framedag::worker::ScanDevicesRequest req;
         req.add_protocols("unsupported_protocol");
         req.set_cidr("127.0.0.1/32");
         req.set_timeout_ms(20);
         req.set_extra_json(R"({"target_ip_override":"127.0.0.1","sadp_port_override":1,"onvif_port_override":1,"dhip_port_override":1,"mdns_port_override":1,"loopback_only":true})");
         auto reader = stub->ScanDevices(&ctx, req);
-        vision::common::DiscoveredDevice dev;
+        framedag::common::DiscoveredDevice dev;
         int count = 0;
         while (reader->Read(&dev)) ++count;
         EXPECT_GE(count, 0);

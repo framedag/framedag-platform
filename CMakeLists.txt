@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(vision_platform VERSION 0.1.0 LANGUAGES C CXX)
+project(framedag VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,8 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(VISION_BUILD_TESTS "Build VisionFlow GTest unit and integration tests" ON)
-set(VISION_ORT_DIR "${CMAKE_SOURCE_DIR}/third_party/onnxruntime" CACHE PATH "Path to unpacked ONNX Runtime C++ SDK")
+option(FRAMEDAG_BUILD_TESTS "Build FrameDAG GTest unit and integration tests" ON)
+set(FRAMEDAG_ORT_DIR "${CMAKE_SOURCE_DIR}/third_party/onnxruntime" CACHE PATH "Path to unpacked ONNX Runtime C++ SDK")
 
 find_package(OpenCV REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -24,8 +24,8 @@ pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
 
 add_subdirectory(proto)
-add_subdirectory(libs/vision_auth)
-add_subdirectory(libs/vision_core)
+add_subdirectory(libs/framedag_auth)
+add_subdirectory(libs/framedag_core)
 
 set(_saved_lib_out_dir "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins")
@@ -38,7 +38,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${_saved_lib_out_dir}")
 add_subdirectory(services/engine_worker)
 add_subdirectory(services/control_plane)
 
-if(VISION_BUILD_TESTS)
+if(FRAMEDAG_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
 endif()

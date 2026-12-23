@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
@@ -11,7 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "vision_operator_v1.h"
+#include "framedag_operator_v1.h"
 
 namespace {
 
@@ -32,7 +32,7 @@ char* dupCString(const std::string& s)
     return p;
 }
 
-void releaseOutput(VisionFrameContext* ctx)
+void releaseOutput(FrameDAGFrameContext* ctx)
 {
     if (!ctx) return;
     delete[] ctx->out_annotations_json;
@@ -92,7 +92,7 @@ int btConfigure(void* p, const char* cfgStr, char*, size_t)
     return 0;
 }
 
-int btProcess(void* p, VisionFrameContext* ctx, char*, size_t)
+int btProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
 {
     auto* st = static_cast<ByteTrackState*>(p);
     json ann = parseAnn(ctx->annotations_json);
@@ -222,7 +222,7 @@ int zrConfigure(void* p, const char* cfgStr, char*, size_t)
     return 0;
 }
 
-int zrProcess(void* p, VisionFrameContext* ctx, char*, size_t)
+int zrProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
 {
     auto* st = static_cast<ZoneRuleState*>(p);
     json ann = parseAnn(ctx->annotations_json);
@@ -285,7 +285,7 @@ int heConfigure(void* p, const char* cfgStr, char*, size_t)
     }
     return 0;
 }
-int heProcess(void* p, VisionFrameContext* ctx, char*, size_t)
+int heProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
 {
     auto* st = static_cast<HardExState*>(p);
     json ann = parseAnn(ctx->annotations_json);
@@ -316,8 +316,8 @@ int heProcess(void* p, VisionFrameContext* ctx, char*, size_t)
     return 0;
 }
 
-static const VisionOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const VisionOperatorPort kFrameOut[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
 
 static const char* kBtSchema = R"JSON({
   "type": "object",
@@ -349,9 +349,9 @@ static const char* kHeSchema = R"JSON({
   }
 })JSON";
 
-static const VisionOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGOperatorDescriptorV1 kOperators[] = {
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "track.bytetrack",
         "ByteTrack 多目标跟踪",
         "logic",
@@ -363,7 +363,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
         btCreate, btConfigure, btConfigure, btProcess, btDestroy,
     },
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "rule.polygon_zone",
         "多边形 ROI 区域入侵",
         "logic",
@@ -375,7 +375,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
         zrCreate, zrConfigure, zrConfigure, zrProcess, zrDestroy,
     },
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "sink.hard_example",
         "难例自动回流采样",
         "sink",
@@ -390,7 +390,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
 
 } // namespace
 
-extern "C" VISION_PLUGIN_EXPORT const VisionOperatorDescriptorV1* vision_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

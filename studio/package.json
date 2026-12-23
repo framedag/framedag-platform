@@ -1,7 +1,9 @@
 {
-  "name": "visionflow-studio",
+  "name": "framedag-studio",
   "private": true,
   "version": "0.0.0",
+  "description": "FrameDAG Studio — Frame-level Visual DAG Platform",
+  "homepage": "https://framedag.com",
   "type": "module",
   "scripts": {
     "dev": "vite",

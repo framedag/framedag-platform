@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_DEVICE_SADP_SCANNER_H_
-#define VISION_DEVICE_SADP_SCANNER_H_
+#ifndef FRAMEDAG_DEVICE_SADP_SCANNER_H_
+#define FRAMEDAG_DEVICE_SADP_SCANNER_H_
 
 #include <functional>
 #include <string>
@@ -10,7 +10,7 @@
 
 #include "DeviceTypes.h"
 
-namespace vision_device {
+namespace framedag_device {
 
 class SADPScanner {
 public:
@@ -25,6 +25,6 @@ public:
         const std::function<void(const DiscoveredDeviceInfo&)>& onFound = nullptr);
 };
 
-} // namespace vision_device
+} // namespace framedag_device
 
-#endif // VISION_DEVICE_SADP_SCANNER_H_
+#endif // FRAMEDAG_DEVICE_SADP_SCANNER_H_

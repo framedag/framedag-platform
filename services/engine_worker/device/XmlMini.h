@@ -1,15 +1,15 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_DEVICE_XML_MINI_H_
-#define VISION_DEVICE_XML_MINI_H_
+#ifndef FRAMEDAG_DEVICE_XML_MINI_H_
+#define FRAMEDAG_DEVICE_XML_MINI_H_
 
 #include <algorithm>
 #include <cctype>
 #include <string>
 #include <vector>
 
-namespace vision_device::xml_mini {
+namespace framedag_device::xml_mini {
 
 inline std::string toLowerAscii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
@@ -155,6 +155,6 @@ inline std::string findAttr(const std::string& openTagOrXml, const std::string& 
     return xmlUnescape(openTagOrXml.substr(pos + 1, end - pos - 1));
 }
 
-} // namespace vision_device::xml_mini
+} // namespace framedag_device::xml_mini
 
-#endif // VISION_DEVICE_XML_MINI_H_
+#endif // FRAMEDAG_DEVICE_XML_MINI_H_

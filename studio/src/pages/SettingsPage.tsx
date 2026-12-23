@@ -113,7 +113,7 @@ export function SettingsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">系统设置与节点</h1>
         <p className="text-sm text-muted-foreground mt-0.5">
-          Worker 集群状态、前缀化 API Key (`vis_sk_...`)、审计日志与 Prometheus 指标
+          Worker 集群状态、前缀化 API Key (`framedag_sk_...`)、审计日志与 Prometheus 指标
         </p>
       </div>
 

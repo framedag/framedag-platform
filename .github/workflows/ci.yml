@@ -1,4 +1,4 @@
-name: CI
+name: FrameDAG CI
 
 on:
   push:

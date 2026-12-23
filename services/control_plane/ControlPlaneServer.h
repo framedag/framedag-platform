@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_CONTROL_PLANE_SERVER_H_
-#define VISION_CONTROL_PLANE_SERVER_H_
+#ifndef FRAMEDAG_CONTROL_PLANE_SERVER_H_
+#define FRAMEDAG_CONTROL_PLANE_SERVER_H_
 
 #include <atomic>
 #include <cstdint>
@@ -24,9 +24,9 @@
 #include "Jwt.h"
 #include "MetadataStore.h"
 #include "PolicyEngine.h"
-#include "vision_worker.grpc.pb.h"
+#include "framedag_worker.grpc.pb.h"
 
-namespace vision_cp {
+namespace framedag_cp {
 
 struct AuthPrincipal {
     bool authenticated = false;
@@ -53,25 +53,25 @@ public:
     Gb28181SipServer* gb28181Server() { return m_gbServer.get(); }
 
 private:
-    class GrpcControlImpl final : public vision::worker::VisionControlService::Service {
+    class GrpcControlImpl final : public framedag::worker::FrameDAGControlService::Service {
     public:
         explicit GrpcControlImpl(ControlPlaneServer* owner) : m_owner(owner) {}
 
         grpc::Status RegisterWorker(grpc::ServerContext* context,
-                                    const vision::worker::WorkerInfo* request,
-                                    vision::common::StatusReply* response) override;
+                                    const framedag::worker::WorkerInfo* request,
+                                    framedag::common::StatusReply* response) override;
 
         grpc::Status Heartbeat(grpc::ServerContext* context,
-                               const vision::worker::HeartbeatRequest* request,
-                               vision::common::StatusReply* response) override;
+                               const framedag::worker::HeartbeatRequest* request,
+                               framedag::common::StatusReply* response) override;
 
         grpc::Status ReportEvent(grpc::ServerContext* context,
-                                 const vision::common::VisionEvent* request,
-                                 vision::common::StatusReply* response) override;
+                                 const framedag::common::FrameDAGEvent* request,
+                                 framedag::common::StatusReply* response) override;
 
         grpc::Status ReportStreamStatus(grpc::ServerContext* context,
-                                        const vision::common::StreamStatusEvent* request,
-                                        vision::common::StatusReply* response) override;
+                                        const framedag::common::StreamStatusEvent* request,
+                                        framedag::common::StatusReply* response) override;
 
     private:
         ControlPlaneServer* m_owner;
@@ -81,7 +81,7 @@ private:
     void policyLoop();
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,
-                               vision::worker::StreamConfigRequest* out);
+                               framedag::worker::StreamConfigRequest* out);
     bool startStreamInternal(const nlohmann::json& streamWithSecrets, std::string& errorOut);
     bool stopStreamInternal(const std::string& streamId, std::string& errorOut);
     nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);
@@ -93,7 +93,7 @@ private:
                          const std::string& authHeader,
                          const std::string& cookieHeader);
 
-    std::shared_ptr<vision::worker::VisionWorkerService::Stub> getWorkerStub(
+    std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> getWorkerStub(
         const std::string& address);
     std::string resolveWorkerAddress(const std::string& workerId);
     std::unordered_map<std::string, std::string> collectModelPaths();
@@ -107,14 +107,14 @@ private:
     std::string createRefreshCookie(const std::string& userId, const std::string& familyId = "");
     std::string buildSetRefreshCookie(const std::string& rawToken, int maxAgeSec) const;
 
-    void handleReportEvent(const vision::common::VisionEvent& ev);
+    void handleReportEvent(const framedag::common::FrameDAGEvent& ev);
 
     ControlPlaneConfig m_cfg;
     MetadataStore m_store;
     PolicyEngine m_policyEngine;
     std::unique_ptr<Gb28181SipServer> m_gbServer;
-    vision_auth::Ed25519KeyPair m_jwtKey;
-    std::unique_ptr<vision_auth::JwksClient> m_oidcJwks;
+    framedag_auth::Ed25519KeyPair m_jwtKey;
+    std::unique_ptr<framedag_auth::JwksClient> m_oidcJwks;
 
     std::unique_ptr<boost::asio::io_context> m_ioc;
     std::unique_ptr<boost::asio::ip::tcp::acceptor> m_acceptor;
@@ -134,7 +134,7 @@ private:
     uint16_t m_boundGrpcPort = 0;
 
     std::mutex m_stubMutex;
-    std::unordered_map<std::string, std::shared_ptr<vision::worker::VisionWorkerService::Stub>>
+    std::unordered_map<std::string, std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub>>
         m_workerStubs;
 
     std::mutex m_gbMutex;
@@ -148,6 +148,6 @@ private:
     std::atomic<uint64_t> m_wsClientsActive{0};
 };
 
-} // namespace vision_cp
+} // namespace framedag_cp
 
-#endif // VISION_CONTROL_PLANE_SERVER_H_
+#endif // FRAMEDAG_CONTROL_PLANE_SERVER_H_

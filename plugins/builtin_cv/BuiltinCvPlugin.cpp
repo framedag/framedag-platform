@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
@@ -10,7 +10,7 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include "vision_operator_v1.h"
+#include "framedag_operator_v1.h"
 
 namespace {
 
@@ -32,7 +32,7 @@ char* dupCString(const std::string& s)
     return p;
 }
 
-void releaseOutput(VisionFrameContext* ctx)
+void releaseOutput(FrameDAGFrameContext* ctx)
 {
     if (!ctx) return;
     delete[] ctx->out_annotations_json;
@@ -41,13 +41,13 @@ void releaseOutput(VisionFrameContext* ctx)
     ctx->out_image_data = nullptr;
 }
 
-cv::Mat wrapInputMat(const VisionImageView& img)
+cv::Mat wrapInputMat(const FrameDAGImageView& img)
 {
     const int cvType = (img.channels == 1) ? CV_8UC1 : CV_8UC3;
     return cv::Mat(img.height, img.width, cvType, img.data, static_cast<size_t>(img.stride));
 }
 
-void writeOutputMat(VisionFrameContext* ctx, const cv::Mat& mat, VisionPixelFormat fmt)
+void writeOutputMat(FrameDAGFrameContext* ctx, const cv::Mat& mat, FrameDAGPixelFormat fmt)
 {
     const int ch = mat.channels();
     const int stride = mat.cols * ch;
@@ -113,7 +113,7 @@ int preConfigure(void* p, const char* cfgStr, char*, size_t)
     }
     return 0;
 }
-int preProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
+int preProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
     if (!ctx || !ctx->image.data) {
         copyErr(err, errLen, "empty input image");
@@ -136,10 +136,10 @@ int preProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
         const int k = (st->blurKernel % 2 == 0) ? st->blurKernel + 1 : st->blurKernel;
         cv::GaussianBlur(img, img, cv::Size(k, k), 0.0);
     }
-    VisionPixelFormat outFmt = ctx->image.format;
+    FrameDAGPixelFormat outFmt = ctx->image.format;
     if (st->grayscale && img.channels() == 3) {
         cv::cvtColor(img, img, cv::COLOR_BGR2GRAY);
-        outFmt = VISION_PIX_GRAY8;
+        outFmt = FRAMEDAG_PIX_GRAY8;
     }
     writeOutputMat(ctx, img, outFmt);
     ctx->release_output = releaseOutput;
@@ -174,7 +174,7 @@ int ctrConfigure(void* p, const char* cfgStr, char*, size_t)
     }
     return 0;
 }
-int ctrProcess(void* p, VisionFrameContext* ctx, char* err, size_t errLen)
+int ctrProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
     if (!ctx || !ctx->image.data) {
         copyErr(err, errLen, "empty input image");
@@ -252,7 +252,7 @@ int measConfigure(void* p, const char* cfgStr, char*, size_t)
     }
     return 0;
 }
-int measProcess(void* p, VisionFrameContext* ctx, char*, size_t)
+int measProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
 {
     auto* st = static_cast<MeasureState*>(p);
     json ann = parseAnn(ctx->annotations_json);
@@ -297,8 +297,8 @@ int measProcess(void* p, VisionFrameContext* ctx, char*, size_t)
     return 0;
 }
 
-static const VisionOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const VisionOperatorPort kFrameOut[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
+static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
 
 static const char* kPreSchema = R"JSON({
   "type": "object",
@@ -333,9 +333,9 @@ static const char* kMeasSchema = R"JSON({
   }
 })JSON";
 
-static const VisionOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGOperatorDescriptorV1 kOperators[] = {
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "cv.preprocess",
         "图像预处理",
         "preprocess",
@@ -347,7 +347,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
         preCreate, preConfigure, preConfigure, preProcess, preDestroy,
     },
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "cv.threshold_contour",
         "阈值与轮廓缺陷检测",
         "cv_classic",
@@ -359,7 +359,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
         ctrCreate, ctrConfigure, ctrConfigure, ctrProcess, ctrDestroy,
     },
     {
-        VISION_OPERATOR_ABI_VERSION,
+        FRAMEDAG_OPERATOR_ABI_VERSION,
         "cv.geometry_measure",
         "几何测量与公差判定",
         "logic",
@@ -374,7 +374,7 @@ static const VisionOperatorDescriptorV1 kOperators[] = {
 
 } // namespace
 
-extern "C" VISION_PLUGIN_EXPORT const VisionOperatorDescriptorV1* vision_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import {
   Box,
   CalendarClock,
-  Eye,
   GitBranch,
   HardDrive,
   LayoutDashboard,
@@ -14,6 +13,7 @@ import {
   TriangleAlert,
   Video,
 } from 'lucide-react'
+import { BrandMark } from '@/components/BrandMark'
 import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { useAuth } from '@/lib/auth-context'
@@ -54,7 +54,7 @@ export function App() {
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center text-sm text-muted-foreground">
-        正在初始化 VisionFlow Studio...
+        正在初始化 FrameDAG Studio...
       </div>
     )
   }
@@ -82,12 +82,10 @@ export function App() {
     <div className="min-h-screen flex bg-background text-foreground">
       <aside className="w-56 shrink-0 border-r bg-card flex flex-col">
         <div className="h-14 px-4 flex items-center gap-2.5 border-b">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-foreground text-background">
-            <Eye className="h-4 w-4" />
-          </div>
+          <BrandMark className="h-7 w-7 shrink-0" />
           <div className="leading-tight">
-            <div className="text-sm font-semibold tracking-tight">VisionFlow</div>
-            <div className="text-[10px] text-muted-foreground">CV Algorithm Studio</div>
+            <div className="text-sm font-semibold tracking-tight">FrameDAG</div>
+            <div className="text-[10px] text-muted-foreground">Visual DAG Studio</div>
           </div>
         </div>
 

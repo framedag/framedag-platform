@@ -100,13 +100,13 @@ TEST(CredentialVaultTest, AesGcmEncryptDecryptPlaintextCompatAndTamperReject) {
     const auto keyPath = std::filesystem::temp_directory_path() / "vf_test_vault.key";
     std::filesystem::remove(keyPath);
 
-    vision_auth::CredentialVault vault;
+    framedag_auth::CredentialVault vault;
     std::string err;
     ASSERT_TRUE(vault.init(keyPath.string(), err)) << err;
 
     const std::string secret = R"({"username":"admin","password":"SuperSecret#2026"})";
     const std::string cipher = vault.encrypt(secret);
-    EXPECT_TRUE(vision_auth::CredentialVault::isEncrypted(cipher));
+    EXPECT_TRUE(framedag_auth::CredentialVault::isEncrypted(cipher));
     EXPECT_EQ(cipher.find("SuperSecret"), std::string::npos);
 
     std::string decrypted;
@@ -186,7 +186,7 @@ TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
         ::sendto(fd, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr*>(&src), sl);
     });
 
-    vision_device::DeviceScanOptions opts;
+    framedag_device::DeviceScanOptions opts;
     opts.protocols = {"hik_sadp", "onvif", "dahua_dhip", "mdns"};
     opts.timeoutMs = 500;
     opts.targetIpOverride = "127.0.0.1";
@@ -195,7 +195,7 @@ TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
     opts.dhipPortOverride = dhipPort;
     opts.mdnsPortOverride = mdnsPort;
 
-    auto found = vision_device::DeviceScannerHub::scan(opts);
+    auto found = framedag_device::DeviceScannerHub::scan(opts);
 
     stop.store(true);
     tSadp.join();
@@ -237,7 +237,7 @@ TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
     EXPECT_TRUE(gotMdns);
 
     // Also test CIDR expansion cap
-    auto ips = vision_device::MdnsAndLocalScanner::expandCidrOrRange("192.168.1.0/16", 254);
+    auto ips = framedag_device::MdnsAndLocalScanner::expandCidrOrRange("192.168.1.0/16", 254);
     EXPECT_EQ(ips.size(), 254u);
 }
 
@@ -245,17 +245,17 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     struct EnvGuard {
         std::optional<std::string> old;
         EnvGuard() {
-            if (const char* v = std::getenv("VISION_CREDENTIAL_KEY")) old = std::string(v);
-            unsetenv("VISION_CREDENTIAL_KEY");
+            if (const char* v = std::getenv("FRAMEDAG_CREDENTIAL_KEY")) old = std::string(v);
+            unsetenv("FRAMEDAG_CREDENTIAL_KEY");
         }
         ~EnvGuard() {
-            if (old) setenv("VISION_CREDENTIAL_KEY", old->c_str(), 1);
-            else unsetenv("VISION_CREDENTIAL_KEY");
+            if (old) setenv("FRAMEDAG_CREDENTIAL_KEY", old->c_str(), 1);
+            else unsetenv("FRAMEDAG_CREDENTIAL_KEY");
         }
     } envGuard;
 
     std::string err;
-    vision_auth::CredentialVault vault;
+    framedag_auth::CredentialVault vault;
 
     // Uninitialized encrypt/decrypt behavior and invalid inputs.
     EXPECT_EQ(vault.encrypt("plain"), "plain");
@@ -270,18 +270,18 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     EXPECT_NE(err.find("empty"), std::string::npos);
 
     // 64-char hex env key.
-    setenv("VISION_CREDENTIAL_KEY",
+    setenv("FRAMEDAG_CREDENTIAL_KEY",
            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
     ASSERT_TRUE(vault.init("/unused/path", err)) << err;
     const std::string encHex = vault.encrypt("hex-secret");
-    EXPECT_TRUE(vision_auth::CredentialVault::isEncrypted(encHex));
+    EXPECT_TRUE(framedag_auth::CredentialVault::isEncrypted(encHex));
     ASSERT_TRUE(vault.decrypt(encHex, out));
     EXPECT_EQ(out, "hex-secret");
 
     // Raw 32-byte env key.
     const std::string rawKey("0123456789abcdef0123456789abcdef", 32);
-    setenv("VISION_CREDENTIAL_KEY", rawKey.c_str(), 1);
-    vision_auth::CredentialVault vaultRaw;
+    setenv("FRAMEDAG_CREDENTIAL_KEY", rawKey.c_str(), 1);
+    framedag_auth::CredentialVault vaultRaw;
     ASSERT_TRUE(vaultRaw.init("/unused/path", err)) << err;
     std::string outRaw;
     const std::string encRaw = vaultRaw.encrypt("raw-secret");
@@ -289,9 +289,9 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     EXPECT_EQ(outRaw, "raw-secret");
 
     // Passphrase env key is deterministically derived with whitespace trimming.
-    setenv("VISION_CREDENTIAL_KEY", "  pass phrase key  ", 1);
-    vision_auth::CredentialVault vaultPass1;
-    vision_auth::CredentialVault vaultPass2;
+    setenv("FRAMEDAG_CREDENTIAL_KEY", "  pass phrase key  ", 1);
+    framedag_auth::CredentialVault vaultPass1;
+    framedag_auth::CredentialVault vaultPass2;
     ASSERT_TRUE(vaultPass1.init("/unused/path", err)) << err;
     ASSERT_TRUE(vaultPass2.init("/unused/path", err)) << err;
     const std::string encPass = vaultPass1.encrypt("pass-secret");
@@ -299,9 +299,9 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     EXPECT_EQ(out, "pass-secret");
 
     // File-based key in hex-with-newline format, raw 32-byte format, and invalid format.
-    unsetenv("VISION_CREDENTIAL_KEY");
+    unsetenv("FRAMEDAG_CREDENTIAL_KEY");
     const auto tmpDir = std::filesystem::temp_directory_path() /
-                        ("vision_vault_test_" +
+                        ("framedag_vault_test_" +
                          std::to_string(static_cast<long long>(::getpid())));
     std::filesystem::create_directories(tmpDir);
     const auto hexFile = tmpDir / "hex.key";
@@ -309,7 +309,7 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
         std::ofstream ofs(hexFile);
         ofs << "  abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 \n";
     }
-    vision_auth::CredentialVault vaultFileHex;
+    framedag_auth::CredentialVault vaultFileHex;
     ASSERT_TRUE(vaultFileHex.init(hexFile.string(), err)) << err;
     const std::string encFile = vaultFileHex.encrypt("file-hex");
     ASSERT_TRUE(vaultFileHex.decrypt(encFile, out));
@@ -320,7 +320,7 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
         std::ofstream ofs(rawFile, std::ios::binary);
         ofs.write(rawKey.data(), static_cast<std::streamsize>(rawKey.size()));
     }
-    vision_auth::CredentialVault vaultFileRaw;
+    framedag_auth::CredentialVault vaultFileRaw;
     ASSERT_TRUE(vaultFileRaw.init(rawFile.string(), err)) << err;
     ASSERT_TRUE(vaultFileRaw.decrypt(vaultFileRaw.encrypt("file-raw"), out));
     EXPECT_EQ(out, "file-raw");
@@ -330,7 +330,7 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
         std::ofstream ofs(badFile);
         ofs << "short-invalid-key";
     }
-    vision_auth::CredentialVault vaultBad;
+    framedag_auth::CredentialVault vaultBad;
     EXPECT_FALSE(vaultBad.init(badFile.string(), err));
     EXPECT_NE(err.find("Invalid credential key format"), std::string::npos);
 

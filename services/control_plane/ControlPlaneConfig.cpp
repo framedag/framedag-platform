@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ControlPlaneConfig.h"
@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 
-namespace vision_cp {
+namespace framedag_cp {
 
 namespace {
 const char* getEnv(const char* name) {
@@ -16,26 +16,26 @@ const char* getEnv(const char* name) {
 } // namespace
 
 void ControlPlaneConfig::finalizeDefaults() {
-    if (const char* envData = getEnv("VISION_DATA_DIR")) {
+    if (const char* envData = getEnv("FRAMEDAG_DATA_DIR")) {
         dataDir = envData;
     }
-    if (const char* envPwd = getEnv("VISION_ADMIN_PASSWORD")) {
+    if (const char* envPwd = getEnv("FRAMEDAG_ADMIN_PASSWORD")) {
         adminPassword = envPwd;
     }
-    if (const char* envUser = getEnv("VISION_ADMIN_USER")) {
+    if (const char* envUser = getEnv("FRAMEDAG_ADMIN_USER")) {
         adminUser = envUser;
     }
-    if (const char* envIssuer = getEnv("VISION_OIDC_ISSUER")) {
+    if (const char* envIssuer = getEnv("FRAMEDAG_OIDC_ISSUER")) {
         oidcIssuer = envIssuer;
     }
-    if (const char* envClientId = getEnv("VISION_OIDC_CLIENT_ID")) {
+    if (const char* envClientId = getEnv("FRAMEDAG_OIDC_CLIENT_ID")) {
         oidcClientId = envClientId;
     }
-    if (const char* envClientSecret = getEnv("VISION_OIDC_CLIENT_SECRET")) {
+    if (const char* envClientSecret = getEnv("FRAMEDAG_OIDC_CLIENT_SECRET")) {
         oidcClientSecret = envClientSecret;
     }
     if (dbPath.empty()) {
-        dbPath = (std::filesystem::path(dataDir) / "vision.db").string();
+        dbPath = (std::filesystem::path(dataDir) / "framedag.db").string();
     }
     if (jwtKeyPath.empty()) {
         jwtKeyPath = (std::filesystem::path(dataDir) / "jwt_ed25519.pem").string();
@@ -43,10 +43,10 @@ void ControlPlaneConfig::finalizeDefaults() {
     if (credentialKeyPath.empty()) {
         credentialKeyPath = (std::filesystem::path(dataDir) / "device_master.key").string();
     }
-    if (const char* envGbPwd = getEnv("VISION_GB28181_PASSWORD")) {
+    if (const char* envGbPwd = getEnv("FRAMEDAG_GB28181_PASSWORD")) {
         gb28181Password = envGbPwd;
     }
-    if (const char* envGbId = getEnv("VISION_GB28181_SIP_ID")) {
+    if (const char* envGbId = getEnv("FRAMEDAG_GB28181_SIP_ID")) {
         gb28181SipId = envGbId;
     }
     if (oidcAudience.empty()) {
@@ -165,4 +165,4 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
     return true;
 }
 
-} // namespace vision_cp
+} // namespace framedag_cp

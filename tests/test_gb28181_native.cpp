@@ -122,23 +122,23 @@ std::string parseHeaderVal(const std::string& msg, const std::string& regexStr) 
 } // namespace
 
 TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
-    EXPECT_EQ(vision_cp::Gb28181SipServer::buildPtzCmdHex("right", 0.5, 0).size(), 16u);
+    EXPECT_EQ(framedag_cp::Gb28181SipServer::buildPtzCmdHex("right", 0.5, 0).size(), 16u);
 
-    vision_cp::Gb28181Config cfg;
+    framedag_cp::Gb28181Config cfg;
     cfg.bindHost = "127.0.0.1";
     cfg.port = 0; // ephemeral
     cfg.sipId = "34020000002000000001";
     cfg.realm = "3402000000";
     cfg.password = "gbpass123";
 
-    vision_cp::Gb28181SipServer server(cfg);
+    framedag_cp::Gb28181SipServer server(cfg);
     std::atomic<bool> registered{false};
     std::atomic<size_t> catalogCount{0};
 
-    server.setRegisterCallback([&](const vision_cp::Gb28181DeviceSession& s) {
+    server.setRegisterCallback([&](const framedag_cp::Gb28181DeviceSession& s) {
         if (s.gbDeviceId == "34020000001320000001") registered.store(true);
     });
-    server.setCatalogCallback([&](const std::string&, const std::vector<vision_cp::Gb28181Channel>& chs) {
+    server.setCatalogCallback([&](const std::string&, const std::vector<framedag_cp::Gb28181Channel>& chs) {
         catalogCount.store(chs.size());
     });
 
@@ -192,9 +192,9 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
     ASSERT_FALSE(nonce.empty());
 
     // 2. Authenticated REGISTER with MD5 Digest -> expect 200 OK
-    const std::string ha1 = vision_auth::md5Hex(devId + ":" + cfg.realm + ":" + cfg.password);
-    const std::string ha2 = vision_auth::md5Hex("REGISTER:" + uri);
-    const std::string resp = vision_auth::md5Hex(ha1 + ":" + nonce + ":" + ha2);
+    const std::string ha1 = framedag_auth::md5Hex(devId + ":" + cfg.realm + ":" + cfg.password);
+    const std::string ha2 = framedag_auth::md5Hex("REGISTER:" + uri);
+    const std::string resp = framedag_auth::md5Hex(ha1 + ":" + nonce + ":" + ha2);
     sendSip("REGISTER " + uri + " SIP/2.0\r\n"
             "Via: SIP/2.0/UDP 127.0.0.1:" + std::to_string(uacPort) + ";branch=z9hG4bK-2\r\n"
             "From: <sip:" + devId + "@" + cfg.realm + ">;tag=t1\r\n"
@@ -239,7 +239,7 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
     EXPECT_NE(ptzMsg.find("<PTZCmd>A50F01"), std::string::npos);
 
     // 5. Open native StreamHub Gb28181StreamIn receiver + SIP INVITE -> send RTP MPEG-PS -> decode frame
-    vision_engine::StreamHub hub;
+    framedag_engine::StreamHub hub;
     std::string listenIp;
     uint16_t listenPort = 0;
     const uint32_t ssrc = 123456789u;
@@ -284,7 +284,7 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
         }
         ::close(mediaFd);
 
-        vision_engine::HubFrame frame;
+        framedag_engine::HubFrame frame;
         bool got = false;
         for (int i = 0; i < 15 && !got; ++i) {
             got = sub->pop(frame, 200);

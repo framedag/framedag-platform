@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "PolicyEngine.h"
@@ -8,7 +8,7 @@
 #include <ctime>
 #include <sstream>
 
-namespace vision_cp {
+namespace framedag_cp {
 
 namespace {
 
@@ -206,7 +206,7 @@ std::vector<std::string> PolicyEngine::fireExternalTrigger(const ExternalTrigger
     return matched;
 }
 
-std::vector<std::string> PolicyEngine::onVisionEvent(const std::string& sourceDeploymentId,
+std::vector<std::string> PolicyEngine::onFrameDAGEvent(const std::string& sourceDeploymentId,
                                                      const std::string& eventKind,
                                                      double confidence,
                                                      const nlohmann::json& deployments,
@@ -226,7 +226,7 @@ std::vector<std::string> PolicyEngine::onVisionEvent(const std::string& sourceDe
 
         bool depMatched = false;
         for (const auto& rule : pol["rules"]) {
-            if (rule.value("type", "") != "upstream_vision_event") continue;
+            if (rule.value("type", "") != "upstream_framedag_event") continue;
             const std::string reqSrc = rule.value("source_deployment_id", "");
             if (!reqSrc.empty() && reqSrc != sourceDeploymentId) continue;
             if (rule.contains("event_kinds") && rule["event_kinds"].is_array() &&
@@ -339,7 +339,7 @@ PolicyEvalResult PolicyEngine::evaluate(const std::string& deploymentId,
         if (rtype == "time_schedule") {
             rMatch = matchTimeScheduleRule(rule, tz, nowMs);
             if (rMatch) rReason = "schedule:" + rid;
-        } else if (rtype == "external_event" || rtype == "upstream_vision_event") {
+        } else if (rtype == "external_event" || rtype == "upstream_framedag_event") {
             auto it = m_latches.find(latchKey(deploymentId, rid));
             if (it != m_latches.end() && nowMs < it->second.activeUntilMs) {
                 rMatch = true;
@@ -436,7 +436,7 @@ PolicyEvalResult PolicyEngine::simulate(const nlohmann::json& policy,
                     break;
                 }
             }
-        } else if (rtype == "upstream_vision_event") {
+        } else if (rtype == "upstream_framedag_event") {
             for (const auto& et : simulatedEventTypes) {
                 if (!rule.contains("event_kinds") || rule["event_kinds"].empty() ||
                     containsStr(rule["event_kinds"], et)) {
@@ -474,4 +474,4 @@ PolicyEvalResult PolicyEngine::simulate(const nlohmann::json& policy,
     return out;
 }
 
-} // namespace vision_cp
+} // namespace framedag_cp

@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "MdnsAndLocalScanner.h"
@@ -19,7 +19,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace vision_device {
+namespace framedag_device {
 
 namespace {
 
@@ -411,4 +411,4 @@ std::vector<DiscoveredDeviceInfo> MdnsAndLocalScanner::scanCidr(
     return results;
 }
 
-} // namespace vision_device
+} // namespace framedag_device

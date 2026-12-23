@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
-import { Eye, KeyRound, ShieldCheck } from 'lucide-react'
+import { KeyRound, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
+import { BrandMark } from '@/components/BrandMark'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -20,7 +21,7 @@ export function LoginPage() {
     setSubmitting(true)
     try {
       await login(username, password)
-      toast.success('已登录 VisionFlow Studio')
+      toast.success('已登录 FrameDAG Studio')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '登录失败')
     } finally {
@@ -46,13 +47,11 @@ export function LoginPage() {
     <div className="min-h-screen flex items-center justify-center bg-muted/40 p-4">
       <Card className="w-full max-w-md shadow-sm">
         <CardHeader className="space-y-3 text-center">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-foreground text-background">
-            <Eye className="h-5 w-5" />
-          </div>
+          <BrandMark className="mx-auto h-12 w-12" />
           <div>
-            <CardTitle className="text-xl tracking-tight">VisionFlow Studio</CardTitle>
+            <CardTitle className="text-xl tracking-tight">FrameDAG Studio</CardTitle>
             <CardDescription className="mt-1">
-              C++20 机器视觉与深度学习算法编排平台
+              Frame-level Visual DAG Platform · C++20 视觉算法编排与推理
             </CardDescription>
           </div>
         </CardHeader>
@@ -108,7 +107,7 @@ export function LoginPage() {
                     type="password"
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="vis_sk_..."
+                    placeholder="framedag_sk_..."
                     required
                   />
                 </div>

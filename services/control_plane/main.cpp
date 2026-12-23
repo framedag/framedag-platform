@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include <atomic>
@@ -20,7 +20,7 @@ void onSignal(int) {
 } // namespace
 
 int main(int argc, char* argv[]) {
-    vision_cp::ControlPlaneConfig cfg;
+    framedag_cp::ControlPlaneConfig cfg;
     std::string err;
     if (!cfg.applyArgs(argc, argv, err)) {
         std::cerr << "Argument error: " << err << "\n";
@@ -30,9 +30,9 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    vision_cp::ControlPlaneServer server(std::move(cfg));
+    framedag_cp::ControlPlaneServer server(std::move(cfg));
     if (!server.start(err)) {
-        spdlog::error("Failed to start vision_control_plane: {}", err);
+        spdlog::error("Failed to start framedag_control_plane: {}", err);
         return 1;
     }
 
@@ -40,7 +40,7 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
-    spdlog::info("Shutting down vision_control_plane...");
+    spdlog::info("Shutting down framedag_control_plane...");
     server.stop();
     return 0;
 }

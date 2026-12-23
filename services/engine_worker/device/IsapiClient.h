@@ -1,14 +1,14 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_DEVICE_ISAPI_CLIENT_H_
-#define VISION_DEVICE_ISAPI_CLIENT_H_
+#ifndef FRAMEDAG_DEVICE_ISAPI_CLIENT_H_
+#define FRAMEDAG_DEVICE_ISAPI_CLIENT_H_
 
 #include <string>
 
 #include "DeviceTypes.h"
 
-namespace vision_device {
+namespace framedag_device {
 
 // Hikvision ISAPI HTTP client with RFC 2617 HTTP Digest authentication
 class IsapiClient {
@@ -33,6 +33,6 @@ public:
                                              const std::string& nc = "00000001");
 };
 
-} // namespace vision_device
+} // namespace framedag_device
 
-#endif // VISION_DEVICE_ISAPI_CLIENT_H_
+#endif // FRAMEDAG_DEVICE_ISAPI_CLIENT_H_

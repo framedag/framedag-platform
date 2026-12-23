@@ -1,8 +1,8 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_DEVICE_ONVIF_CLIENT_H_
-#define VISION_DEVICE_ONVIF_CLIENT_H_
+#ifndef FRAMEDAG_DEVICE_ONVIF_CLIENT_H_
+#define FRAMEDAG_DEVICE_ONVIF_CLIENT_H_
 
 #include <functional>
 #include <string>
@@ -10,7 +10,7 @@
 
 #include "DeviceTypes.h"
 
-namespace vision_device {
+namespace framedag_device {
 
 // ONVIF WS-Discovery + SOAP Device/Media/PTZ client with WS-UsernameToken SHA-1 Digest
 class OnvifClient {
@@ -40,6 +40,6 @@ public:
                                            int64_t timeOffsetSec = 0);
 };
 
-} // namespace vision_device
+} // namespace framedag_device
 
-#endif // VISION_DEVICE_ONVIF_CLIENT_H_
+#endif // FRAMEDAG_DEVICE_ONVIF_CLIENT_H_

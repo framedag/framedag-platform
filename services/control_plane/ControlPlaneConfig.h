@@ -1,14 +1,14 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_CONTROL_PLANE_CONFIG_H_
-#define VISION_CONTROL_PLANE_CONFIG_H_
+#ifndef FRAMEDAG_CONTROL_PLANE_CONFIG_H_
+#define FRAMEDAG_CONTROL_PLANE_CONFIG_H_
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace vision_cp {
+namespace framedag_cp {
 
 struct ControlPlaneConfig {
     std::string httpHost = "127.0.0.1";
@@ -16,8 +16,8 @@ struct ControlPlaneConfig {
     std::string grpcHost = "127.0.0.1";
     uint16_t grpcPort = 50081;
 
-    std::string dataDir = "./vision_data";
-    std::string dbPath;            // defaults to <dataDir>/vision.db
+    std::string dataDir = "./framedag_data";
+    std::string dbPath;            // defaults to <dataDir>/framedag.db
     std::string jwtKeyPath;        // defaults to <dataDir>/jwt_ed25519.pem
     std::string credentialKeyPath; // defaults to <dataDir>/device_master.key
 
@@ -27,19 +27,19 @@ struct ControlPlaneConfig {
     uint16_t gb28181Port = 5060;
     std::string gb28181SipId = "34020000002000000001";
     std::string gb28181Realm = "3402000000";
-    std::string gb28181Password = "vision28181";
+    std::string gb28181Password = "framedag28181";
     int gb28181KeepaliveTimeoutSec = 180;
     bool gb28181AutoAdopt = false;
     bool gb28181ExplicitPort = false;
 
-    std::string jwtIssuer = "visionflow-control-plane";
-    std::string jwtAudience = "visionflow-studio";
+    std::string jwtIssuer = "framedag-control-plane";
+    std::string jwtAudience = "framedag-studio";
     int accessTokenTtlSec = 900;      // 15m
     int refreshTokenTtlSec = 604800;  // 7d
     bool cookieSecure = false;
 
     std::string adminUser = "admin";
-    std::string adminPassword = "vision-admin-change-me";
+    std::string adminPassword = "framedag-admin-change-me";
 
     std::string oidcIssuer;
     std::string oidcAudience;
@@ -61,6 +61,6 @@ struct ControlPlaneConfig {
     bool applyArgs(int argc, char* argv[], std::string& errorOut);
 };
 
-} // namespace vision_cp
+} // namespace framedag_cp
 
-#endif // VISION_CONTROL_PLANE_CONFIG_H_
+#endif // FRAMEDAG_CONTROL_PLANE_CONFIG_H_

@@ -163,7 +163,7 @@ export function PoliciesPage() {
   const [excludeDates, setExcludeDates] = useState('')
   const [painting, setPainting] = useState<boolean | null>(null)
 
-  // Other rules (external_event / motion_detect / upstream_vision_event)
+  // Other rules (external_event / motion_detect / upstream_framedag_event)
   const [extraRules, setExtraRules] = useState<PolicyRule[]>([])
 
   // Dry-run Simulator
@@ -340,7 +340,7 @@ export function PoliciesPage() {
     })
   }
 
-  const addRule = (type: 'external_event' | 'motion_detect' | 'upstream_vision_event') => {
+  const addRule = (type: 'external_event' | 'motion_detect' | 'upstream_framedag_event') => {
     const id = `${type.split('_')[0]}-${Math.random().toString(36).slice(2, 6)}`
     if (type === 'external_event') {
       setExtraRules((rs) => [
@@ -419,7 +419,7 @@ export function PoliciesPage() {
 
   const curlSnippet = useMemo(() => {
     const origin = window.location.origin
-    return `curl -X POST "${origin}/vision-api/v1/triggers/fire" -H "Content-Type: application/json" -H "Authorization: Bearer <API_KEY>" -d '{"eventType":"${trigType || 'plc_trigger'}","source":"${trigSource || 'plc-line-1'}"}'`
+    return `curl -X POST "${origin}/framedag-api/v1/triggers/fire" -H "Content-Type: application/json" -H "Authorization: Bearer <API_KEY>" -d '{"eventType":"${trigType || 'plc_trigger'}","source":"${trigSource || 'plc-line-1'}"}'`
   }, [trigSource, trigType])
 
   const copyCurl = async () => {
@@ -729,7 +729,7 @@ export function PoliciesPage() {
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => addRule('motion_detect')}>
                   + 运动侦测
                 </Button>
-                <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => addRule('upstream_vision_event')}>
+                <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => addRule('upstream_framedag_event')}>
                   + 上游级联
                 </Button>
               </div>
@@ -832,7 +832,7 @@ export function PoliciesPage() {
                       </div>
                     )}
 
-                    {r.type === 'upstream_vision_event' && (
+                    {r.type === 'upstream_framedag_event' && (
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <div className="space-y-1">
                           <Label className="text-[11px]">上游部署 ID</Label>

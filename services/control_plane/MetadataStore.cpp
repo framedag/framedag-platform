@@ -1,4 +1,4 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
 #include "MetadataStore.h"
@@ -11,7 +11,7 @@
 #include "Crypto.h"
 #include "PolicyEngine.h"
 
-namespace vision_cp {
+namespace framedag_cp {
 
 namespace {
 
@@ -379,7 +379,7 @@ CREATE TABLE IF NOT EXISTS device_channels (
         StmtGuard g{checkStmt};
         bindText(checkStmt, 1, seedAdminUser);
         if (sqlite3_step(checkStmt) == SQLITE_ROW && sqlite3_column_int(checkStmt, 0) == 0) {
-            const std::string pwdHash = vision_auth::hashPasswordScrypt(seedAdminPassword);
+            const std::string pwdHash = framedag_auth::hashPasswordScrypt(seedAdminPassword);
             sqlite3_stmt* ins = nullptr;
             if (sqlite3_prepare_v2(
                     m_db,
@@ -387,7 +387,7 @@ CREATE TABLE IF NOT EXISTS device_channels (
                     "VALUES (?, ?, ?, 'admin', ?);",
                     -1, &ins, nullptr) == SQLITE_OK) {
                 StmtGuard gi{ins};
-                bindText(ins, 1, "usr_" + vision_auth::randomHex(6));
+                bindText(ins, 1, "usr_" + framedag_auth::randomHex(6));
                 bindText(ins, 2, seedAdminUser);
                 bindText(ins, 3, pwdHash);
                 sqlite3_bind_int64(ins, 4, nowSec());
@@ -520,7 +520,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
                 "created_at) VALUES (?, ?, 1, ?, 'seed', ?);",
                 -1, &sv, nullptr) == SQLITE_OK) {
             StmtGuard gv{sv};
-            bindText(sv, 1, "pv_" + vision_auth::randomHex(6));
+            bindText(sv, 1, "pv_" + framedag_auth::randomHex(6));
             bindText(sv, 2, id);
             bindText(sv, 3, dagStr);
             sqlite3_bind_int64(sv, 4, ts);
@@ -1084,7 +1084,7 @@ bool MetadataStore::insertModelBenchmark(const nlohmann::json& b) {
         return false;
     }
     StmtGuard g{stmt};
-    bindText(stmt, 1, b.value("id", "bm_" + vision_auth::randomHex(6)));
+    bindText(stmt, 1, b.value("id", "bm_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, b.value("modelId", ""));
     bindText(stmt, 3, b.value("backend", "cpu"));
     bindText(stmt, 4, b.value("workerId", ""));
@@ -1159,7 +1159,7 @@ bool MetadataStore::insertPipeline(const nlohmann::json& p, const std::string& n
             "VALUES (?, ?, 1, ?, ?, ?);",
             -1, &sv, nullptr) == SQLITE_OK) {
         StmtGuard gv{sv};
-        bindText(sv, 1, "pv_" + vision_auth::randomHex(6));
+        bindText(sv, 1, "pv_" + framedag_auth::randomHex(6));
         bindText(sv, 2, id);
         bindText(sv, 3, dagStr);
         bindText(sv, 4, note);
@@ -1214,7 +1214,7 @@ bool MetadataStore::updatePipeline(const std::string& id,
             "VALUES (?, ?, ?, ?, ?, ?);",
             -1, &sv, nullptr) == SQLITE_OK) {
         StmtGuard gv{sv};
-        bindText(sv, 1, "pv_" + vision_auth::randomHex(6));
+        bindText(sv, 1, "pv_" + framedag_auth::randomHex(6));
         bindText(sv, 2, id);
         sqlite3_bind_int(sv, 3, nextVer);
         bindText(sv, 4, dagJson);
@@ -1590,7 +1590,7 @@ bool MetadataStore::insertHardExample(const nlohmann::json& ex) {
         return false;
     }
     StmtGuard g{stmt};
-    bindText(stmt, 1, ex.value("id", "hx_" + vision_auth::randomHex(6)));
+    bindText(stmt, 1, ex.value("id", "hx_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, ex.value("eventId", ""));
     bindText(stmt, 3, ex.value("pipelineId", ""));
     bindText(stmt, 4, ex.value("deploymentId", ""));
@@ -2156,7 +2156,7 @@ bool MetadataStore::insertTriggerLog(const nlohmann::json& t) {
         return false;
     }
     StmtGuard g{stmt};
-    bindText(stmt, 1, t.value("id", "trg_" + vision_auth::randomHex(6)));
+    bindText(stmt, 1, t.value("id", "trg_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, t.value("eventType", ""));
     bindText(stmt, 3, t.value("source", ""));
     bindText(stmt, 4, t.value("streamId", ""));
@@ -2621,7 +2621,7 @@ bool MetadataStore::replaceDeviceChannels(const std::string& deviceId, const nlo
         if (cid.empty()) {
             if (existingByExt.count(ext)) cid = existingByExt[ext];
             else if (existingByExt.count("no:" + std::to_string(chNo))) cid = existingByExt["no:" + std::to_string(chNo)];
-            else cid = "ch_" + vision_auth::randomHex(6);
+            else cid = "ch_" + framedag_auth::randomHex(6);
         }
         sqlite3_stmt* ins = nullptr;
         if (sqlite3_prepare_v2(
@@ -2749,4 +2749,4 @@ nlohmann::json MetadataStore::getEffectiveStreamAuth(const nlohmann::json& strea
     return auth;
 }
 
-} // namespace vision_cp
+} // namespace framedag_cp

@@ -1,15 +1,15 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef VISION_DEVICE_SCANNER_HUB_H_
-#define VISION_DEVICE_SCANNER_HUB_H_
+#ifndef FRAMEDAG_DEVICE_SCANNER_HUB_H_
+#define FRAMEDAG_DEVICE_SCANNER_HUB_H_
 
 #include <functional>
 #include <vector>
 
 #include "DeviceTypes.h"
 
-namespace vision_device {
+namespace framedag_device {
 
 // Orchestrates multi-protocol LAN discovery concurrently and deduplicates by MAC/SN/UUID/(host,port)
 class DeviceScannerHub {
@@ -19,6 +19,6 @@ public:
         const std::function<void(const DiscoveredDeviceInfo&)>& onFound = nullptr);
 };
 
-} // namespace vision_device
+} // namespace framedag_device
 
-#endif // VISION_DEVICE_SCANNER_HUB_H_
+#endif // FRAMEDAG_DEVICE_SCANNER_HUB_H_

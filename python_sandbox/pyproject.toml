@@ -1,6 +1,6 @@
 [project]
-name = "vision-sandbox"
+name = "framedag-sandbox"
 version = "0.1.0"
-description = "Isolated Python operator sandbox for VisionFlow (UDS + POSIX SHM zero-copy)"
+description = "Isolated Python operator sandbox for FrameDAG (UDS + POSIX SHM zero-copy)"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]

@@ -1,10 +1,10 @@
-// Copyright (C) <2026> VisionFlow Platform
+// Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
 // Native C++20 GB/T 28181 RTP MPEG-PS receiver implementing IStreamIn -> StreamHub.
 
-#ifndef VISION_GB28181_STREAM_IN_H_
-#define VISION_GB28181_STREAM_IN_H_
+#ifndef FRAMEDAG_GB28181_STREAM_IN_H_
+#define FRAMEDAG_GB28181_STREAM_IN_H_
 
 #include <atomic>
 #include <condition_variable>
@@ -17,7 +17,7 @@
 
 #include "IStreamIn.h"
 
-namespace vision_engine {
+namespace framedag_engine {
 
 class Gb28181StreamIn final : public IStreamIn {
 public:
@@ -89,6 +89,6 @@ private:
     StateCallback m_onState;
 };
 
-} // namespace vision_engine
+} // namespace framedag_engine
 
-#endif // VISION_GB28181_STREAM_IN_H_
+#endif // FRAMEDAG_GB28181_STREAM_IN_H_

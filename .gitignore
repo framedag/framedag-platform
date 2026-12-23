@@ -1,5 +1,5 @@
 build/
-vision_data/
+framedag_data/
 third_party/onnxruntime/
 third_party/*.tgz
 studio/node_modules/

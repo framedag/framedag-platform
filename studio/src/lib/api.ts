@@ -22,11 +22,11 @@ import type {
   StreamInfo,
   StreamProbeResult,
   TriggerLogEntry,
-  VisionEventInfo,
+  FrameDAGEventInfo,
   WorkerInfo,
 } from './types'
 
-const API_BASE = '/vision-api'
+const API_BASE = '/framedag-api'
 
 let memoryAccessToken: string | null = null
 let onUnauthorized: (() => void) | null = null
@@ -406,8 +406,8 @@ export async function fetchTriggerHistory(limit = 50): Promise<TriggerLogEntry[]
   return d.triggers
 }
 
-export async function fetchEvents(limit = 100): Promise<VisionEventInfo[]> {
-  const d = await requestJson<{ events: VisionEventInfo[] }>(`/v1/events?limit=${limit}`)
+export async function fetchEvents(limit = 100): Promise<FrameDAGEventInfo[]> {
+  const d = await requestJson<{ events: FrameDAGEventInfo[] }>(`/v1/events?limit=${limit}`)
   return d.events
 }
 
@@ -421,7 +421,7 @@ export async function fetchAuthedBlobUrl(path: string): Promise<string> {
 export async function submitEventFeedback(
   eventId: string,
   feedback: 'confirm' | 'false_positive' | 'add_hard_example',
-): Promise<VisionEventInfo> {
+): Promise<FrameDAGEventInfo> {
   return requestJson(`/v1/events/${encodeURIComponent(eventId)}/feedback`, {
     method: 'POST',
     body: JSON.stringify({ feedback, addHardExample: feedback === 'add_hard_example' }),
