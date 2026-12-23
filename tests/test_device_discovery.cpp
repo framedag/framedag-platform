@@ -337,8 +337,9 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     // Empty plaintext and tampered tag/ciphertext in initialized vault.
     EXPECT_EQ(vault.encrypt(""), "");
     std::string tampered = encHex;
-    const size_t endPos = tampered.size() - 2;
-    tampered[endPos] = tampered[endPos] == 'A' ? 'B' : 'A';
+    // Flip a meaningful base64 data character (avoid trailing padding bits).
+    const size_t tamperPos = std::string("enc:v1:").size() + 4;
+    tampered[tamperPos] = tampered[tamperPos] == 'A' ? 'B' : 'A';
     EXPECT_FALSE(vault.decrypt(tampered, out));
 
     std::error_code ec;
