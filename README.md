@@ -189,6 +189,11 @@ Studio 内置「三维重建」页面，可直接在浏览器查看 **PLY 点云
 - 支持从重建事件列表或事件卡片「3D 查看」进入，也支持拖拽本地 `.ply` / `.glb` / `.json` 文件预览。
 - 详细说明见 [`docs/3D_VIEWER.md`](docs/3D_VIEWER.md)。
 
+## 媒体资产、录像与事件联动
+
+- 设计基线见 [`docs/MEDIA_ASSET_VOD_DESIGN.md`](docs/MEDIA_ASSET_VOD_DESIGN.md)：
+  媒体采集与分段封装位于 framedag 媒体面（RecordingAgent），资产目录、回放/点播、事件联动与 Studio 交互位于 framedag-platform 控制面，媒体文件存储于本地缓存/MinIO/S3，元数据存储于 SQLite/PostgreSQL。
+
 ## 统一事件模型 (Event v1)
 
 FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等推理输出，
