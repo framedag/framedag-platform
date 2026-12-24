@@ -19,6 +19,20 @@ class InputView:
 
 
 @dataclass
+class AudioView:
+    """Decoded S16 interleaved PCM aligned to the primary frame (optional)."""
+    pcm: np.ndarray  # shape (samples_per_channel, channels), dtype int16
+    sample_rate: int = 48000
+    channels: int = 2
+    timestamp_ns: int = 0
+    discontinuity: bool = False
+
+    @property
+    def samples_per_channel(self) -> int:
+        return int(self.pcm.shape[0]) if self.pcm.ndim >= 1 else 0
+
+
+@dataclass
 class FrameView:
     frame_id: int
     array: np.ndarray  # Primary input (inputs[0]) zero-copy view over POSIX /dev/shm
@@ -26,6 +40,7 @@ class FrameView:
     stream_id: str = ""
     timestamp_ns: int = 0
     inputs: List[InputView] = field(default_factory=list)
+    audio: Optional[AudioView] = None
 
 
 OperatorFn = Callable[[FrameView, Dict[str, Any]], Dict[str, Any]]

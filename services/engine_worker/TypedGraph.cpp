@@ -67,6 +67,7 @@ struct Frame {
     int64_t timestampNs = 0;
     std::string streamId;
     std::string name = "frame";
+    std::shared_ptr<const framedag_core::AudioBuffer> audio;
 };
 
 struct FrameList {
@@ -2463,7 +2464,24 @@ bool executePluginNode(CompiledNode& node,
     std::vector<FrameDAGValue> inVals(node.desc.inputs.size());
     std::deque<std::string> annStore;
     std::deque<std::string> strStore;
+    std::deque<FrameDAGAudioView> audioStore;
     std::vector<std::vector<FrameDAGFrameInput>> frameLists(node.desc.inputs.size());
+    auto appendAudioView = [&](const std::shared_ptr<const framedag_core::AudioBuffer>& audio) {
+        const FrameDAGAudioView* view = nullptr;
+        if (audio && !audio->pcm.empty()) {
+            FrameDAGAudioView av{};
+            av.data = audio->pcm.data();
+            av.sample_count = audio->pcm.size();
+            av.sample_rate = audio->sampleRate;
+            av.channels = audio->channels;
+            av.samples_per_channel = audio->samplesPerChannel();
+            av.timestamp_ns = audio->timestampNs;
+            av.discontinuity = audio->discontinuity ? 1 : 0;
+            audioStore.push_back(av);
+            view = &audioStore.back();
+        }
+        return view;
+    };
     for (size_t i = 0; i < node.desc.inputs.size(); ++i) {
         const PortSpec& p = node.desc.inputs[i];
         auto it = inputs.find(p.name);
@@ -2490,6 +2508,7 @@ bool executePluginNode(CompiledNode& node,
                         fi.image = f.image->view();
                         fi.annotations_json = annStore.back().c_str();
                         list.push_back(fi);
+                        if (!fv.audio) fv.audio = appendAudioView(f.audio);
                     }
                     fv.frames = list.data();
                     fv.frame_count = list.size();
@@ -2508,6 +2527,7 @@ bool executePluginNode(CompiledNode& node,
                     annStore.push_back(f->annotations.is_object() ? f->annotations.dump() : "{}");
                     fv.image = f->image->view();
                     fv.annotations_json = annStore.back().c_str();
+                    fv.audio = appendAudioView(f->audio);
                     fv.frame_id = static_cast<uint64_t>(std::max<int64_t>(0, f->frameId));
                     fv.timestamp_ns = f->timestampNs;
                     fv.stream_id = f->streamId.c_str();
@@ -2921,6 +2941,30 @@ struct GraphRuntime::Impl {
             state.errors[id] = nodeErr;
             err = "node '" + id + "' (" + node.desc.typeId + "): " + nodeErr;
             return false;
+        }
+        {
+            std::shared_ptr<const framedag_core::AudioBuffer> audioFromInput;
+            for (const auto& [_, v] : inputs) {
+                if (const auto* f = std::get_if<Frame>(&v)) {
+                    if (f->audio) { audioFromInput = f->audio; break; }
+                } else if (const auto* fl = std::get_if<FrameList>(&v)) {
+                    for (const auto& ff : fl->frames) {
+                        if (ff.audio) { audioFromInput = ff.audio; break; }
+                    }
+                    if (audioFromInput) break;
+                }
+            }
+            if (audioFromInput) {
+                for (auto& [_, ov] : outputs) {
+                    if (auto* f = std::get_if<Frame>(&ov)) {
+                        if (!f->audio) f->audio = audioFromInput;
+                    } else if (auto* fl = std::get_if<FrameList>(&ov)) {
+                        for (auto& ff : fl->frames) {
+                            if (!ff.audio) ff.audio = audioFromInput;
+                        }
+                    }
+                }
+            }
         }
         if (wasPlugin && hasPluginFrames) {
             PluginNodeTrace tr;
@@ -3732,7 +3776,8 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
                            const std::string& name,
                            const std::string& streamId,
                            uint64_t frameId,
-                           int64_t timestampNs) {
+                           int64_t timestampNs,
+                           std::shared_ptr<const framedag_core::AudioBuffer> audio) {
         Frame f;
         f.image = std::make_shared<framedag_core::ImageBuffer>(image);
         f.annotations = annotations.is_object() ? annotations : json::object();
@@ -3741,17 +3786,21 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
         f.streamId = streamId;
         f.frameId = static_cast<int64_t>(frameId);
         f.timestampNs = timestampNs;
+        f.audio = std::move(audio);
         externalFrames.push_back(std::move(f));
     };
     if (packet.inputs.empty()) {
         addExternal(packet.image, packet.annotations, "frame", packet.streamId,
-                    packet.frameId, packet.timestampNs);
+                    packet.frameId, packet.timestampNs, packet.audio);
     } else {
-        for (const auto& fi : packet.inputs) {
+        for (size_t i = 0; i < packet.inputs.size(); ++i) {
+            const auto& fi = packet.inputs[i];
             addExternal(fi.image, fi.annotations, fi.name,
                         fi.streamId.empty() ? packet.streamId : fi.streamId,
                         fi.frameId > 0 ? fi.frameId : packet.frameId,
-                        fi.timestampNs != 0 ? fi.timestampNs : packet.timestampNs);
+                        fi.timestampNs != 0 ? fi.timestampNs : packet.timestampNs,
+                        i == 0 ? packet.audio
+                               : std::shared_ptr<const framedag_core::AudioBuffer>());
         }
     }
     if (externalFrames.empty() || !externalFrames.front().image ||

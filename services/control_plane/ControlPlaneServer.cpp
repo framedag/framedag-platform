@@ -25,9 +25,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <boost/asio/connect.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
+#include <openssl/ssl.h>
 #include <spdlog/spdlog.h>
 
 #include "Crypto.h"
@@ -582,6 +586,78 @@ std::vector<std::pair<std::string, std::string>> extractDeploymentInputs(
     return out;
 }
 
+
+std::string urlEncodePath(std::string_view in) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() * 2);
+    for (unsigned char c : in) {
+        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (safe) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+nlohmann::json normalizeFramedagStreamBody(const nlohmann::json& body,
+                                           const nlohmann::json& existingExtra = {}) {
+    nlohmann::json out = body;
+    if (!out.is_object()) return out;
+    nlohmann::json extra = existingExtra.is_object() ? existingExtra : nlohmann::json::object();
+    if (out.contains("extra") && out["extra"].is_object()) {
+        for (const auto& [k, v] : out["extra"].items()) extra[k] = v;
+    }
+    if (out.contains("source") && out["source"].is_object()) {
+        auto src = out["source"];
+        if (!src.contains("type")) src["type"] = "framedag";
+        extra["framedag"] = src;
+        out["protocol"] = "framedag";
+        out["extra"] = extra;
+    } else if (out.value("protocol", "") == "framedag" && extra.contains("framedag")) {
+        out["extra"] = extra;
+    }
+    return out;
+}
+
+struct FrameDagHttpUrl {
+    bool valid = false;
+    bool tls = false;
+    std::string host;
+    std::string port;
+    std::string target;
+};
+
+FrameDagHttpUrl parseFrameDagUrl(const std::string& base, const std::string& path) {
+    FrameDagHttpUrl out;
+    const auto sep = base.find("://");
+    if (sep == std::string::npos) return out;
+    const std::string scheme = base.substr(0, sep);
+    out.tls = (scheme == "https");
+    if (scheme != "http" && scheme != "https") return out;
+    std::string rest = base.substr(sep + 3);
+    auto slash = rest.find('/');
+    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
+    auto colon = authority.rfind(':');
+    if (colon == std::string::npos) {
+        out.host = authority;
+        out.port = out.tls ? "443" : "80";
+    } else {
+        out.host = authority.substr(0, colon);
+        out.port = authority.substr(colon + 1);
+    }
+    if (out.host.empty()) return out;
+    out.target = path;
+    if (out.target.empty() || out.target.front() != '/') out.target = "/" + out.target;
+    out.valid = true;
+    return out;
+}
+
 } // namespace
 
 bool AuthPrincipal::hasScope(const std::string& scope) const {
@@ -773,6 +849,8 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     m_notifyThread = std::jthread([this](std::stop_token st) { notifyLoop(st); });
     m_acceptThread = std::jthread([this](std::stop_token st) { acceptLoop(st); });
     m_policyThread = std::jthread([this](std::stop_token st) { policyLoop(st); });
+    m_framedagReconcileThread =
+        std::jthread([this](std::stop_token st) { framedagReconcileLoop(st); });
     m_trainThread = std::jthread([this](std::stop_token st) { trainingMonitorLoop(st); });
 
     spdlog::info("FrameDAGControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
@@ -808,6 +886,7 @@ void ControlPlaneServer::stop() {
 
     if (m_acceptThread.joinable()) m_acceptThread.request_stop();
     if (m_policyThread.joinable()) m_policyThread.request_stop();
+    if (m_framedagReconcileThread.joinable()) m_framedagReconcileThread.request_stop();
     if (m_notifyThread.joinable()) m_notifyThread.request_stop();
     if (m_trainThread.joinable()) m_trainThread.request_stop();
     m_trainCv.notify_all();
@@ -837,6 +916,9 @@ void ControlPlaneServer::stop() {
     // Join policy/notify threads before touching shared resources.
     if (m_policyThread.joinable()) {
         m_policyThread.join();
+    }
+    if (m_framedagReconcileThread.joinable()) {
+        m_framedagReconcileThread.join();
     }
     if (m_notifyThread.joinable()) {
         m_notifyThread.join();
@@ -1142,7 +1224,7 @@ void ControlPlaneServer::fillDeploymentInputsProto(const nlohmann::json& source,
         inp->set_input_name(name);
         inp->set_stream_id(sid);
         auto s = m_store.findStream(sid, true);
-        if (s) {
+        if (s && s->value("protocol", "") != "framedag") {
             fillStreamConfigProto(*s, inp->mutable_stream_config());
             inp->mutable_stream_config()->set_stream_id(sid);
             if (i == 0) {
@@ -1157,7 +1239,16 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
                                              std::string& errorOut) {
     const std::string sid = streamDoc.value("id", "");
     const std::string proto = streamDoc.value("protocol", "");
-    auto waddr = resolveWorkerAddress(streamDoc.value("workerId", ""));
+    if (m_cfg.mediaInputPolicy == "framedag_only" && proto != "framedag" &&
+        proto != "test_pattern") {
+        errorOut = "local_input_disabled: media input policy is framedag_only";
+        return false;
+    }
+    const std::string workerId = resolveWorkerId(streamDoc.value("workerId", ""));
+    auto waddr = resolveWorkerAddress(workerId);
+    if (proto == "framedag") {
+        return startFramedagStream(streamDoc, workerId, errorOut);
+    }
     if (waddr.empty()) {
         errorOut = "no_worker_available";
         return false;
@@ -1227,10 +1318,13 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
 }
 
 bool ControlPlaneServer::stopStreamInternal(const std::string& streamId, std::string& errorOut) {
-    auto s = m_store.findStream(streamId, false);
+    auto s = m_store.findStream(streamId, true);
     if (!s) {
         errorOut = "not_found";
         return false;
+    }
+    if (s->value("protocol", "") == "framedag") {
+        return stopFramedagStream(*s, errorOut);
     }
     {
         std::string callId;
@@ -1459,6 +1553,401 @@ std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> ControlPlaneServe
     m_workerStubs[address] = sp;
     m_workerStubOrder.push_back(address);
     return sp;
+}
+
+std::string ControlPlaneServer::resolveWorkerId(const std::string& requestedWorkerId) {
+    if (!requestedWorkerId.empty()) {
+        if (auto w = m_store.findWorker(requestedWorkerId)) return w->id;
+    }
+    if (auto w = m_store.pickActiveWorker()) return w->id;
+    return {};
+}
+
+nlohmann::json ControlPlaneServer::framedagRequest(const std::string& method,
+                                                   const std::string& path,
+                                                   const nlohmann::json& body,
+                                                   int& statusOut,
+                                                   std::string& errorOut) const {
+    statusOut = 0;
+    const auto url = parseFrameDagUrl(m_cfg.framedagManagementUrl, path);
+    if (!url.valid) {
+        errorOut = "invalid framedag management url: " + m_cfg.framedagManagementUrl;
+        return nlohmann::json::object();
+    }
+    try {
+        net::io_context ioc;
+        tcp::resolver resolver(ioc);
+        auto endpoints = resolver.resolve(url.host, url.port);
+        http::verb verb = http::verb::get;
+        if (method == "POST") verb = http::verb::post;
+        else if (method == "DELETE") verb = http::verb::delete_;
+        else if (method == "PUT") verb = http::verb::put;
+        http::request<http::string_body> req{verb, url.target, 11};
+        req.set(http::field::host, url.host + ":" + url.port);
+        req.set(http::field::accept, "application/json");
+        if (!m_cfg.framedagApiKey.empty()) {
+            req.set(http::field::authorization, "Bearer " + m_cfg.framedagApiKey);
+        }
+        if (verb != http::verb::get && verb != http::verb::delete_) {
+            req.set(http::field::content_type, "application/json");
+            req.body() = body.is_null() ? "{}" : body.dump();
+            req.prepare_payload();
+        }
+        http::response<http::string_body> res;
+        if (!url.tls) {
+            beast::tcp_stream stream(ioc);
+            stream.expires_after(std::chrono::seconds(10));
+            stream.connect(endpoints);
+            http::write(stream, req);
+            beast::flat_buffer buf;
+            stream.expires_after(std::chrono::seconds(10));
+            http::read(stream, buf, res);
+            boost::system::error_code ec;
+            stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+        } else {
+            boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_client);
+            ctx.set_default_verify_paths();
+            beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
+            stream.set_verify_mode(boost::asio::ssl::verify_peer);
+            stream.set_verify_callback(boost::asio::ssl::host_name_verification(url.host));
+            if (!SSL_set_tlsext_host_name(stream.native_handle(), url.host.c_str())) {
+                errorOut = "failed to set TLS SNI";
+                return nlohmann::json::object();
+            }
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
+            beast::get_lowest_layer(stream).connect(endpoints);
+            stream.handshake(boost::asio::ssl::stream_base::client);
+            http::write(stream, req);
+            beast::flat_buffer buf;
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
+            http::read(stream, buf, res);
+            boost::system::error_code ec;
+            stream.shutdown(ec);
+        }
+        statusOut = static_cast<int>(res.result_int());
+        auto parsed = nlohmann::json::parse(res.body(), nullptr, false);
+        if (parsed.is_discarded()) {
+            if (statusOut < 200 || statusOut >= 300) {
+                errorOut = "framedag management HTTP " + std::to_string(statusOut) +
+                           ": " + res.body();
+            }
+            return nlohmann::json{{"raw", res.body()}};
+        }
+        if (statusOut < 200 || statusOut >= 300) {
+            errorOut = "framedag management HTTP " + std::to_string(statusOut) + ": " +
+                       parsed.dump();
+        }
+        return parsed;
+    } catch (const std::exception& e) {
+        errorOut = std::string("framedag management request failed: ") + e.what();
+        return nlohmann::json::object();
+    }
+}
+
+bool ControlPlaneServer::resolveFramedagSource(const nlohmann::json& src,
+                                               std::string& roomIdOut,
+                                               std::string& fromStreamOut,
+                                               bool& wantVideoOut,
+                                               bool& wantAudioOut,
+                                               std::string& errorOut) const {
+    fromStreamOut.clear();
+    if (!src.is_object() || src.empty()) {
+        errorOut = "missing framedag source configuration";
+        return false;
+    }
+    roomIdOut = src.value("roomId", src.value("room_id", ""));
+    if (roomIdOut.empty()) {
+        errorOut = "framedag source roomId is required";
+        return false;
+    }
+    fromStreamOut = src.value("streamId", src.value("stream_id", ""));
+    if (fromStreamOut.empty() && src.contains("selector") && src["selector"].is_object()) {
+        const auto& sel = src["selector"];
+        fromStreamOut = sel.value("streamId", sel.value("stream_id", ""));
+        if (fromStreamOut.empty()) {
+            int status = 0;
+            std::string err;
+            auto streams = framedagRequest(
+                "GET", "/v1/rooms/" + urlEncodePath(roomIdOut) + "/streams",
+                nlohmann::json::object(), status, err);
+            if (status < 200 || status >= 300 || !streams.is_array()) {
+                errorOut = err.empty() ? "failed to list framedag room streams" : err;
+                return false;
+            }
+            const std::string kind = sel.value("kind", "owner");
+            const std::string wanted = sel.value("owner", sel.value("participantId",
+                                      sel.value("user", "")));
+            for (const auto& st : streams) {
+                if (!st.is_object()) continue;
+                const std::string type = st.value("type", "");
+                if (kind != "mixed" && type == "mixed") continue;
+                const auto& info = st.value("info", nlohmann::json::object());
+                if (!wanted.empty() && kind != "mixed") {
+                    const std::string owner = info.value("owner", info.value("user", ""));
+                    if (owner != wanted) continue;
+                }
+                bool hasVideo = false, hasAudio = false;
+                for (const auto& tr : st.value("media", nlohmann::json::object())
+                                          .value("tracks", nlohmann::json::array())) {
+                    if (tr.value("type", "") == "video") hasVideo = true;
+                    if (tr.value("type", "") == "audio") hasAudio = true;
+                }
+                if (!hasVideo && !hasAudio) continue;
+                fromStreamOut = st.value("id", "");
+                if (!fromStreamOut.empty()) break;
+            }
+            if (fromStreamOut.empty()) {
+                errorOut = "no matching framedag stream for selector";
+                return false;
+            }
+        }
+    }
+    if (fromStreamOut.empty()) {
+        errorOut = "framedag source streamId/selector is required";
+        return false;
+    }
+    nlohmann::json tracks = src.value("tracks", nlohmann::json::object());
+    wantVideoOut = tracks.value("video", true);
+    wantAudioOut = tracks.value("audio", true);
+    if (!wantVideoOut && !wantAudioOut) {
+        errorOut = "framedag source must enable video or audio";
+        return false;
+    }
+    return true;
+}
+
+void ControlPlaneServer::reconcileFramedagStreams() {
+    if (m_cfg.framedagManagementUrl.empty()) return;
+    auto streams = m_store.listStreams(true);
+    if (!streams.is_array()) return;
+    for (const auto& s : streams) {
+        if (!s.is_object()) continue;
+        if (s.value("protocol", "") != "framedag") continue;
+        const std::string sid = s.value("id", "");
+        const std::string status = s.value("status", "");
+        if (sid.empty() || (status != "connecting" && status != "online" &&
+                            status != "reconnecting" && status != "offline")) {
+            continue;
+        }
+        nlohmann::json src = s.value("source", nlohmann::json::object());
+        if (!src.is_object() || src.empty()) {
+            auto extra = s.value("extra", nlohmann::json::object());
+            if (extra.is_object()) src = extra.value("framedag", nlohmann::json::object());
+        }
+        std::string roomId;
+        std::string fromStream;
+        bool wantVideo = true, wantAudio = true;
+        std::string err;
+        if (!resolveFramedagSource(src, roomId, fromStream, wantVideo, wantAudio, err)) {
+            continue;
+        }
+        // Worker liveness / placement recovery.
+        std::string workerId = s.value("workerId", "");
+        auto w = workerId.empty() ? std::nullopt : m_store.findWorker(workerId);
+        if (!w || w->status != "online") {
+            auto alt = resolveWorkerId("");
+            if (!alt.empty() && alt != workerId) {
+                workerId = alt;
+                m_store.updateStream(sid, nlohmann::json{{"workerId", workerId}});
+            } else if (workerId.empty()) {
+                continue;
+            }
+        }
+        int httpStatus = 0;
+        std::string httpErr;
+        auto subs = framedagRequest("GET", "/v1/rooms/" + urlEncodePath(roomId) +
+                                             "/platform-sources",
+                                    nlohmann::json::object(), httpStatus, httpErr);
+        if (httpStatus < 200 || httpStatus >= 300) {
+            continue; // framedag management/agent unavailable; retry next tick
+        }
+        const nlohmann::json* existing = nullptr;
+        if (subs.is_array()) {
+            for (const auto& item : subs) {
+                if (item.is_object() && item.value("platformStreamId", "") == sid) {
+                    existing = &item;
+                    break;
+                }
+            }
+        }
+        if (existing) {
+            const std::string subId = existing->value("id", "");
+            const std::string subFrom = existing->value("fromStreamId", "");
+            const std::string subAgent = existing->value("agentId", "");
+            {
+                std::scoped_lock lock(m_framedagMutex);
+                m_framedagSubs[sid] = FramedagSubscription{roomId, subId};
+            }
+            const int64_t lastFrame = s.value("lastFrameMs", int64_t{0});
+            const bool staleFrames = status == "online" && lastFrame > 0 &&
+                                     (nowMs() - lastFrame) > 10000;
+            if (subFrom == fromStream && (subAgent.empty() || subAgent == workerId) &&
+                !staleFrames) {
+                continue;
+            }
+            // Source drift (publisher reconnect/selector change), stale agent
+            // session, or agent moved.
+            spdlog::info("Reconciling framedag stream {}: from={} -> {}, agent={} -> {}",
+                         sid, subFrom, fromStream, subAgent, workerId);
+            framedagRequest("DELETE", "/v1/rooms/" + urlEncodePath(roomId) +
+                                          "/platform-sources/" + urlEncodePath(subId),
+                            nlohmann::json::object(), httpStatus, httpErr);
+            {
+                std::scoped_lock lock(m_framedagMutex);
+                m_framedagSubs.erase(sid);
+            }
+        }
+        std::string startErr;
+        if (!startFramedagStream(s, workerId, startErr)) {
+            spdlog::warn("FrameDAG reconcile start failed for {}: {}", sid, startErr);
+        }
+    }
+}
+
+void ControlPlaneServer::framedagReconcileLoop(std::stop_token stopToken) {
+    while (m_running.load(std::memory_order_acquire) && !stopToken.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (!m_running.load(std::memory_order_acquire) || stopToken.stop_requested()) break;
+        try {
+            reconcileFramedagStreams();
+        } catch (const std::exception& e) {
+            spdlog::warn("FrameDAG reconcile loop error: {}", e.what());
+        }
+    }
+}
+
+bool ControlPlaneServer::startFramedagStream(const nlohmann::json& streamDoc,
+                                             const std::string& workerId,
+                                             std::string& errorOut) {
+    const std::string sid = streamDoc.value("id", "");
+    nlohmann::json extra = streamDoc.value("extra", nlohmann::json::object());
+    nlohmann::json src = streamDoc.value("source", nlohmann::json::object());
+    if (!src.is_object() || src.empty()) {
+        src = extra.is_object() ? extra.value("framedag", nlohmann::json::object())
+                                : nlohmann::json::object();
+    }
+    if (!src.is_object() || src.empty()) {
+        errorOut = "missing framedag source configuration";
+        return false;
+    }
+    if (workerId.empty()) {
+        errorOut = "no_platform_agent_available";
+        return false;
+    }
+    std::string roomId;
+    std::string fromStream;
+    bool wantVideo = true;
+    bool wantAudio = true;
+    if (!resolveFramedagSource(src, roomId, fromStream, wantVideo, wantAudio, errorOut)) {
+        return false;
+    }
+    nlohmann::json media = nlohmann::json::object();
+    if (wantVideo) media["video"] = {{"from", fromStream}};
+    if (wantAudio) media["audio"] = {{"from", fromStream}};
+    nlohmann::json options = src.value("options", nlohmann::json::object());
+    options["tracks"] = {{"video", wantVideo}, {"audio", wantAudio}};
+    const uint64_t generation = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    nlohmann::json body = {
+        {"id", sid},
+        {"platformStreamId", sid},
+        {"media", media},
+        {"targetAgentId", workerId},
+        {"generation", generation},
+        {"options", options},
+    };
+    int status = 0;
+    std::string err;
+    auto resp = framedagRequest("POST", "/v1/rooms/" + urlEncodePath(roomId) + "/platform-sources",
+                                body, status, err);
+    if (status < 200 || status >= 300) {
+        errorOut = err.empty() ? "framedag platform source creation failed" : err;
+        return false;
+    }
+    const std::string subId = resp.value("id", "");
+    if (subId.empty()) {
+        errorOut = "framedag platform source response missing id";
+        return false;
+    }
+    {
+        std::scoped_lock lock(m_framedagMutex);
+        m_framedagSubs[sid] = FramedagSubscription{roomId, subId};
+    }
+    m_store.updateStream(sid, nlohmann::json{{"workerId", workerId}});
+    if (!m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "", "", 0)) {
+        spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+    }
+    spdlog::info("FrameDAG platform source started: stream={} room={} sub={} agent={} from={}",
+                 sid, roomId, subId, workerId, fromStream);
+    return true;
+}
+
+bool ControlPlaneServer::stopFramedagStream(const nlohmann::json& streamDoc,
+                                            std::string& errorOut) {
+    const std::string sid = streamDoc.value("id", "");
+    std::string roomId;
+    std::string subId;
+    {
+        std::scoped_lock lock(m_framedagMutex);
+        auto it = m_framedagSubs.find(sid);
+        if (it != m_framedagSubs.end()) {
+            roomId = it->second.roomId;
+            subId = it->second.subId;
+            m_framedagSubs.erase(it);
+        }
+    }
+    if (roomId.empty()) {
+        auto extra = streamDoc.value("extra", nlohmann::json::object());
+        if (extra.is_object() && extra.contains("framedag") && extra["framedag"].is_object()) {
+            roomId = extra["framedag"].value("roomId", extra["framedag"].value("room_id", ""));
+        }
+    }
+    if (roomId.empty()) {
+        errorOut = "framedag source roomId is required to stop subscription";
+        return false;
+    }
+    if (subId.empty()) {
+        int status = 0;
+        std::string err;
+        auto list = framedagRequest("GET", "/v1/rooms/" + urlEncodePath(roomId) +
+                                               "/platform-sources",
+                                    nlohmann::json::object(), status, err);
+        if (status >= 200 && status < 300 && list.is_array()) {
+            for (const auto& item : list) {
+                if (item.value("platformStreamId", "") == sid) {
+                    subId = item.value("id", "");
+                    break;
+                }
+            }
+        }
+    }
+    if (!subId.empty()) {
+        int status = 0;
+        std::string err;
+        framedagRequest("DELETE", "/v1/rooms/" + urlEncodePath(roomId) +
+                                      "/platform-sources/" + urlEncodePath(subId),
+                        nlohmann::json::object(), status, err);
+        if (status < 200 || status >= 300) {
+            spdlog::warn("FrameDAG platform source delete failed: stream={} sub={} err={}",
+                         sid, subId, err);
+        }
+    }
+    // Ensure local StreamHub session is also cleaned even if framedag call raced.
+    const std::string waddr = resolveWorkerAddress(streamDoc.value("workerId", ""));
+    if (!waddr.empty()) {
+        auto stub = getWorkerStub(waddr);
+        grpc::ClientContext ctx;
+        setRpcDeadline(ctx, std::chrono::seconds(3));
+        framedag::worker::StreamIdRequest sr;
+        sr.set_stream_id(sid);
+        framedag::common::StatusReply rep;
+        stub->StopStream(&ctx, sr, &rep);
+    }
+    if (!m_store.updateStreamStatus(sid, "stopped", 0, 0, 0, 0, "", "", 0)) {
+        spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+    }
+    return true;
 }
 
 std::string ControlPlaneServer::resolveWorkerAddress(const std::string& workerId) {
@@ -3656,9 +4145,20 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
                               rc.cors));
             return true;
         }
-        auto w = body.contains("workerId") && !body["workerId"].get<std::string>().empty()
-                     ? m_store.findWorker(body["workerId"].get<std::string>())
-                     : m_store.pickActiveWorker();
+        std::string preferredWorkerId = body.value("workerId", "");
+        if (preferredWorkerId.empty()) {
+            for (const auto& [_, sid] : extractDeploymentInputs(body)) {
+                if (auto s = m_store.findStream(sid, false)) {
+                    const std::string sidWorker = s->value("workerId", "");
+                    if (!sidWorker.empty()) {
+                        preferredWorkerId = sidWorker;
+                        break;
+                    }
+                }
+            }
+        }
+        auto w = !preferredWorkerId.empty() ? m_store.findWorker(preferredWorkerId)
+                                            : m_store.pickActiveWorker();
         if (!w) {
             rc.send(makeJsonResp(http::status::service_unavailable,
                               {{"error", "no_worker_available"}}, rc.cors));
@@ -4527,8 +5027,17 @@ bool ControlPlaneServer::handleStreamRoutes(RequestContext& rc) {
         if (!rc.requireScope("streams:write")) return true;
         nlohmann::json body;
         if (!rc.parseBody(body)) return true;
+        body = normalizeFramedagStreamBody(body);
         const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(6));
         body["id"] = sid;
+        const std::string proto = body.value("protocol", "rtsp");
+        if (m_cfg.mediaInputPolicy == "framedag_only" && proto != "framedag" &&
+            proto != "test_pattern") {
+            rc.send(makeJsonResp(http::status::unprocessable_entity,
+                              {{"error", "local_input_disabled"},
+                               {"policy", m_cfg.mediaInputPolicy}}, rc.cors));
+            return true;
+        }
         if (!m_store.insertStream(body)) {
             rc.send(makeJsonResp(http::status::conflict, {{"error", "stream_exists"}}, rc.cors));
             return true;
@@ -4560,6 +5069,11 @@ bool ControlPlaneServer::handleStreamRoutes(RequestContext& rc) {
             if (!rc.requireScope("streams:write")) return true;
             nlohmann::json body;
             if (!rc.parseBody(body)) return true;
+            nlohmann::json existingExtra = nlohmann::json::object();
+            if (auto existing = m_store.findStream(m[1].str(), true)) {
+                existingExtra = existing->value("extra", nlohmann::json::object());
+            }
+            body = normalizeFramedagStreamBody(body, existingExtra);
             if (!m_store.updateStream(m[1].str(), body)) {
                 rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
                 return true;
@@ -4574,17 +5088,22 @@ bool ControlPlaneServer::handleStreamRoutes(RequestContext& rc) {
         if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, strRe)) {
             if (!rc.requireScope("streams:write")) return true;
             const std::string sid = m[1].str();
-            auto s = m_store.findStream(sid, false);
+            auto s = m_store.findStream(sid, true);
             if (s) {
-                auto waddr = resolveWorkerAddress(s->value("workerId", ""));
-                if (!waddr.empty()) {
-                    auto stub = getWorkerStub(waddr);
-                    grpc::ClientContext ctx;
-                    setRpcDeadline(ctx, std::chrono::seconds(5));
-                    framedag::worker::StreamIdRequest sr;
-                    sr.set_stream_id(sid);
-                    framedag::common::StatusReply rep;
-                    stub->StopStream(&ctx, sr, &rep);
+                if (s->value("protocol", "") == "framedag") {
+                    std::string serr;
+                    stopFramedagStream(*s, serr);
+                } else {
+                    auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+                    if (!waddr.empty()) {
+                        auto stub = getWorkerStub(waddr);
+                        grpc::ClientContext ctx;
+                        setRpcDeadline(ctx, std::chrono::seconds(5));
+                        framedag::worker::StreamIdRequest sr;
+                        sr.set_stream_id(sid);
+                        framedag::common::StatusReply rep;
+                        stub->StopStream(&ctx, sr, &rep);
+                    }
                 }
             }
             const bool ok = m_store.deleteStream(sid);

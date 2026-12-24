@@ -824,6 +824,15 @@ grpc::Status WorkerService::StartStream(grpc::ServerContext*,
                                         framedag::common::StatusReply* response)
 {
     auto cfg = protoToStreamConfig(*request);
+    if (cfg.protocol == "framedag") {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "framedag streams are managed by PlatformAgent media sessions");
+    }
+    if (m_config.mediaInputPolicy == "framedag_only" && cfg.protocol != "test_pattern") {
+        response->set_ok(false);
+        response->set_message("local_input_disabled: media input policy is framedag_only");
+        return grpc::Status::OK;
+    }
     std::string err;
     const bool ok = m_streamHub.startStream(cfg, err);
     response->set_ok(ok);

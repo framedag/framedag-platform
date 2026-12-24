@@ -702,6 +702,7 @@ CREATE TABLE IF NOT EXISTS streams (
   pre_roll_sec INTEGER NOT NULL DEFAULT 0,
   reconnect_json TEXT NOT NULL DEFAULT '{"initial_ms":1000,"max_ms":30000,"max_retries":0}',
   extra_json TEXT NOT NULL DEFAULT '{}',
+  source_json TEXT NOT NULL DEFAULT '{}',
   probe_info_json TEXT NOT NULL DEFAULT '{}',
   tags_json TEXT NOT NULL DEFAULT '[]',
   worker_id TEXT NOT NULL DEFAULT '',
@@ -797,6 +798,7 @@ CREATE TABLE IF NOT EXISTS device_channels (
         "ALTER TABLE streams ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE streams ADD COLUMN stream_profile TEXT NOT NULL DEFAULT 'custom';",
         "ALTER TABLE streams ADD COLUMN inherit_device_auth INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE streams ADD COLUMN source_json TEXT NOT NULL DEFAULT '{}';",
         "ALTER TABLE models ADD COLUMN runtime TEXT NOT NULL DEFAULT 'onnxruntime';",
         "ALTER TABLE models ADD COLUMN device TEXT NOT NULL DEFAULT 'cpu';",
         "ALTER TABLE models ADD COLUMN precision TEXT NOT NULL DEFAULT 'fp32';",
@@ -2953,10 +2955,10 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
     const int64_t ts = nowMs();
     auto stmt = prepareSql(
         "INSERT INTO streams (id, name, description, protocol, uri, auth_json, ingest_mode, "
-        "lifecycle_mode, idle_timeout_sec, pre_roll_sec, reconnect_json, extra_json, "
+        "lifecycle_mode, idle_timeout_sec, pre_roll_sec, reconnect_json, extra_json, source_json, "
         "probe_info_json, tags_json, worker_id, device_id, channel_id, stream_profile, "
         "inherit_device_auth, status, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?);");
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?);");
     if (!stmt) return false;
     const std::string ingestMode =
         s.value("ingestMode", s.value("protocol", "") == "whep" ? "webrtc" : "pull");
@@ -2964,11 +2966,18 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
         s.value("reconnect",
                 nlohmann::json{{"initial_ms", 1000}, {"max_ms", 30000}, {"max_retries", 0}})
             .dump();
+    nlohmann::json sourceObj = nlohmann::json::object();
+    if (s.contains("source") && s["source"].is_object()) {
+        sourceObj = s["source"];
+    } else if (s.contains("extra") && s["extra"].is_object() &&
+               s["extra"].contains("framedag") && s["extra"]["framedag"].is_object()) {
+        sourceObj = s["extra"]["framedag"];
+    }
     if (!bindParams(stmt, "insertStream", s.value("id", ""), s.value("name", s.value("id", "")),
                     s.value("description", ""), s.value("protocol", "rtsp"), s.value("uri", ""),
                     *authCipher, ingestMode, s.value("lifecycleMode", "on_demand"),
                     s.value("idleTimeoutSec", 30), s.value("preRollSec", 0), reconnectJson,
-                    s.value("extra", nlohmann::json::object()).dump(),
+                    s.value("extra", nlohmann::json::object()).dump(), sourceObj.dump(),
                     s.value("probeInfo", nlohmann::json::object()).dump(),
                     s.value("tags", nlohmann::json::array()).dump(), s.value("workerId", ""),
                     s.value("deviceId", ""), s.value("channelId", ""),
@@ -2988,7 +2997,7 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
         "SELECT name, description, protocol, uri, auth_json, ingest_mode, "
         "lifecycle_mode, idle_timeout_sec, pre_roll_sec, reconnect_json, extra_json, "
         "tags_json, worker_id, device_id, channel_id, stream_profile, "
-        "inherit_device_auth FROM streams WHERE id=?;");
+        "inherit_device_auth, source_json FROM streams WHERE id=?;");
     if (!sel || !bindParams(sel, "updateStream.select", id) || !stepRow(sel, "updateStream.select")) {
         return false;
     }
@@ -3010,6 +3019,7 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
         {"channelId", colText(sel, 14)},
         {"streamProfile", colText(sel, 15)},
         {"inheritDeviceAuth", sqlite3_column_int(sel, 16) != 0},
+        {"source", parseJsonOr(colText(sel, 17), nlohmann::json::object())},
     };
     auto authObj = decryptJsonAuth(colText(sel, 4), "stream " + id);
     if (!authObj.is_object()) authObj = nlohmann::json::object();
@@ -3023,10 +3033,21 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
     const auto authCipher = encryptJsonAuth(authObj);
     if (!authCipher) return false;
 
+    nlohmann::json sourcePatch = jsonValueOr(patch, "source",
+        jsonValueOr(existing, "source", nlohmann::json::object()));
+    if ((!sourcePatch.is_object() || sourcePatch.empty()) && patch.is_object() &&
+        patch.contains("extra") && patch["extra"].is_object() &&
+        patch["extra"].contains("framedag")) {
+        sourcePatch = patch["extra"]["framedag"];
+    }
+    if ((!sourcePatch.is_object() || sourcePatch.empty()) && existing["extra"].is_object() &&
+        existing["extra"].contains("framedag")) {
+        sourcePatch = existing["extra"]["framedag"];
+    }
     auto upd = prepareSql(
         "UPDATE streams SET name=?, description=?, protocol=?, uri=?, auth_json=?, "
         "ingest_mode=?, lifecycle_mode=?, idle_timeout_sec=?, pre_roll_sec=?, "
-        "reconnect_json=?, extra_json=?, tags_json=?, worker_id=?, device_id=?, "
+        "reconnect_json=?, extra_json=?, source_json=?, tags_json=?, worker_id=?, device_id=?, "
         "channel_id=?, stream_profile=?, inherit_device_auth=?, updated_at=? "
         "WHERE id=?;");
     if (!upd) return false;
@@ -3045,6 +3066,7 @@ bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& pa
                 .dump(),
             jsonValueOr(patch, "extra", jsonValueOr(existing, "extra", nlohmann::json::object()))
                 .dump(),
+            (sourcePatch.is_object() ? sourcePatch : nlohmann::json::object()).dump(),
             jsonValueOr(patch, "tags", jsonValueOr(existing, "tags", nlohmann::json::array()))
                 .dump(),
             jsonStr(patch, "workerId", jsonStr(existing, "workerId")),
@@ -3116,7 +3138,7 @@ std::optional<nlohmann::json> MetadataStore::findStream(const std::string& id, b
         "s.status, s.fps, s.bitrate_kbps, s.width, s.height, s.codec, s.last_error, "
         "s.last_frame_ms, s.created_at, s.updated_at, s.device_id, s.channel_id, "
         "s.stream_profile, s.inherit_device_auth, COALESCE(d.name, ''), "
-        "COALESCE(c.ptz_supported, 0) FROM streams s "
+        "COALESCE(c.ptz_supported, 0), s.source_json FROM streams s "
         "LEFT JOIN devices d ON d.id = s.device_id "
         "LEFT JOIN device_channels c ON c.id = s.channel_id WHERE s.id=?;");
     if (!stmt) return std::nullopt;
@@ -3162,6 +3184,12 @@ std::optional<nlohmann::json> MetadataStore::findStream(const std::string& id, b
         {"deviceName", colText(stmt, 29)},
         {"ptzSupported", sqlite3_column_int(stmt, 30) != 0},
     };
+    auto sourceCol = parseJsonOr(colText(stmt, 31), nlohmann::json::object());
+    if (sourceCol.is_object() && !sourceCol.empty()) {
+        doc["source"] = sourceCol;
+    } else if (doc["extra"].is_object() && doc["extra"].contains("framedag")) {
+        doc["source"] = doc["extra"]["framedag"];
+    }
     if (includeSecrets) doc["auth"] = authObj;
     return doc;
 }
@@ -3180,7 +3208,7 @@ nlohmann::json MetadataStore::listStreamsFiltered(const std::string* deviceId, b
         "s.status, s.fps, s.bitrate_kbps, s.width, s.height, s.codec, s.last_error, "
         "s.last_frame_ms, s.created_at, s.updated_at, s.device_id, s.channel_id, "
         "s.stream_profile, s.inherit_device_auth, COALESCE(d.name, ''), "
-        "COALESCE(c.ptz_supported, 0) FROM streams s "
+        "COALESCE(c.ptz_supported, 0), s.source_json FROM streams s "
         "LEFT JOIN devices d ON d.id = s.device_id "
         "LEFT JOIN device_channels c ON c.id = s.channel_id ";
     std::vector<SqlParam> binds;
@@ -3235,6 +3263,12 @@ nlohmann::json MetadataStore::listStreamsFiltered(const std::string* deviceId, b
             {"deviceName", colText(stmt, 29)},
             {"ptzSupported", sqlite3_column_int(stmt, 30) != 0},
         };
+        auto sourceCol = parseJsonOr(colText(stmt, 31), nlohmann::json::object());
+        if (sourceCol.is_object() && !sourceCol.empty()) {
+            doc["source"] = sourceCol;
+        } else if (doc["extra"].is_object() && doc["extra"].contains("framedag")) {
+            doc["source"] = doc["extra"]["framedag"];
+        }
         if (includeSecrets) doc["auth"] = authObj;
         arr.push_back(std::move(doc));
     }

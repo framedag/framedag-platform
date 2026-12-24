@@ -68,6 +68,25 @@ char* dupCString(std::string_view s)
     return p.release();
 }
 
+std::string base64Encode(const uint8_t* data, size_t len)
+{
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        const uint32_t a = data[i];
+        const uint32_t b = (i + 1 < len) ? data[i + 1] : 0;
+        const uint32_t c = (i + 2 < len) ? data[i + 2] : 0;
+        const uint32_t v = (a << 16) | (b << 8) | c;
+        out.push_back(kTable[(v >> 18) & 0x3F]);
+        out.push_back(kTable[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < len ? kTable[(v >> 6) & 0x3F] : '=');
+        out.push_back(i + 2 < len ? kTable[v & 0x3F] : '=');
+    }
+    return out;
+}
+
 void releaseOutput(FrameDAGFrameContext* ctx)
 {
     if (!ctx) return;
@@ -802,6 +821,21 @@ int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
             inputsJson.push_back(std::move(item));
         }
         req["inputs"] = std::move(inputsJson);
+        if (ctx->audio && ctx->audio->data && ctx->audio->sample_count > 0) {
+            const size_t bytes = ctx->audio->sample_count * sizeof(int16_t);
+            if (bytes <= 262144) {
+                json aj = {
+                    {"sample_rate", ctx->audio->sample_rate},
+                    {"channels", ctx->audio->channels},
+                    {"samples_per_channel", ctx->audio->samples_per_channel},
+                    {"timestamp_ns", ctx->audio->timestamp_ns},
+                    {"discontinuity", ctx->audio->discontinuity != 0},
+                    {"data_b64", base64Encode(
+                        reinterpret_cast<const uint8_t*>(ctx->audio->data), bytes)},
+                };
+                req["audio"] = std::move(aj);
+            }
+        }
         const size_t outputOffset = st->maxInputs * kMaxFrameSlotBytes;
         req["output_offset"] = outputOffset;
         req["output_capacity"] = kMaxFrameSlotBytes;
@@ -951,7 +985,7 @@ static const FrameDAGNodePort kPyIn[] = {
     FRAMEDAG_PORT_FRAME_VARIADIC_IN("frame", "Frames (multi-input)"),
     FRAMEDAG_PORT_PARAM("sandbox_dir", "String", "Sandbox Directory (optional)", "\"\"", "{}", "{}"),
     FRAMEDAG_PORT_PARAM("operator", "Enum", "Python Operator Name", "\"edge_defect_py\"",
-        R"({"enum":["edge_defect_py","color_anomaly_py","sam_segment_py","vggt_reconstruct_py","multi_input_probe_py"]})",
+        R"({"enum":["edge_defect_py","color_anomaly_py","sam_segment_py","vggt_reconstruct_py","multi_input_probe_py","audio_probe_py"]})",
         R"({"widget":"select"})"),
     FRAMEDAG_PORT_PARAM("timeout_ms", "Int", "Timeout Circuit Breaker (ms)", "1500", R"({"minimum":50,"maximum":300000})", "{}"),
     FRAMEDAG_PORT_PARAM("threshold", "Float", "Detection Threshold", "45.0", R"({"minimum":1,"maximum":255})", "{}"),

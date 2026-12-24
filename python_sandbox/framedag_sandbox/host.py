@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib
 import importlib.util
 import json
@@ -17,6 +18,7 @@ import numpy as np
 
 from framedag_sandbox.sdk import (
     OUTPUT_IMAGE_KEY,
+    AudioView,
     FrameView,
     InputView,
     get_operator,
@@ -61,6 +63,7 @@ def _load_builtin_operators() -> None:
         "operators.sam_segment_py",
         "operators.vggt_reconstruct_py",
         "operators.multi_input_probe_py",
+        "operators.audio_probe_py",
     ):
         importlib.import_module(mod_name)
 
@@ -149,6 +152,29 @@ def main() -> int:
                     continue
 
                 top_annotations = dict(req.get("annotations", {}))
+                audio_view = None
+                audio_req = req.get("audio")
+                if isinstance(audio_req, dict) and audio_req.get("data_b64"):
+                    try:
+                        raw_pcm = base64.b64decode(audio_req["data_b64"])
+                        pcm = np.frombuffer(raw_pcm, dtype=np.int16).copy()
+                        ach = int(audio_req.get("channels", 2) or 2)
+                        if ach <= 0:
+                            ach = 1
+                        spc = int(audio_req.get("samples_per_channel", 0) or 0)
+                        if spc <= 0:
+                            spc = int(pcm.size // ach)
+                        usable = spc * ach
+                        pcm = pcm[:usable].reshape((spc, ach))
+                        audio_view = AudioView(
+                            pcm=pcm,
+                            sample_rate=int(audio_req.get("sample_rate", 48000) or 48000),
+                            channels=ach,
+                            timestamp_ns=int(audio_req.get("timestamp_ns", 0) or 0),
+                            discontinuity=bool(audio_req.get("discontinuity", False)),
+                        )
+                    except Exception:
+                        audio_view = None
                 raw_inputs = req.get("inputs") or []
                 input_views = []
                 if raw_inputs:
@@ -180,6 +206,7 @@ def main() -> int:
                         stream_id=str(req.get("stream_id", primary.stream_id)),
                         timestamp_ns=int(req.get("timestamp_ns", 0)),
                         inputs=input_views,
+                        audio=audio_view,
                     )
                 else:
                     w = int(req["width"])
@@ -207,6 +234,7 @@ def main() -> int:
                                 annotations=top_annotations,
                             )
                         ],
+                        audio=audio_view,
                     )
                 try:
                     out_ann = op_fn(fv, active_cfg.get(op_name, {}))

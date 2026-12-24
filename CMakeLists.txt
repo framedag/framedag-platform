@@ -95,6 +95,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${_saved_lib_out_dir}")
 
 add_subdirectory(services/engine_worker)
 add_subdirectory(services/control_plane)
+add_subdirectory(services/platform_agent)
 if(FRAMEDAG_LIBTORCH_FOUND)
   add_subdirectory(services/trainer)
 endif()

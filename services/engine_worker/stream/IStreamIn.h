@@ -15,6 +15,8 @@ namespace framedag_engine {
 using FrameCallback =
     std::function<void(std::shared_ptr<const framedag_core::ImageBuffer>, uint64_t seq)>;
 using StateCallback = std::function<void(const StreamStatusUpdate&)>;
+using AudioFrameCallback =
+    std::function<void(std::shared_ptr<const AudioFrame>, uint64_t seq)>;
 
 // Common interface implemented by all pull/push/WebRTC stream ingests.
 // Each implementation owns its worker thread(s); stop() must interrupt any
@@ -29,6 +31,7 @@ public:
 
     virtual void setFrameCallback(FrameCallback cb) = 0;
     virtual void setStateCallback(StateCallback cb) = 0;
+    virtual void setAudioCallback(AudioFrameCallback cb) { (void)cb; }
 };
 
 } // namespace framedag_engine

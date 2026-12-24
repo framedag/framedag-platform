@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,18 @@ struct FrameEvent {
     nlohmann::json payload = nlohmann::json::object();
 };
 
+struct AudioBuffer {
+    std::vector<int16_t> pcm; // interleaved S16
+    int sampleRate = 48000;
+    int channels = 2;
+    int64_t timestampNs = 0;
+    bool discontinuity = false;
+
+    [[nodiscard]] size_t samplesPerChannel() const {
+        return channels > 0 ? pcm.size() / static_cast<size_t>(channels) : 0;
+    }
+};
+
 struct FrameInput {
     std::string name;       // logical input name, e.g. "cam_left" / "frame"
     std::string streamId;   // source stream id
@@ -61,6 +74,9 @@ struct FramePacket {
     // For legacy single-stream frames this may be empty; consumers should
     // fall back to the primary image/streamId fields above.
     std::vector<FrameInput> inputs;
+    // Optional audio sidecar aligned to this frame's time window (from the
+    // primary input). Video-only pipelines keep this null.
+    std::shared_ptr<const AudioBuffer> audio;
 
     static nlohmann::json makeEmptyAnnotations();
     static std::string toYoloTxt(const nlohmann::json& annotations, int imgW, int imgH);

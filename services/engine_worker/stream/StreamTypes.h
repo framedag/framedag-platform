@@ -50,6 +50,15 @@ struct StreamConfig {
     }
 };
 
+
+struct AudioFrame {
+    std::vector<int16_t> pcm;
+    int sampleRate = 48000;
+    int channels = 2;
+    int64_t ptsNs = 0;
+    uint64_t sequence = 0;
+    bool discontinuity = false;
+};
 struct StreamProbeInfo {
     std::string codec;
     int width = 0;

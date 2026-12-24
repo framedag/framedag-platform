@@ -5,6 +5,10 @@
 #include <optional>
 #include <string>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 
@@ -43,6 +47,44 @@ framedag_engine::StreamConfig makeFileConfig(const std::string& mp4Path) {
     cfg.extra = {{"loop", true}};
     return cfg;
 }
+
+class SyntheticAudioIngest final : public framedag_engine::IStreamIn {
+public:
+    bool start() override {
+        running.store(true, std::memory_order_release);
+        worker = std::jthread([this](std::stop_token st) {
+            uint64_t seq = 0;
+            while (running.load(std::memory_order_acquire) && !st.stop_requested()) {
+                auto af = std::make_shared<framedag_engine::AudioFrame>();
+                af->sampleRate = 48000;
+                af->channels = 2;
+                af->pcm.assign(960 * 2, static_cast<int16_t>(1000 + (seq % 100)));
+                af->ptsNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+                af->sequence = ++seq;
+                if (audioCb) audioCb(af, seq);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        return true;
+    }
+    void stop() override {
+        running.store(false, std::memory_order_release);
+        if (worker.joinable()) worker.join();
+    }
+    bool isRunning() const override { return running.load(std::memory_order_acquire); }
+    void setFrameCallback(framedag_engine::FrameCallback) override {}
+    void setStateCallback(framedag_engine::StateCallback cb) override { stateCb = std::move(cb); }
+    void setAudioCallback(framedag_engine::AudioFrameCallback cb) override {
+        audioCb = std::move(cb);
+    }
+    framedag_engine::FrameCallback frameCb;
+    framedag_engine::AudioFrameCallback audioCb;
+    framedag_engine::StateCallback stateCb;
+    std::atomic<bool> running{false};
+    std::jthread worker;
+};
 
 } // namespace
 
@@ -107,4 +149,55 @@ TEST(StreamHubTest, FanOutPreRollSnapshotAndIdleReap) {
     EXPECT_EQ(hub.subscriberCount(cfg.streamId), 0u);
     EXPECT_TRUE(pollFor(5s, [&] { return !hub.isStreamRunning(cfg.streamId); }, 25ms))
         << "on_demand stream was not reaped after idle timeout";
+}
+
+
+TEST(StreamHubTest, AudioSubscriberBackpressureAndPreRoll) {
+    framedag_engine::StreamHub hub;
+    ScopeExit hubGuard([&] { hub.shutdown(); });
+    framedag_engine::StreamConfig cfg;
+    cfg.streamId = "audio-ingest";
+    cfg.protocol = "framedag";
+    cfg.lifecycleMode = "always_on";
+    cfg.preRollSec = 2;
+    auto ingest = std::make_shared<SyntheticAudioIngest>();
+    std::string err;
+    ASSERT_TRUE(hub.startStreamWithIngest(cfg, ingest, err)) << err;
+
+    auto sub = hub.subscribeAudio(cfg.streamId, 80, 4, nullptr);
+    ASSERT_NE(sub, nullptr);
+    ASSERT_EQ(hub.audioSubscriberCount(cfg.streamId), 1u);
+
+    int chunks = 0;
+    int seenDiscontinuity = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 700ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::shared_ptr<const framedag_engine::AudioFrame> af;
+        if (sub->pop(af, 30)) {
+            ++chunks;
+            if (af->discontinuity) ++seenDiscontinuity;
+            EXPECT_EQ(af->sampleRate, 48000);
+            EXPECT_EQ(af->channels, 2);
+            EXPECT_EQ(af->pcm.size(), 1920u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        }
+    }
+    EXPECT_GT(chunks, 0);
+    EXPECT_GT(hub.decodedAudioFrames(cfg.streamId), 0u);
+    EXPECT_GT(sub->droppedChunks(), 0u);
+    EXPECT_GT(seenDiscontinuity, 0);
+
+    auto preAudio = hub.copyPreRollAudio(cfg.streamId);
+    EXPECT_GE(preAudio.size(), 2u);
+    auto media = hub.copyPreRollMedia(cfg.streamId);
+    EXPECT_GE(media.audio.size(), 2u);
+    auto snap = hub.latestSnapshot(cfg.streamId);
+    EXPECT_TRUE(snap.hasAudio);
+    EXPECT_EQ(snap.audioSampleRate, 48000);
+    EXPECT_EQ(snap.audioChannels, 2);
+
+    hub.unsubscribeAudio(sub);
+    EXPECT_EQ(hub.audioSubscriberCount(cfg.streamId), 0u);
+    hub.stopStream(cfg.streamId);
+    EXPECT_FALSE(hub.isStreamRunning(cfg.streamId));
 }

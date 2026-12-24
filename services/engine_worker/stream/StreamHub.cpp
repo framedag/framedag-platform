@@ -88,6 +88,69 @@ StreamHub::StreamHub() {
     m_reaperThread = std::jthread([this](std::stop_token st) { reaperLoop(std::move(st)); });
 }
 
+AudioSubscriber::AudioSubscriber(std::string streamId,
+                                 int maxBufferedMs,
+                                 size_t queueCapacity)
+    : m_streamId(std::move(streamId))
+    , m_maxBufferedMs(std::max(20, maxBufferedMs))
+    , m_capacity(std::max<size_t>(1, queueCapacity)) {}
+
+namespace {
+int64_t audioFrameDurationMs(const AudioFrame& f) {
+    if (f.sampleRate <= 0 || f.channels <= 0 || f.pcm.empty()) return 0;
+    const int64_t samples = static_cast<int64_t>(f.pcm.size() / static_cast<size_t>(f.channels));
+    return std::max<int64_t>(1, samples * 1000 / f.sampleRate);
+}
+} // namespace
+
+bool AudioSubscriber::pop(std::shared_ptr<const AudioFrame>& out, int timeoutMs) {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    if (!m_cv.wait_for(lock, std::chrono::milliseconds(std::max(0, timeoutMs)),
+                       [&] { return m_closed || !m_queue.empty(); })) {
+        return false;
+    }
+    if (m_queue.empty()) return false;
+    out = std::move(m_queue.front());
+    m_queue.pop_front();
+    m_bufferedMs = std::max<int64_t>(0, m_bufferedMs - audioFrameDurationMs(*out));
+    return true;
+}
+
+void AudioSubscriber::push(std::shared_ptr<const AudioFrame> frame) {
+    if (!frame || frame->pcm.empty()) return;
+    {
+        std::scoped_lock lock(m_mutex);
+        if (m_closed) return;
+        const int64_t dur = audioFrameDurationMs(*frame);
+        while (!m_queue.empty() &&
+               (m_queue.size() >= m_capacity || m_bufferedMs + dur > m_maxBufferedMs)) {
+            m_bufferedMs = std::max<int64_t>(0, m_bufferedMs - audioFrameDurationMs(*m_queue.front()));
+            m_queue.pop_front();
+            m_dropped.fetch_add(1, std::memory_order_relaxed);
+            m_gapPending = true;
+        }
+        if (m_gapPending && !frame->discontinuity) {
+            auto copy = std::make_shared<AudioFrame>(*frame);
+            copy->discontinuity = true;
+            frame = std::move(copy);
+            m_gapPending = false;
+        } else if (m_gapPending) {
+            m_gapPending = false;
+        }
+        m_queue.push_back(std::move(frame));
+        m_bufferedMs += dur;
+    }
+    m_cv.notify_all();
+}
+
+void AudioSubscriber::close() {
+    {
+        std::scoped_lock lock(m_mutex);
+        m_closed = true;
+    }
+    m_cv.notify_all();
+}
+
 StreamHub::~StreamHub() {
     shutdown();
 }
@@ -110,6 +173,8 @@ void StreamHub::shutdown() {
         for (auto& [_, s] : m_sessions) {
             for (auto& sub : s->subscribers) sub->close();
             s->subscribers.clear();
+            for (auto& sub : s->audioSubscribers) sub->close();
+            s->audioSubscribers.clear();
             sessions.push_back(s);
         }
         m_sessions.clear();
@@ -123,6 +188,11 @@ void StreamHub::setStatusCallback(StatusCallback cb) {
 }
 
 std::shared_ptr<IStreamIn> StreamHub::createIngest(const StreamConfig& cfg) {
+    if (cfg.protocol == "framedag") {
+        // framedag streams are registered through PlatformAgent media sessions
+        // via startStreamWithIngest(); never fall back to a local ingest.
+        return nullptr;
+    }
     if (cfg.protocol == "whep" || cfg.ingestMode == "webrtc") {
         return std::make_shared<WhepStreamIn>(cfg);
     }
@@ -143,6 +213,13 @@ void StreamHub::wireIngestCallbacks(const std::shared_ptr<Session>& s,
             const auto source = weakIngest.lock();
             if (!session || !source) return;
             onFrame(session, source, std::move(img), seq);
+        });
+    ing->setAudioCallback(
+        [this, weakSession, weakIngest](std::shared_ptr<const AudioFrame> audio, uint64_t seq) {
+            const auto session = weakSession.lock();
+            const auto source = weakIngest.lock();
+            if (!session || !source) return;
+            onAudio(session, source, std::move(audio), seq);
         });
     ing->setStateCallback([this, weakSession, weakIngest](const StreamStatusUpdate& upd) {
         const auto session = weakSession.lock();
@@ -257,6 +334,62 @@ bool StreamHub::startStream(const StreamConfig& cfg, std::string& errorOut) {
     }
     errorOut.clear();
     return startSession(s, cfg, errorOut);
+}
+
+bool StreamHub::startStreamWithIngest(const StreamConfig& cfg,
+                                       std::shared_ptr<IStreamIn> ingest,
+                                       std::string& errorOut) {
+    if (cfg.streamId.empty() || !ingest) {
+        errorOut = "stream_id and ingest are required";
+        return false;
+    }
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    std::shared_ptr<Session> s;
+    bool restart = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_sessions.find(cfg.streamId);
+        if (it == m_sessions.end()) {
+            s = std::make_shared<Session>();
+            s->cfg = cfg;
+            m_sessions[cfg.streamId] = s;
+        } else {
+            s = it->second;
+            restart = s->running;
+            s->cfg = cfg;
+        }
+    }
+    if (restart) stopSessionIngestNoLock(s);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        s->cfg = cfg;
+        s->ingest = ingest;
+        s->running = true;
+        s->status = "connecting";
+        s->preRoll.clear();
+        s->audioPreRoll.clear();
+        s->latest = {};
+        s->latestAudio.reset();
+        s->decodedFrames.store(0, std::memory_order_release);
+        s->decodedAudioFrames.store(0, std::memory_order_release);
+        s->width = 0;
+        s->height = 0;
+        s->fps = 0.0;
+        s->bitrateKbps = 0;
+        s->codec.clear();
+    }
+    wireIngestCallbacks(s, ingest);
+    if (!ingest->start()) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (s->ingest == ingest) s->ingest.reset();
+            s->running = false;
+            s->status = "error";
+        }
+        errorOut = "Failed to start external stream ingest";
+        return false;
+    }
+    return true;
 }
 
 bool StreamHub::openGb28181Receiver(const std::string& streamId,
@@ -391,7 +524,8 @@ std::shared_ptr<StreamSubscriber> StreamHub::subscribe(
         }
         sub = std::make_shared<StreamSubscriber>(streamId, opts);
         s->subscribers.push_back(sub);
-        needStart = !s->running;
+        needStart = !s->running &&
+                    (s->cfg.protocol != "framedag" || autoStartCfg != nullptr);
         if (needStart) cfgForStart = s->cfg;
     }
     if (needStart) {
@@ -410,7 +544,56 @@ void StreamHub::unsubscribe(const std::shared_ptr<StreamSubscriber>& sub) {
     if (it == m_sessions.end()) return;
     auto& vec = it->second->subscribers;
     vec.erase(std::remove(vec.begin(), vec.end(), sub), vec.end());
-    if (vec.empty()) {
+    if (vec.empty() && it->second->audioSubscribers.empty()) {
+        it->second->lastSubscriberLeft = std::chrono::steady_clock::now();
+    }
+}
+
+std::shared_ptr<AudioSubscriber> StreamHub::subscribeAudio(
+    const std::string& streamId,
+    int maxBufferedMs,
+    size_t queueCapacity,
+    const StreamConfig* autoStartCfg) {
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    std::shared_ptr<Session> s;
+    std::shared_ptr<AudioSubscriber> sub;
+    StreamConfig cfgForStart;
+    bool needStart = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_sessions.find(streamId);
+        if (it == m_sessions.end()) {
+            if (!autoStartCfg) return nullptr;
+            s = std::make_shared<Session>();
+            s->cfg = *autoStartCfg;
+            s->cfg.streamId = streamId;
+            m_sessions[streamId] = s;
+            it = m_sessions.find(streamId);
+        } else {
+            s = it->second;
+        }
+        sub = std::make_shared<AudioSubscriber>(streamId, maxBufferedMs, queueCapacity);
+        s->audioSubscribers.push_back(sub);
+        needStart = !s->running &&
+                    (s->cfg.protocol != "framedag" || autoStartCfg != nullptr);
+        if (needStart) cfgForStart = s->cfg;
+    }
+    if (needStart) {
+        std::string startErr;
+        startSession(s, cfgForStart, startErr);
+    }
+    return sub;
+}
+
+void StreamHub::unsubscribeAudio(const std::shared_ptr<AudioSubscriber>& sub) {
+    if (!sub) return;
+    sub->close();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_sessions.find(sub->streamId());
+    if (it == m_sessions.end()) return;
+    auto& vec = it->second->audioSubscribers;
+    vec.erase(std::remove(vec.begin(), vec.end(), sub), vec.end());
+    if (vec.empty() && it->second->subscribers.empty()) {
         it->second->lastSubscriberLeft = std::chrono::steady_clock::now();
     }
 }
@@ -451,11 +634,61 @@ void StreamHub::onFrame(const std::shared_ptr<Session>& s,
     }
 }
 
+void StreamHub::onAudio(const std::shared_ptr<Session>& s,
+                        const std::shared_ptr<IStreamIn>& source,
+                        std::shared_ptr<const AudioFrame> audio,
+                        uint64_t seq) {
+    if (!audio || audio->pcm.empty()) return;
+    std::vector<std::shared_ptr<AudioSubscriber>> audioSubs;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (s->ingest != source) return;
+        s->decodedAudioFrames.fetch_add(1, std::memory_order_relaxed);
+        s->latestAudio = audio;
+        if (s->cfg.preRollSec > 0) {
+            s->audioPreRoll.push_back(*audio);
+            const size_t maxKeep =
+                static_cast<size_t>(std::max(1, s->cfg.preRollSec) * 50 + 2);
+            while (s->audioPreRoll.size() > maxKeep) s->audioPreRoll.pop_front();
+        }
+        audioSubs = s->audioSubscribers;
+    }
+    (void)seq;
+    for (auto& sub : audioSubs) sub->push(audio);
+}
+
 std::vector<HubFrame> StreamHub::copyPreRollFrames(const std::string& streamId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(streamId);
     if (it == m_sessions.end()) return {};
     return {it->second->preRoll.begin(), it->second->preRoll.end()};
+}
+
+std::vector<AudioFrame> StreamHub::copyPreRollAudio(const std::string& streamId) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_sessions.find(streamId);
+    if (it == m_sessions.end()) return {};
+    return {it->second->audioPreRoll.begin(), it->second->audioPreRoll.end()};
+}
+
+PreRollMedia StreamHub::copyPreRollMedia(const std::string& streamId,
+                                         int64_t fromMs,
+                                         int64_t toMs) const {
+    PreRollMedia out;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_sessions.find(streamId);
+    if (it == m_sessions.end()) return out;
+    const auto inRange = [&](int64_t tsMs) {
+        return (fromMs <= 0 || tsMs >= fromMs) && (toMs <= 0 || tsMs <= toMs);
+    };
+    for (const auto& f : it->second->preRoll) {
+        if (inRange(f.timestampMs)) out.video.push_back(f);
+    }
+    for (const auto& a : it->second->audioPreRoll) {
+        const int64_t tsMs = a.ptsNs / 1000000LL;
+        if (inRange(tsMs)) out.audio.push_back(a);
+    }
+    return out;
 }
 
 StreamSnapshot StreamHub::latestSnapshot(const std::string& streamId) const {
@@ -472,6 +705,11 @@ StreamSnapshot StreamHub::latestSnapshot(const std::string& streamId) const {
         snap.height = s->height;
         snap.status = s->status;
         snap.codec = s->codec;
+        snap.hasAudio = s->latestAudio != nullptr;
+        if (s->latestAudio) {
+            snap.audioSampleRate = s->latestAudio->sampleRate;
+            snap.audioChannels = s->latestAudio->channels;
+        }
     }
     if (hf.image && !hf.image->empty()) {
         snap.frameId = hf.frameId;
@@ -489,10 +727,23 @@ uint64_t StreamHub::decodedFrames(const std::string& streamId) const {
     return it == m_sessions.end() ? 0 : it->second->decodedFrames.load(std::memory_order_relaxed);
 }
 
+uint64_t StreamHub::decodedAudioFrames(const std::string& streamId) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_sessions.find(streamId);
+    return it == m_sessions.end() ? 0
+                                  : it->second->decodedAudioFrames.load(std::memory_order_relaxed);
+}
+
 size_t StreamHub::subscriberCount(const std::string& streamId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(streamId);
     return it == m_sessions.end() ? 0 : it->second->subscribers.size();
+}
+
+size_t StreamHub::audioSubscriberCount(const std::string& streamId) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_sessions.find(streamId);
+    return it == m_sessions.end() ? 0 : it->second->audioSubscribers.size();
 }
 
 void StreamHub::reaperLoop(std::stop_token st) {
@@ -510,7 +761,7 @@ void StreamHub::reaperLoop(std::stop_token st) {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& [_, s] : m_sessions) {
                 if (s->running && s->cfg.lifecycleMode == "on_demand" &&
-                    s->subscribers.empty()) {
+                    s->subscribers.empty() && s->audioSubscribers.empty()) {
                     const auto timeout =
                         std::chrono::seconds(std::max(1, s->cfg.idleTimeoutSec));
                     if (now - s->lastSubscriberLeft >= timeout) {

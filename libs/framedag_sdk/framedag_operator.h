@@ -54,6 +54,17 @@ typedef struct FrameDAGInputView {
     const char* annotations_json;
 } FrameDAGInputView;
 
+// Optional audio sidecar aligned to the primary frame (interleaved S16 PCM).
+typedef struct FrameDAGAudioView {
+    const int16_t* data;
+    size_t sample_count;
+    int32_t sample_rate;
+    int32_t channels;
+    size_t samples_per_channel;
+    int64_t timestamp_ns;
+    int32_t discontinuity;
+} FrameDAGAudioView;
+
 // Low-level per-frame context used by plugin implementations. The typed ABI
 // passes typed values into process(); plugins that only handle Frame data may
 // keep using this convenience context through the adapter helpers in
@@ -75,6 +86,7 @@ typedef struct FrameDAGFrameContext {
     void* plugin_private;
     const FrameDAGInputView* inputs;
     size_t input_count;
+    const FrameDAGAudioView* audio;
 } FrameDAGFrameContext;
 
 // Typed socket values shared between the runtime and plugins.
@@ -118,6 +130,7 @@ typedef struct FrameDAGValue {
     const char* string_value; // String or JSON text
     double color[4];
     double transform[6]; // a,b,tx,c,d,ty
+    const FrameDAGAudioView* audio;
 } FrameDAGValue;
 
 typedef struct FrameDAGNodePort {

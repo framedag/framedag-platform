@@ -628,9 +628,32 @@ void DagExecutor::sourceLoop(std::stop_token st)
         }
     };
 
+    auto buildAudioBuffer = [](const std::vector<std::shared_ptr<const AudioFrame>>& chunks) {
+        if (chunks.empty()) return std::shared_ptr<const framedag_core::AudioBuffer>();
+        auto out = std::make_shared<framedag_core::AudioBuffer>();
+        out->sampleRate = chunks.front()->sampleRate;
+        out->channels = chunks.front()->channels;
+        out->timestampNs = chunks.front()->ptsNs;
+        bool discontinuity = false;
+        size_t total = 0;
+        for (const auto& c : chunks) {
+            if (!c) continue;
+            if (c->sampleRate != out->sampleRate || c->channels != out->channels) continue;
+            total += c->pcm.size();
+            discontinuity = discontinuity || c->discontinuity;
+        }
+        out->pcm.reserve(total);
+        for (const auto& c : chunks) {
+            if (!c || c->sampleRate != out->sampleRate || c->channels != out->channels) continue;
+            out->pcm.insert(out->pcm.end(), c->pcm.begin(), c->pcm.end());
+        }
+        out->discontinuity = discontinuity;
+        return std::shared_ptr<const framedag_core::AudioBuffer>(std::move(out));
+    };
     auto makePacket = [](const std::string& name,
                          const std::string& streamId,
-                         const HubFrame& hf) {
+                         const HubFrame& hf,
+                         std::shared_ptr<const framedag_core::AudioBuffer> audio) {
         framedag_core::FramePacket pkt;
         pkt.frameId = hf.frameId;
         pkt.timestampNs = msToNs(hf.timestampMs);
@@ -645,6 +668,7 @@ void DagExecutor::sourceLoop(std::stop_token st)
         fi.image = *hf.image;
         fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
         pkt.inputs.push_back(std::move(fi));
+        pkt.audio = std::move(audio);
         return pkt;
     };
 
@@ -678,8 +702,30 @@ void DagExecutor::sourceLoop(std::stop_token st)
         opts.targetFps = std::max(1, m_targetFps.load(std::memory_order_acquire));
         opts.queueCapacity = maxQ;
         opts.dropOldest = dropOldest;
+        std::shared_ptr<AudioSubscriber> audioSub;
+        std::vector<std::shared_ptr<const AudioFrame>> pendingAudio;
+        auto drainAudio = [&] {
+            if (!audioSub) return;
+            std::shared_ptr<const AudioFrame> af;
+            size_t guard = 0;
+            while (guard++ < 64 && audioSub->pop(af, 0)) {
+                if (!af) continue;
+                pendingAudio.push_back(std::move(af));
+                if (pendingAudio.size() > 250) pendingAudio.erase(pendingAudio.begin());
+            }
+        };
+        auto takeAudio = [&]() {
+            drainAudio();
+            auto buf = buildAudioBuffer(pendingAudio);
+            pendingAudio.clear();
+            return buf;
+        };
 
         const auto cleanupSubscriptions = [&] {
+            if (audioSub) {
+                hub->unsubscribeAudio(audioSub);
+                audioSub.reset();
+            }
             for (auto& in : inputs) {
                 if (in.subscriber) {
                     hub->unsubscribe(in.subscriber);
@@ -717,17 +763,30 @@ void DagExecutor::sourceLoop(std::stop_token st)
             }
             in.subscriber = std::move(sub);
         }
+        audioSub = hub->subscribeAudio(
+            inputs.front().streamId, 500, 64,
+            inputs.front().hasAutoStart ? &inputs.front().autoStartCfg : nullptr);
 
-        if (!isRunning()) return;
+        if (!isRunning()) {
+            cleanupSubscriptions();
+            return;
+        }
 
         if (inputs.size() == 1) {
             auto& in = inputs.front();
             while (isRunning()) {
                 HubFrame hf;
-                if (!in.subscriber->pop(hf, 150)) continue;
+                if (!in.subscriber->pop(hf, 150)) {
+                    // Keep draining audio while waiting so stale chunks do not pile up.
+                    drainAudio();
+                    pendingAudio.clear();
+                    continue;
+                }
                 if (!hf.image || hf.image->empty()) continue;
-                if (!enqueuePacket(makePacket(in.name, in.streamId, hf), dropOldest)) break;
+                auto audio = takeAudio();
+                if (!enqueuePacket(makePacket(in.name, in.streamId, hf, std::move(audio)), dropOldest)) break;
             }
+            cleanupSubscriptions();
             return;
         }
 
@@ -737,6 +796,7 @@ void DagExecutor::sourceLoop(std::stop_token st)
         std::vector<HubFrame> latest(n);
         std::vector<bool> hasFrame(n, false);
         while (isRunning()) {
+            drainAudio();
             bool gotAny = false;
             for (size_t i = 0; i < n; ++i) {
                 HubFrame hf;
@@ -781,9 +841,11 @@ void DagExecutor::sourceLoop(std::stop_token st)
                 fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
                 pkt.inputs.push_back(std::move(fi));
             }
+            pkt.audio = takeAudio();
             for (size_t i = 0; i < n; ++i) hasFrame[i] = false;
             if (!enqueuePacket(std::move(pkt), dropOldest)) break;
         }
+        cleanupSubscriptions();
         return;
     }
 

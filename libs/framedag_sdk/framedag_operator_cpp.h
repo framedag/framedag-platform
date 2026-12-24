@@ -307,7 +307,18 @@ inline void releaseOutputs(FrameDAGValue* outputs, size_t outputCount)
                     }                                                                              \
                 }                                                                                  \
             }                                                                                      \
+            const FrameDAGAudioView* audioView = nullptr;                                          \
+            if (st->desc && inputs) {                                                              \
+                const size_t n = std::min(inputCount, st->desc->input_count);                      \
+                for (size_t i = 0; i < n; ++i) {                                                   \
+                    if (inputs[i].type == FRAMEDAG_VALUE_FRAME && inputs[i].audio) {               \
+                        audioView = inputs[i].audio;                                               \
+                        break;                                                                     \
+                    }                                                                              \
+                }                                                                                  \
+            }                                                                                      \
             FrameDAGFrameContext ctx{};                                                            \
+            ctx.audio = audioView;                                                                 \
             if (!views.empty()) {                                                                  \
                 ctx.frame_id = views[0].frame_id;                                                  \
                 ctx.timestamp_ns = views[0].timestamp_ns;                                          \

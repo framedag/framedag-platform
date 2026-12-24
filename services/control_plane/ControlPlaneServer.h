@@ -97,6 +97,24 @@ private:
                                    framedag::worker::DeployRequest* dreq);
     bool startStreamInternal(const nlohmann::json& streamWithSecrets, std::string& errorOut);
     bool stopStreamInternal(const std::string& streamId, std::string& errorOut);
+    bool startFramedagStream(const nlohmann::json& streamWithSecrets,
+                             const std::string& workerId,
+                             std::string& errorOut);
+    bool stopFramedagStream(const nlohmann::json& streamDoc, std::string& errorOut);
+    bool resolveFramedagSource(const nlohmann::json& src,
+                               std::string& roomIdOut,
+                               std::string& fromStreamOut,
+                               bool& wantVideoOut,
+                               bool& wantAudioOut,
+                               std::string& errorOut) const;
+    void reconcileFramedagStreams();
+    void framedagReconcileLoop(std::stop_token stopToken);
+    nlohmann::json framedagRequest(const std::string& method,
+                                   const std::string& path,
+                                   const nlohmann::json& body,
+                                   int& statusOut,
+                                   std::string& errorOut) const;
+    std::string resolveWorkerId(const std::string& requestedWorkerId);
     nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);
     void handleDeviceOfflineCascade(const std::string& deviceId, const std::string& reason);
     void handleConnection(boost::asio::ip::tcp::socket socket);
@@ -138,6 +156,13 @@ private:
     std::string resolveWorkerAddress(const std::string& workerId);
     std::unordered_map<std::string, std::string> collectModelPaths();
 
+    mutable std::mutex m_framedagMutex;
+    struct FramedagSubscription {
+        std::string roomId;
+        std::string subId;
+    };
+    std::unordered_map<std::string, FramedagSubscription> m_framedagSubs;
+
     AuthPrincipal authenticate(const std::string& authHeader,
                                const std::string& queryToken = "");
     std::string issueAccessToken(const std::string& userId,
@@ -175,6 +200,7 @@ private:
     std::atomic<bool> m_running{false};
     std::jthread m_acceptThread;
     std::jthread m_policyThread;
+    std::jthread m_framedagReconcileThread;
     struct ConnectionWorker {
         std::jthread thread;
         std::shared_ptr<std::atomic<bool>> done;

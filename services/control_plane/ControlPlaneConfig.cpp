@@ -33,6 +33,9 @@ enum CliOverride : uint32_t {
     kCliGbPassword = 1u << 16,
     kCliGbSipId = 1u << 17,
     kCliCookieSecure = 1u << 18,
+    kCliFramedagManagementUrl = 1u << 19,
+    kCliFramedagApiKey = 1u << 20,
+    kCliMediaInputPolicy = 1u << 21,
 };
 
 std::optional<std::string_view> getEnv(std::string_view name) {
@@ -73,6 +76,9 @@ void ControlPlaneConfig::finalizeDefaults() {
     applyEnv(kCliOidcClientSecret, "FRAMEDAG_OIDC_CLIENT_SECRET", oidcClientSecret);
     applyEnv(kCliGbPassword, "FRAMEDAG_GB28181_PASSWORD", gb28181Password);
     applyEnv(kCliGbSipId, "FRAMEDAG_GB28181_SIP_ID", gb28181SipId);
+    applyEnv(kCliFramedagManagementUrl, "FRAMEDAG_MGMT_URL", framedagManagementUrl);
+    applyEnv(kCliFramedagApiKey, "FRAMEDAG_MGMT_API_KEY", framedagApiKey);
+    applyEnv(kCliMediaInputPolicy, "FRAMEDAG_MEDIA_INPUT_POLICY", mediaInputPolicy);
 
     if (dbPath.empty()) {
         dbPath = derivePath(dataDir, "framedag.db");
@@ -244,6 +250,21 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             m_cliOverrides |= kCliGbPassword;
         } else if (arg == "--gb28181-auto-adopt") {
             gb28181AutoAdopt = true;
+        } else if (arg == "--framedag-management") {
+            const auto v = needVal(arg);
+            if (!v) return false;
+            framedagManagementUrl.assign(*v);
+            m_cliOverrides |= kCliFramedagManagementUrl;
+        } else if (arg == "--framedag-api-key") {
+            const auto v = needVal(arg);
+            if (!v) return false;
+            framedagApiKey.assign(*v);
+            m_cliOverrides |= kCliFramedagApiKey;
+        } else if (arg == "--media-input-policy") {
+            const auto v = needVal(arg);
+            if (!v) return false;
+            mediaInputPolicy.assign(*v);
+            m_cliOverrides |= kCliMediaInputPolicy;
         } else {
             errorOut = "Unknown argument: " + std::string(arg);
             return false;
