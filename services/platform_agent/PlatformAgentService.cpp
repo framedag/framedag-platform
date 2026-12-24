@@ -46,8 +46,8 @@ void PlatformAgentService::shutdown() {
         m_byPlatformStream.clear();
     }
     for (auto& [id, s] : sessions) {
-        if (m_worker && m_worker->streamHub() && !s.platformStreamId.empty()) {
-            m_worker->streamHub()->stopStream(s.platformStreamId);
+        if (m_worker && m_worker->mediaStreamHub() && !s.platformStreamId.empty()) {
+            m_worker->mediaStreamHub()->stopStream(s.platformStreamId);
         }
         if (s.ingest) s.ingest->stop();
     }
@@ -130,7 +130,7 @@ grpc::Status PlatformAgentService::StartMediaSession(
         }
     }
     if (!oldPlatformStream.empty()) {
-        m_worker->streamHub()->stopStream(oldPlatformStream);
+        m_worker->mediaStreamHub()->stopStream(oldPlatformStream);
     }
 
     StreamConfig cfg;
@@ -153,7 +153,7 @@ grpc::Status PlatformAgentService::StartMediaSession(
         cfg, audioEp, videoEp, enableAudio, enableVideo);
 
     std::string err;
-    if (!m_worker->streamHub()->startStreamWithIngest(cfg, ingest, err)) {
+    if (!m_worker->mediaStreamHub()->startStreamWithIngest(cfg, ingest, err)) {
         return grpc::Status(grpc::StatusCode::INTERNAL, err);
     }
 
@@ -196,7 +196,7 @@ grpc::Status PlatformAgentService::StopMediaSession(
     }
     if (found) {
         if (!stopped.platformStreamId.empty()) {
-            m_worker->streamHub()->stopStream(stopped.platformStreamId);
+            m_worker->mediaStreamHub()->stopStream(stopped.platformStreamId);
         }
         if (stopped.ingest) stopped.ingest->stop();
     }

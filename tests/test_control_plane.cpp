@@ -760,7 +760,7 @@ TEST(ControlPlaneIntegrationTest, MultiStreamInputDeployment) {
         nlohmann::json::parse(loginRes.body).value("accessToken", "");
     ASSERT_FALSE(token.empty());
 
-    // Multi-stream / multi-input deployment (barrier-synced StreamHub inputs)
+    // Multi-stream / multi-input deployment (barrier-synced MediaStreamHub inputs)
     nlohmann::json multiDag = {
         {"id", "multi-input-e2e"},
         {"execution_mode", "realtime_stream"},

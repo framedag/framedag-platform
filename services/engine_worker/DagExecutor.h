@@ -23,7 +23,7 @@
 #include "PluginLoader.h"
 #include "TypedGraph.h"
 #include "stream/MotionDetector.h"
-#include "stream/StreamHub.h"
+#include "stream/MediaStreamHub.h"
 #include "stream/StreamTypes.h"
 #include "framedag_worker.pb.h"
 
@@ -76,7 +76,7 @@ using EventCallback = std::function<void(const framedag::common::FrameDAGEvent&)
 
 struct StreamBinding {
     std::string name;       // logical input name passed to multi-input operators
-    std::string streamId;   // StreamHub stream id (and subscription key)
+    std::string streamId;   // MediaStreamHub stream id (and subscription key)
     bool hasAutoStart = false;
     StreamConfig autoStartCfg;
 };
@@ -90,13 +90,13 @@ public:
                 EventCallback onEvent = {});
     ~DagExecutor();
 
-    void bindStream(StreamHub* hub,
+    void bindStream(MediaStreamHub* hub,
                     const std::string& streamId,
                     const StreamConfig* autoStartCfg = nullptr);
-    // Bind multiple StreamHub streams as named inputs. The source loop emits
+    // Bind multiple MediaStreamHub streams as named inputs. The source loop emits
     // barrier-synchronized multi-input FramePackets (latest frame from each
     // input once all inputs have produced a frame).
-    void bindStreams(StreamHub* hub, const std::vector<StreamBinding>& bindings);
+    void bindStreams(MediaStreamHub* hub, const std::vector<StreamBinding>& bindings);
 
     bool init(const std::string& pipelineJson,
               const std::unordered_map<std::string, std::string>& modelPaths,
@@ -149,7 +149,7 @@ private:
     // m_bindingMutex guards all stream binding/source configuration fields
     // against concurrent access from gRPC activation/config threads.
     mutable std::mutex m_bindingMutex;
-    StreamHub* m_streamHub = nullptr;
+    MediaStreamHub* m_mediaStreamHub = nullptr;
     std::string m_streamId;
     bool m_hasAutoStartCfg = false;
     StreamConfig m_autoStartCfg;

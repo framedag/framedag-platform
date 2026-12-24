@@ -106,7 +106,7 @@ framedag_add_test(test_python_sandbox test_python_sandbox.cpp python_shm_sandbox
     FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
 
-framedag_add_test(test_stream_hub test_stream_hub.cpp stream_hub_and_ffmpeg
+framedag_add_test(test_media_stream_hub test_media_stream_hub.cpp media_stream_hub_and_ffmpeg
   TIMEOUT 180
   LABELS integration
   LIBRARIES

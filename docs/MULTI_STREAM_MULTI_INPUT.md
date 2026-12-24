@@ -1,13 +1,13 @@
 # 引擎多流与多输入编排
 
-FrameDAG 引擎支持把一个部署实例绑定到 **多个 StreamHub 视频流**，并通过 **多输入算子 ABI**
+FrameDAG 引擎支持把一个部署实例绑定到 **多个 MediaStreamHub 视频流**，并通过 **多输入算子 ABI**
 把命名后的多路图像同时交给一个算子（典型场景：VGGT 多视角三维重建）。本文说明设计、
 API/配置用法、算子接口与验证方式。
 
 ## 1. 总体设计
 
 ```
-StreamHub
+MediaStreamHub
   ├── stream A (cam_left)  ──┐
   ├── stream B (cam_right) ──┤  多流同步器（barrier/latest）
   └── ...                    └──────────────┐
@@ -27,7 +27,7 @@ StreamHub
 
 - **引擎多流绑定**：`DagExecutor::bindStreams()` 接收多个 `StreamBinding{name, streamId,
   streamConfig}`；单流旧接口 `bindStream()` 保持兼容。
-- **多流同步源**：多流时每个输入独立订阅 `StreamHub`，按输入名缓存最新待处理帧；当所有
+- **多流同步源**：多流时每个输入独立订阅 `MediaStreamHub`，按输入名缓存最新待处理帧；当所有
   输入都至少有一帧时，将各输入最新帧打包为一个多输入 `FramePacket`（barrier/latest
   语义，实时模式慢流不会阻塞快流旧的待处理帧覆盖，丢弃计数计入 `droppedFrames`）。
 - **多输入帧模型**：`FramePacket` 新增 `inputs` (`FrameInput{name, streamId, frameId,
@@ -115,7 +115,7 @@ message DeployRequest {
 ```
 
 Worker 优先使用 `inputs`；若 `inputs` 为空则回退旧版 `stream_id`。若两者都为空但 DAG
-源节点的 `inputs.inputs` 已声明多流绑定，也会绑定到 StreamHub 中已存在的流。
+源节点的 `inputs.inputs` 已声明多流绑定，也会绑定到 MediaStreamHub 中已存在的流。
 
 ## 3. DAG 中的多流输入
 
@@ -240,7 +240,7 @@ def my_multi_input_op(frame: FrameView, config):
   frame_id / timestamp_ns` 正确、`algorithm.multi_input` 事件生成，以及超过
   `max_inputs` 返回错误。
 - `engine_and_ort`：`EngineAndOrtTest.MultiStreamSyncMultiInputDagExecutor`
-  启动两个真实 `test_pattern` StreamHub 流（160×120 与 200×140），通过
+  启动两个真实 `test_pattern` MediaStreamHub 流（160×120 与 200×140），通过
   `DagExecutor::bindStreams()` 同步为一个多输入包送入 `multi_input_probe_py`，校验
   双流尺寸、名称、stream id、快照标注和事件 payload，并验证 `stop()` 正确退订所有流。
 - `foundation_models`：真实 VGGT-1B 推理测试除原有单流窗口外，增加一次多输入 ABI 调用

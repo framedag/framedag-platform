@@ -22,7 +22,7 @@
 #include "DagExecutor.h"
 #include "PluginLoader.h"
 #include "WorkerService.h"
-#include "stream/StreamHub.h"
+#include "stream/MediaStreamHub.h"
 #include "test_support.h"
 
 using namespace framedag_test;
@@ -659,7 +659,7 @@ TEST(EngineAndOrtTest, MultiStreamSyncMultiInputDagExecutor) {
     ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 4)
         << (loadErrors.empty() ? "" : loadErrors.front());
 
-    framedag_engine::StreamHub hub;
+    framedag_engine::MediaStreamHub hub;
     ScopeExit hubGuard([&] { hub.shutdown(); });
     framedag_engine::StreamConfig left;
     left.streamId = "ms-left";

@@ -1,7 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
-// Native C++20 GB/T 28181 RTP MPEG-PS receiver implementing IStreamIn -> StreamHub.
+// Native C++20 GB/T 28181 RTP MPEG-PS receiver implementing IStreamIn -> MediaStreamHub.
 
 #pragma once
 

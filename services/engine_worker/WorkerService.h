@@ -19,7 +19,7 @@
 
 #include "DagExecutor.h"
 #include "PluginLoader.h"
-#include "stream/StreamHub.h"
+#include "stream/MediaStreamHub.h"
 #include "framedag_worker.grpc.pb.h"
 
 namespace framedag_engine {
@@ -43,7 +43,7 @@ public:
     void shutdown();
 
     framedag_core::PluginLoader* plugins() { return &m_plugins; }
-    StreamHub* streamHub() { return &m_streamHub; }
+    MediaStreamHub* mediaStreamHub() { return &m_mediaStreamHub; }
 
     grpc::Status ListOperators(
         grpc::ServerContext* context,
@@ -141,7 +141,7 @@ private:
 
     WorkerConfig m_config;
     framedag_core::PluginLoader m_plugins;
-    StreamHub m_streamHub;
+    MediaStreamHub m_mediaStreamHub;
     std::chrono::steady_clock::time_point m_startTime;
     uint16_t m_boundPort = 0;
 

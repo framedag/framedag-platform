@@ -1,7 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 //
-// StreamHub: owt-server MediaFrameMulticaster-style 1-to-N zero-copy fan-out,
+// MediaStreamHub: owt-server MediaFrameMulticaster-style 1-to-N zero-copy fan-out,
 // independent subscriber FPS throttling, pre-roll ring buffer, and on_demand idle reaping.
 
 #pragma once
@@ -101,15 +101,15 @@ struct StreamSnapshot {
     int audioChannels = 0;
 };
 
-class StreamHub {
+class MediaStreamHub {
 public:
     using StatusCallback = std::function<void(const StreamStatusUpdate&)>;
 
-    StreamHub();
-    ~StreamHub();
+    MediaStreamHub();
+    ~MediaStreamHub();
 
-    StreamHub(const StreamHub&) = delete;
-    StreamHub& operator=(const StreamHub&) = delete;
+    MediaStreamHub(const MediaStreamHub&) = delete;
+    MediaStreamHub& operator=(const MediaStreamHub&) = delete;
 
     void setStatusCallback(StatusCallback cb);
 

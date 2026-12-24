@@ -247,7 +247,7 @@ bool DagExecutor::init(const std::string& pipelineJson,
     return true;
 }
 
-void DagExecutor::bindStream(StreamHub* hub,
+void DagExecutor::bindStream(MediaStreamHub* hub,
                              const std::string& streamId,
                              const StreamConfig* autoStartCfg)
 {
@@ -261,7 +261,7 @@ void DagExecutor::bindStream(StreamHub* hub,
     bindStreams(hub, {b});
 }
 
-void DagExecutor::bindStreams(StreamHub* hub, const std::vector<StreamBinding>& bindings)
+void DagExecutor::bindStreams(MediaStreamHub* hub, const std::vector<StreamBinding>& bindings)
 {
     std::vector<BoundStream> newInputs;
     newInputs.reserve(bindings.size());
@@ -290,7 +290,7 @@ void DagExecutor::bindStreams(StreamHub* hub, const std::vector<StreamBinding>& 
     }
 
     std::lock_guard<std::mutex> lock(m_bindingMutex);
-    m_streamHub = hub;
+    m_mediaStreamHub = hub;
     m_streamInputs = std::move(newInputs);
     m_hasAutoStartCfg = false;
     m_streamId = std::move(newStreamId);
@@ -302,14 +302,14 @@ void DagExecutor::bindStreams(StreamHub* hub, const std::vector<StreamBinding>& 
 
 void DagExecutor::ensureStreamBindingsFromSourceConfig()
 {
-    StreamHub* hub = nullptr;
+    MediaStreamHub* hub = nullptr;
     std::string sourceType;
     json sourceConfig = json::object();
     std::string streamId;
     {
         std::lock_guard<std::mutex> lock(m_bindingMutex);
-        if (!m_streamInputs.empty() || !m_streamHub) return;
-        hub = m_streamHub;
+        if (!m_streamInputs.empty() || !m_mediaStreamHub) return;
+        hub = m_mediaStreamHub;
         sourceType = m_sourceType;
         sourceConfig = m_sourceConfig;
         streamId = m_streamId;
@@ -373,12 +373,12 @@ bool DagExecutor::enqueuePacket(framedag_core::FramePacket&& pkt, bool dropOldes
 
 void DagExecutor::flushPreRollToQueue()
 {
-    StreamHub* hub = nullptr;
+    MediaStreamHub* hub = nullptr;
     std::vector<BoundStream> inputs;
     size_t maxQ = 1;
     {
         std::lock_guard<std::mutex> lock(m_bindingMutex);
-        hub = m_streamHub;
+        hub = m_mediaStreamHub;
         inputs = m_streamInputs;
         maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
     }
@@ -478,7 +478,7 @@ void DagExecutor::setActivation(const ActivationUpdate& upd)
         bool hasHub = false;
         {
             std::lock_guard<std::mutex> lock(m_bindingMutex);
-            hasHub = m_streamHub != nullptr;
+            hasHub = m_mediaStreamHub != nullptr;
         }
         if (hasHub) {
             {
@@ -504,14 +504,14 @@ bool DagExecutor::start(std::string& errorOut)
     ensureStreamBindingsFromSourceConfig();
 
     bool hasStreamInputs = false;
-    StreamHub* hub = nullptr;
+    MediaStreamHub* hub = nullptr;
     std::string streamId;
     std::string sourceType;
     json sourceConfig = json::object();
     {
         std::lock_guard<std::mutex> lock(m_bindingMutex);
         hasStreamInputs = !m_streamInputs.empty();
-        hub = m_streamHub;
+        hub = m_mediaStreamHub;
         streamId = m_streamId;
         sourceType = m_sourceType;
         sourceConfig = m_sourceConfig;
@@ -544,11 +544,11 @@ void DagExecutor::stop()
     if (m_processThread.joinable()) m_processThread.request_stop();
 
     // 1. Close/unsubscribe all current subscribers so blocked pops wake up.
-    StreamHub* hub = nullptr;
+    MediaStreamHub* hub = nullptr;
     std::vector<std::shared_ptr<VideoSubscriber>> videoSubscribers;
     {
         std::lock_guard<std::mutex> lock(m_bindingMutex);
-        hub = m_streamHub;
+        hub = m_mediaStreamHub;
         for (const auto& in : m_streamInputs) {
             if (in.videoSubscriber) videoSubscribers.push_back(in.videoSubscriber);
         }
@@ -686,11 +686,11 @@ void DagExecutor::sourceLoop(std::stop_token st)
         std::shared_ptr<VideoSubscriber> videoSubscriber;
     };
 
-    StreamHub* hub = nullptr;
+    MediaStreamHub* hub = nullptr;
     std::vector<RuntimeInput> inputs;
     {
         std::lock_guard<std::mutex> lock(m_bindingMutex);
-        hub = m_streamHub;
+        hub = m_mediaStreamHub;
         inputs.reserve(m_streamInputs.size());
         for (const auto& in : m_streamInputs) {
             inputs.push_back(RuntimeInput{

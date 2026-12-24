@@ -1933,7 +1933,7 @@ bool ControlPlaneServer::stopFramedagStream(const nlohmann::json& streamDoc,
                          sid, subId, err);
         }
     }
-    // Ensure local StreamHub session is also cleaned even if framedag call raced.
+    // Ensure local MediaStreamHub session is also cleaned even if framedag call raced.
     const std::string waddr = resolveWorkerAddress(streamDoc.value("workerId", ""));
     if (!waddr.empty()) {
         auto stub = getWorkerStub(waddr);

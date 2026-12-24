@@ -23,7 +23,7 @@ add_library(framedag_engine_lib STATIC
   stream/WhepStreamIn.cpp
   stream/Gb28181StreamIn.cpp
   stream/MotionDetector.cpp
-  stream/StreamHub.cpp
+  stream/MediaStreamHub.cpp
   device/SADPScanner.cpp
   device/IsapiClient.cpp
   device/OnvifClient.cpp

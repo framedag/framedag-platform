@@ -32,10 +32,10 @@ framedag-platform/
 │   └── builtin_python_proxy/   # python.sandbox_op (UDS + /dev/shm 零拷贝代理, 超时熔断与自动拉起)
 ├── python_sandbox/             # 独立 Python 算子宿主与 SDK (@operator, edge_defect_py, color_anomaly_py)
 ├── services/
-│   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (StreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
+│   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (MediaStreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
 │   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
 ├── studio/                     # FrameDAG Studio: Vite + React 19 + TypeScript + Tailwind v4 + shadcn/ui + React Flow + Three.js 3D Viewer
-├── tests/                      # GTest/CTest 单元、ORT、Python 沙箱、StreamHub、WHEP、策略引擎、设备发现/ONVIF/ISAPI/GB28181 与集成测试
+├── tests/                      # GTest/CTest 单元、ORT、Python 沙箱、MediaStreamHub、WHEP、策略引擎、设备发现/ONVIF/ISAPI/GB28181 与集成测试
 └── scripts/                    # setup_deps.sh, start_framedag.sh
 ```
 
@@ -88,7 +88,7 @@ cmake --build build -j$(nproc)
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）、Event v1 派生/来源归因/`event_policy` 开关与 `BenchmarkModel`
 - `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、旧插件混排与 per-port 调试输出
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
-- `stream_hub_and_ffmpeg`：FFmpeg 探测、`StreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
+- `media_stream_hub_and_ffmpeg`：FFmpeg 探测、`MediaStreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
 - `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
 - `policy_engine_and_triggers`：跨零点时间窗 / 时区 / 排除日期 / 外部事件锁存与冷却 / 上游级联 / `MotionDetector` 静态与运动检测
 - `device_discovery_and_vault`：`CredentialVault` AES-256-GCM 静态加解密与篡改拒绝 / 回环多协议扫描（SADP / ONVIF WS-Discovery / DHIP / CIDR）与指纹去重
@@ -161,7 +161,7 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 
 ## 多流与多输入编排
 
-- **部署多流绑定**：`POST /v1/deployments` 支持 `inputs: [{name, streamId}, ...]`（兼容 `streamId` / `streamIds`），一个部署可同时订阅多路 StreamHub 视频流，Worker gRPC `DeployRequest.inputs` 传递完整绑定。
+- **部署多流绑定**：`POST /v1/deployments` 支持 `inputs: [{name, streamId}, ...]`（兼容 `streamId` / `streamIds`），一个部署可同时订阅多路 MediaStreamHub 视频流，Worker gRPC `DeployRequest.inputs` 传递完整绑定。
 - **引擎同步与多输入 ABI**：`DagExecutor::bindStreams()` 对多流做 barrier/latest 同步，输出携带命名 `inputs` 的 `FramePacket`；`FrameDAGFrameContext` 追加 `inputs` / `input_count`，Python 沙箱通过多 SHM 槽位向 `FrameView.inputs` 提供多输入视图（`max_inputs` 可配置）。
 - **多视角基础模型**：VGGT 可直接接收来自多路相机的命名视图并联合重建，输出 `views` / `stream_ids` / `input_names` 与多相机 camera JSON；无需启动 VGGT 独立服务。
 - 详细设计、API、算子 ABI 与验证说明见 [`docs/MULTI_STREAM_MULTI_INPUT.md`](docs/MULTI_STREAM_MULTI_INPUT.md)。
@@ -207,10 +207,10 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
 - **多协议设备管理与局域网发现**：
   - **海康 SADP + ISAPI**：`SADPScanner`（UDP `239.255.255.250:37020`）发现设备与未激活状态，`IsapiClient` 实现 RFC 2617 HTTP MD5 Digest 探测、通道同步、PTZ 与运维（校时/重启/测连）。
   - **ONVIF**：`OnvifClient` 实现 WS-Discovery（UDP `239.255.255.250:3702`）与 SOAP `WS-UsernameToken` SHA-1 Digest 鉴权（自动对齐设备时钟），支持 Profile/RTSP URI 拉取、PTZ 与运维。
-  - **原生 GB/T 28181**：控制面内置纯 C++20 `Gb28181SipServer`（`REGISTER` 401 MD5 Digest、`Keepalive`、`Catalog`、`Alarm`、`INVITE`/`ACK`/`BYE`、8 字节校验和 `DeviceControl` PTZ），Worker 侧 `Gb28181StreamIn` 支持 UDP 与 TCP-Passive (RFC 4571) RTP MPEG-PS 自定义 FFmpeg `AVIOContext` 无阻塞解复用（含无 PSM 场景 Annex-B H.264/HEVC 嗅探）直入 `StreamHub`。
+  - **原生 GB/T 28181**：控制面内置纯 C++20 `Gb28181SipServer`（`REGISTER` 401 MD5 Digest、`Keepalive`、`Catalog`、`Alarm`、`INVITE`/`ACK`/`BYE`、8 字节校验和 `DeviceControl` PTZ），Worker 侧 `Gb28181StreamIn` 支持 UDP 与 TCP-Passive (RFC 4571) RTP MPEG-PS 自定义 FFmpeg `AVIOContext` 无阻塞解复用（含无 PSM 场景 Annex-B H.264/HEVC 嗅探）直入 `MediaStreamHub`。
   - **扩展发现协议**：支持大华 DHIP（UDP `239.255.255.251:37810`）、mDNS（`_rtsp._tcp.local` / `_onvif._tcp.local`）、本地 USB/V4L2（`/dev/video*`）与受控 CIDR 网段探测（上限 `/24` / 254 主机）。
   - **Device → Channel → Stream 映射与凭据金库**：MAC/SN/GB-ID 指纹去重与 DHCP IP 变更自动同步关联视频流；设备离线级联挂起 `PolicyEngine`（`SUSPENDED_OFFLINE`）；所有设备密码通过 `CredentialVault`（AES-256-GCM）静态加密存储，接口绝不回显明文；实时监控页针对支持 PTZ 的绑定流自动提供快捷云台控制卡片。
-- **多协议视频流管理 (`StreamHub`)**：
+- **多协议视频流管理 (`MediaStreamHub`)**：
   - 对齐 `framedag` 的 `FrameSource → MediaFrameMulticaster` 架构，实现 1-to-N 零拷贝 `shared_ptr<const ImageBuffer>` 分发、独立订阅者限频队列、`pre_roll_sec` 预录缓冲与 `on_demand` 空闲自动释放。
   - **FFmpeg `LiveStreamIn`**：支持 RTSP、RTMP、HTTP-FLV、HLS、SRT、MJPEG、V4L2、本地文件与 `test_pattern` 合成测试流，内置超时中断（`TimeoutHandler`）、指数退避重连与首帧探测。
   - **原生 C++20 `WhepStreamIn`**：基于 `libnice` + OpenSSL memory-BIO DTLS-SRTP + `libsrtp2` + RFC 6184 H.264 / RFC 7741 VP8 解包 + RTCP PLI，零 `libwebrtc` 重依赖。
@@ -219,7 +219,7 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
 - **算法生效策略引擎 (`PolicyEngine`)**：
   - 支持 **7×24 跨零点时间窗**（时区 + `exclude_dates` 节假日排除）、**Webhook/PLC 外部事件**（`POST /v1/triggers/fire`，支持 `hold_sec`/`cooldown_sec`/`pre_roll_sec`）、**Worker 轻量运动侦测预触发**（`MotionDetector`）及 **跨流视觉事件级联**。
   - 支持 `ANY` / `ALL` / `NOT` 组合逻辑、`compute_gate` / `fps_profile` / `alert_gate` 三种门控模式，以及人工覆写（`MANUAL_FORCE_ON` / `MANUAL_SUPPRESSED` / 清除覆写）与 **Dry-Run 仿真评估器**。
-- **多流多输入编排**：一个部署可绑定多路 StreamHub 流，引擎按输入名 barrier 同步为多输入帧包，Python 沙箱与 C ABI 插件可同时读取多路图像，VGGT 等多视角模型可联合重建。
+- **多流多输入编排**：一个部署可绑定多路 MediaStreamHub 流，引擎按输入名 barrier 同步为多输入帧包，Python 沙箱与 C ABI 插件可同时读取多路图像，VGGT 等多视角模型可联合重建。
 - **双执行模式**：`realtime_stream`（`drop_oldest` 有界队列保低延迟）与 `strict_deterministic`（`block_and_preserve` 无丢帧保质检完整性）。
 - **单帧步进调试**：Studio 中一键执行 `DebugSingleFrame`，查看每个节点的耗时、预览图与标注 JSON。
 - **在线热更新**：在监控页鼠标绘制 ROI 多边形，通过 `PATCH /v1/deployments/:id/nodes/:nodeId` 不断流生效。

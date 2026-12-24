@@ -886,7 +886,7 @@ std::vector<NodeDescriptor> buildDescriptors()
 
     d.push_back(descriptor(
         "source.managed_stream", "Managed Video Stream", "source",
-        "Subscribe to one or more video streams from StreamHub", "none",
+        "Subscribe to one or more video streams from MediaStreamHub", "none",
         {port("stream_id", "Stream ID", ValueType::String, false, true, ""),
          port("inputs", "Multi-stream Bindings [{name,stream_id}]", ValueType::Json, false, true,
               json::array(), json::object(), json{{"widget", "textarea"}})},

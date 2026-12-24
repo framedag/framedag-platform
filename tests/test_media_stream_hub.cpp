@@ -13,7 +13,7 @@
 #include <opencv2/videoio.hpp>
 
 #include "stream/LiveStreamIn.h"
-#include "stream/StreamHub.h"
+#include "stream/MediaStreamHub.h"
 #include "test_support.h"
 
 namespace {
@@ -88,8 +88,8 @@ public:
 
 } // namespace
 
-TEST(StreamHubTest, FfmpegProbeSyntheticMp4) {
-    TempDir dir("framedag_stream_hub_probe");
+TEST(MediaStreamHubTest, FfmpegProbeSyntheticMp4) {
+    TempDir dir("framedag_media_stream_hub_probe");
     ASSERT_TRUE(dir.valid());
     auto mp4Path = writeSyntheticMp4(dir / "probe.mp4");
     ASSERT_TRUE(mp4Path.has_value()) << "Failed to create synthetic MP4";
@@ -103,15 +103,15 @@ TEST(StreamHubTest, FfmpegProbeSyntheticMp4) {
     EXPECT_GT(info.firstFrameJpeg.size(), 500u);
 }
 
-TEST(StreamHubTest, FanOutPreRollSnapshotAndIdleReap) {
-    TempDir dir("framedag_stream_hub_readers");
+TEST(MediaStreamHubTest, FanOutPreRollSnapshotAndIdleReap) {
+    TempDir dir("framedag_media_stream_hub_readers");
     ASSERT_TRUE(dir.valid());
     auto mp4Path = writeSyntheticMp4(dir / "fanout.mp4");
     ASSERT_TRUE(mp4Path.has_value()) << "Failed to create synthetic MP4";
 
     const auto cfg = makeFileConfig(*mp4Path);
 
-    framedag_engine::StreamHub hub;
+    framedag_engine::MediaStreamHub hub;
     ScopeExit hubGuard([&] { hub.shutdown(); });
 
     // Single decode fanned out to 2 subscribers at independent FPS
@@ -152,8 +152,8 @@ TEST(StreamHubTest, FanOutPreRollSnapshotAndIdleReap) {
 }
 
 
-TEST(StreamHubTest, AudioSubscriberBackpressureAndPreRoll) {
-    framedag_engine::StreamHub hub;
+TEST(MediaStreamHubTest, AudioSubscriberBackpressureAndPreRoll) {
+    framedag_engine::MediaStreamHub hub;
     ScopeExit hubGuard([&] { hub.shutdown(); });
     framedag_engine::StreamConfig cfg;
     cfg.streamId = "audio-ingest";

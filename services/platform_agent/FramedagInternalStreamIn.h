@@ -37,7 +37,7 @@ struct IngestSourceEndpoint {
 // IStreamIn implementation backed by framedag's internal media distribution
 // protocol (framedag_base::InternalClient). Video/audio frames are decoded with
 // framedag's own FFmpegFrameDecoder / AudioDecoder and forwarded into the
-// platform StreamHub through the standard callbacks.
+// platform MediaStreamHub through the standard callbacks.
 class FramedagInternalStreamIn final : public IStreamIn {
 public:
     FramedagInternalStreamIn(StreamConfig cfg,

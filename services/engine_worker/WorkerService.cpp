@@ -133,7 +133,7 @@ bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
         std::lock_guard<std::mutex> lock(m_ctrlMutex);
         m_ctrlStub = std::move(stub);
     }
-    m_streamHub.setStatusCallback([this](const StreamStatusUpdate& st) {
+    m_mediaStreamHub.setStatusCallback([this](const StreamStatusUpdate& st) {
         reportStreamStatusAsync(st);
     });
     m_eventThread = std::jthread([this](std::stop_token st) { eventSenderLoop(st); });
@@ -440,8 +440,8 @@ void WorkerService::shutdown()
     for (auto& [_, exec] : deployments) {
         if (exec) exec->stop();
     }
-    m_streamHub.setStatusCallback({});
-    m_streamHub.shutdown();
+    m_mediaStreamHub.setStatusCallback({});
+    m_mediaStreamHub.shutdown();
 }
 
 grpc::Status WorkerService::ListOperators(grpc::ServerContext*,
@@ -500,9 +500,9 @@ grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
         }
         bindings.push_back(std::move(b));
     }
-    // Always attach the StreamHub so multi-input source configs in the DAG can
+    // Always attach the MediaStreamHub so multi-input source configs in the DAG can
     // also subscribe to already-running streams when the RPC carries no inputs.
-    exec->bindStreams(&m_streamHub, bindings);
+    exec->bindStreams(&m_mediaStreamHub, bindings);
     if (request->has_initial_activation()) {
         exec->setActivation(protoToActivation(request->initial_activation()));
     }
@@ -801,7 +801,7 @@ grpc::Status WorkerService::ProbeStream(grpc::ServerContext*,
     StreamProbeInfo info;
     std::string err;
     const int timeoutMs = request->timeout_ms() > 0 ? request->timeout_ms() : 8000;
-    if (!StreamHub::probeStream(cfg, timeoutMs, info, err)) {
+    if (!MediaStreamHub::probeStream(cfg, timeoutMs, info, err)) {
         response->set_ok(false);
         response->set_error(err);
         return grpc::Status::OK;
@@ -834,7 +834,7 @@ grpc::Status WorkerService::StartStream(grpc::ServerContext*,
         return grpc::Status::OK;
     }
     std::string err;
-    const bool ok = m_streamHub.startStream(cfg, err);
+    const bool ok = m_mediaStreamHub.startStream(cfg, err);
     response->set_ok(ok);
     response->set_message(ok ? "stream_started" : err);
     return grpc::Status::OK;
@@ -844,7 +844,7 @@ grpc::Status WorkerService::StopStream(grpc::ServerContext*,
                                        const framedag::worker::StreamIdRequest* request,
                                        framedag::common::StatusReply* response)
 {
-    m_streamHub.stopStream(request->stream_id());
+    m_mediaStreamHub.stopStream(request->stream_id());
     response->set_ok(true);
     response->set_message("stream_stopped");
     return grpc::Status::OK;
@@ -856,17 +856,17 @@ grpc::Status WorkerService::StreamPreview(
     grpc::ServerWriter<framedag::worker::OverlayFrame>* writer)
 {
     const std::string sid = request->stream_id();
-    auto sub = m_streamHub.subscribeVideo(
+    auto sub = m_mediaStreamHub.subscribeVideo(
         sid, VideoSubscriberOptions{.targetFps = 10, .queueCapacity = 2, .dropOldest = true},
         nullptr);
     if (!sub) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND, "stream not active");
     }
     struct UnsubGuard {
-        StreamHub* hub;
+        MediaStreamHub* hub;
         std::shared_ptr<VideoSubscriber> sub;
         ~UnsubGuard() { hub->unsubscribeVideo(sub); }
-    } guard{&m_streamHub, sub};
+    } guard{&m_mediaStreamHub, sub};
 
     while (!(context && context->IsCancelled()) &&
            m_running.load(std::memory_order_acquire)) {
@@ -1182,7 +1182,7 @@ grpc::Status WorkerService::OpenGb28181Receiver(
     std::string listenIp;
     uint16_t listenPort = 0;
     std::string err;
-    const bool ok = m_streamHub.openGb28181Receiver(
+    const bool ok = m_mediaStreamHub.openGb28181Receiver(
         request->stream_id(),
         request->bind_ip().empty() ? m_config.grpcIp : request->bind_ip(),
         static_cast<uint16_t>(request->preferred_port()),

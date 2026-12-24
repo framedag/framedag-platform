@@ -25,7 +25,7 @@ extern "C" {
 #include "Crypto.h"
 #include "Gb28181SipServer.h"
 #include "stream/Gb28181StreamIn.h"
-#include "stream/StreamHub.h"
+#include "stream/MediaStreamHub.h"
 #include "test_support.h"
 
 namespace {
@@ -285,9 +285,9 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
     EXPECT_NE(ptzMsg.find("DeviceControl"), std::string::npos);
     EXPECT_NE(ptzMsg.find("<PTZCmd>A50F01"), std::string::npos);
 
-    // 5. Open native StreamHub Gb28181StreamIn receiver + SIP INVITE -> send RTP MPEG-PS
+    // 5. Open native MediaStreamHub Gb28181StreamIn receiver + SIP INVITE -> send RTP MPEG-PS
     //    -> decode frame
-    framedag_engine::StreamHub hub;
+    framedag_engine::MediaStreamHub hub;
     ScopeExit hubGuard([&] { hub.shutdown(); });
     std::string listenIp;
     uint16_t listenPort = 0;

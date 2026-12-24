@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end integration test:
-#   framedag platform-source subscription -> framedag_platform_agent -> StreamHub -> DAG -> events
+#   framedag platform-source subscription -> framedag_platform_agent -> MediaStreamHub -> DAG -> events
 # Uses dedicated loopback ports and temporary data/pid dirs.
 set -euo pipefail
 
@@ -195,7 +195,7 @@ for e in d.get("events",[]):
     if isinstance(ap,dict):
         print("    audio_probe:", "rate=", ap.get("sample_rate"), "ch=", ap.get("channels"), "samples=", ap.get("samples_per_channel"), "rms=", ap.get("rms")); break'
 
-echo "[7/8] Verifying audio+video frames reached framedag_platform_agent / StreamHub"
+echo "[7/8] Verifying audio+video frames reached framedag_platform_agent / MediaStreamHub"
 cat > "${FRAMEDAG_PID_DIR}/agent_query.cpp" <<'CPP'
 #include <iostream>
 #include <grpcpp/grpcpp.h>
@@ -257,4 +257,4 @@ sleep 0.5
 SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/sessions/${SESSION_ID}/platform-sources")"
 printf '%s' "${SUBS}" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d==[], d'
 echo "    local source rejected (422); subscription removed after stop"
-echo "PASS: framedag PlatformAgent -> StreamHub video+audio -> DAG/events end-to-end"
+echo "PASS: framedag PlatformAgent -> MediaStreamHub video+audio -> DAG/events end-to-end"
