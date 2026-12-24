@@ -687,7 +687,8 @@ bool ControlPlaneServer::start(std::string& errorOut) {
                             (std::filesystem::path(m_cfg.dataDir) / "snapshots").string(),
                             (std::filesystem::path(m_cfg.dataDir) / "hard_examples").string(),
                             (std::filesystem::path(m_cfg.dataDir) / "datasets").string(),
-                            (std::filesystem::path(m_cfg.dataDir) / "training_jobs").string()}) {
+                            (std::filesystem::path(m_cfg.dataDir) / "training_jobs").string(),
+                            m_cfg.mediaStorageDir}) {
         std::filesystem::create_directories(dir, dirEc);
         if (dirEc) {
             errorOut = "Failed to create data directory " + dir + ": " + dirEc.message();
@@ -699,6 +700,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
         return false;
     }
     m_jwtKey = framedag_auth::Ed25519KeyPair::loadOrGenerate(m_cfg.jwtKeyPath);
+    if (m_mediaUrlSecret.empty()) m_mediaUrlSecret = framedag_auth::randomHex(24);
 
     if (!m_cfg.oidcIssuer.empty() || !m_cfg.oidcJwksUri.empty() || !m_cfg.staticJwksJson.empty()) {
         framedag_auth::JwksClient::Options opts;
@@ -2911,6 +2913,54 @@ bool ControlPlaneServer::handlePublicRoutes(RequestContext& rc) {
         res.prepare_payload();
         rc.send(std::move(res));
         return true;
+    }
+
+    // Signed media file serving (playlist, segments, init, thumbnails)
+    if (rc.req.method() == http::verb::get) {
+        static const std::regex mediaRe("^/v1/media/([^/]+)/([^/]+)/(.+)$");
+        std::smatch mm;
+        if (std::regex_match(rc.path, mm, mediaRe)) {
+            const std::string assetId = mm[1].str();
+            const std::string token = mm[2].str();
+            const std::string rel = urlDecode(mm[3].str());
+            if (!verifyMediaToken(assetId, token)) {
+                rc.send(makeJsonResp(http::status::unauthorized,
+                                     {{"error", "invalid_media_token"}}, rc.cors));
+                return true;
+            }
+            auto asset = m_store.findMediaAsset(assetId);
+            const std::string playlistPath =
+                asset ? asset->value("playlistPath", "") : std::string();
+            if (!asset || playlistPath.empty()) {
+                rc.send(makeJsonResp(http::status::not_found,
+                                     {{"error", "asset_not_found"}}, rc.cors));
+                return true;
+            }
+            const std::filesystem::path root =
+                std::filesystem::path(playlistPath).parent_path();
+            std::error_code ec;
+            const auto canonRoot = std::filesystem::weakly_canonical(root, ec);
+            const auto target = std::filesystem::weakly_canonical(root / rel, ec);
+            const std::string rootStr = canonRoot.string();
+            const std::string targetStr = target.string();
+            const bool safe = targetStr.rfind(rootStr + "/", 0) == 0;
+            if (!safe || !std::filesystem::is_regular_file(target, ec)) {
+                rc.send(makeJsonResp(http::status::not_found,
+                                     {{"error", "media_file_not_found"}}, rc.cors));
+                return true;
+            }
+            std::ifstream in(target, std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            const std::string ext = target.extension().string();
+            std::string ct = "application/octet-stream";
+            if (ext == ".m3u8") ct = "application/vnd.apple.mpegurl";
+            else if (ext == ".mp4" || ext == ".m4s") ct = "video/mp4";
+            else if (ext == ".jpg" || ext == ".jpeg") ct = "image/jpeg";
+            else if (ext == ".webp") ct = "image/webp";
+            rc.send(makeBinaryResp(http::status::ok, ct, std::move(bytes), "", rc.cors));
+            return true;
+        }
     }
 
     // Public endpoints
@@ -5423,6 +5473,168 @@ bool ControlPlaneServer::handlePolicyTriggerRoutes(RequestContext& rc) {
     return false;
 }
 
+std::string ControlPlaneServer::makeMediaToken(const std::string& assetId,
+                                                int64_t expiresAtMs) const {
+    const std::string payload = assetId + "." + std::to_string(expiresAtMs);
+    const std::string sig = framedag_auth::base64UrlEncode(
+        framedag_auth::hmacSha256Raw(m_mediaUrlSecret, payload));
+    return payload + "." + sig;
+}
+
+bool ControlPlaneServer::verifyMediaToken(const std::string& assetId,
+                                          const std::string& token) const {
+    const size_t dot = token.rfind('.');
+    if (dot == std::string::npos) return false;
+    const std::string payload = token.substr(0, dot);
+    const std::string sig = token.substr(dot + 1);
+    std::string expectedPayload = assetId + ".";
+    if (payload.rfind(expectedPayload, 0) != 0) return false;
+    int64_t exp = 0;
+    const std::string expStr = payload.substr(expectedPayload.size());
+    const auto [ptr, ec] = std::from_chars(expStr.data(), expStr.data() + expStr.size(), exp);
+    if (ec != std::errc{} || ptr != expStr.data() + expStr.size()) return false;
+    if (exp < nowMs()) return false;
+    const std::string expectedSig = framedag_auth::base64UrlEncode(
+        framedag_auth::hmacSha256Raw(m_mediaUrlSecret, payload));
+    return framedag_auth::constantTimeEquals(sig, expectedSig);
+}
+
+bool ControlPlaneServer::startFramedagRecording(const std::string& recId,
+                                                const nlohmann::json& source,
+                                                const std::string& playlistPath,
+                                                nlohmann::json& recOut,
+                                                std::string& errorOut) {
+    std::string sessionId;
+    std::string fromMediaStream;
+    bool wantVideo = true;
+    bool wantAudio = true;
+    if (!resolveFramedagSource(source, sessionId, fromMediaStream, wantVideo, wantAudio, errorOut)) {
+        return false;
+    }
+    nlohmann::json media = nlohmann::json::object();
+    if (wantVideo) media["video"] = {{"from", fromMediaStream}};
+    if (wantAudio) media["audio"] = {{"from", fromMediaStream}};
+    nlohmann::json body = {{"container", "hls"}, {"url", playlistPath}, {"media", media}};
+    int status = 0;
+    std::string err;
+    auto resp = framedagRequest("POST", "/v1/sessions/" + urlEncodePath(sessionId) +
+                                             "/recordings", body, status, err);
+    if (status < 200 || status >= 300) {
+        errorOut = err.empty() ? "framedag recording start failed" : err;
+        return false;
+    }
+    auto rec = m_store.findMediaRecording(recId);
+    if (!rec) {
+        errorOut = "recording_not_found";
+        return false;
+    }
+    const std::string storedPath = resp.value("storage", playlistPath);
+    (*rec)["status"] = "recording";
+    (*rec)["playlistPath"] = storedPath;
+    (*rec)["outputPath"] = storedPath;
+    (*rec)["metadataPath"] =
+        (std::filesystem::path(storedPath).parent_path() / "metadata.json").string();
+    (*rec)["sessionId"] = sessionId;
+    nlohmann::json src = (*rec).value("source", nlohmann::json::object());
+    if (!src.is_object()) src = nlohmann::json::object();
+    src["framedagSessionId"] = sessionId;
+    src["framedagRecordingId"] = resp.value("id", "");
+    src["mediaStreamId"] = fromMediaStream;
+    (*rec)["source"] = src;
+    (*rec)["updatedAtMs"] = nowMs();
+    m_store.upsertMediaRecording(*rec);
+    recOut = *rec;
+    return true;
+}
+
+bool ControlPlaneServer::ingestRecordingMetadata(const std::string& recId,
+                                                 const nlohmann::json& metadata,
+                                                 nlohmann::json& recOut,
+                                                 nlohmann::json& assetOut,
+                                                 std::string& errorOut) {
+    auto rec = m_store.findMediaRecording(recId);
+    if (!rec) {
+        errorOut = "recording_not_found";
+        return false;
+    }
+    const int64_t ts = nowMs();
+    const nlohmann::json emptyMeta = nlohmann::json::object();
+    const auto& m = metadata.is_object() ? metadata : emptyMeta;
+    (*rec)["status"] = "stopped";
+    (*rec)["stoppedAtMs"] = jInt64(m, "stoppedAtMs", jInt64(*rec, "stoppedAtMs", ts));
+    (*rec)["durationMs"] = jInt64(m, "durationMs", jInt64(*rec, "durationMs", 0));
+    if (jInt64(*rec, "startedAtMs", 0) == 0) {
+        (*rec)["startedAtMs"] = jInt64(m, "startedAtMs", 0);
+    }
+    (*rec)["updatedAtMs"] = ts;
+    const std::string playlist = (*rec).value("playlistPath", "");
+    const std::filesystem::path base =
+        playlist.empty() ? std::filesystem::path() : std::filesystem::path(playlist).parent_path();
+    int64_t totalSize = 0;
+    if (m.contains("segments") && m["segments"].is_array()) {
+        int fallbackSeq = 0;
+        for (const auto& seg : m["segments"]) {
+            if (!seg.is_object()) continue;
+            std::string file = jStr(seg, "file", jStr(seg, "filePath", ""));
+            std::filesystem::path fp(file);
+            if (fp.is_relative() && !base.empty()) fp = base / fp;
+            std::error_code fec;
+            int64_t sz = jInt64(seg, "sizeBytes", 0);
+            if (std::filesystem::exists(fp, fec) && std::filesystem::is_regular_file(fp, fec)) {
+                sz = static_cast<int64_t>(std::filesystem::file_size(fp, fec));
+            }
+            totalSize += sz;
+            const int64_t startMs = jInt64(seg, "startMs", 0);
+            nlohmann::json row = {
+                {"recordingId", recId},
+                {"seq", jInt(seg, "index", jInt(seg, "seq", fallbackSeq))},
+                {"filePath", fp.string()},
+                {"storageKey", jStr(seg, "storageKey", "")},
+                {"startMs", startMs},
+                {"durationMs", jInt64(seg, "durationMs", 0)},
+                {"startedAtMs", jInt64(seg, "startedAtMs",
+                                         jInt64(*rec, "startedAtMs", 0) + startMs)},
+                {"sizeBytes", sz},
+                {"keyframe", seg.value("keyframe", true)},
+                {"uploaded", seg.value("uploaded", false)},
+            };
+            m_store.upsertMediaSegment(row);
+            ++fallbackSeq;
+        }
+    }
+    nlohmann::json asset = nlohmann::json::object();
+    auto existing = m_store.listMediaAssets("", recId, "", 1);
+    if (existing.is_array() && !existing.empty()) asset = existing[0];
+    if (asset.value("id", "").empty()) {
+        asset = {{"id", "asset_" + framedag_auth::randomHex(6)}, {"kind", "recording"},
+                 {"createdAtMs", ts}};
+    }
+    asset["recordingId"] = recId;
+    asset["sessionId"] = (*rec).value("sessionId", "");
+    asset["streamId"] = (*rec).value("streamId", "");
+    if (asset.value("name", "").empty()) asset["name"] = (*rec).value("name", "");
+    asset["status"] = "ready";
+    asset["playlistPath"] = playlist;
+    asset["storagePrefix"] = (*rec).value("storagePrefix", "");
+    asset["durationMs"] = jInt64(*rec, "durationMs", 0);
+    asset["startedAtMs"] = jInt64(*rec, "startedAtMs", 0);
+    asset["stoppedAtMs"] = jInt64(*rec, "stoppedAtMs", 0);
+    asset["sizeBytes"] = totalSize > 0 ? totalSize : asset.value("sizeBytes", int64_t{0});
+    asset["codecVideo"] = jStr(m, "codecVideo", asset.value("codecVideo", ""));
+    asset["codecAudio"] = jStr(m, "codecAudio", asset.value("codecAudio", ""));
+    asset["width"] = jInt(m, "width", asset.value("width", 0));
+    asset["height"] = jInt(m, "height", asset.value("height", 0));
+    if (!asset.contains("tags")) asset["tags"] = nlohmann::json::array();
+    asset["updatedAtMs"] = ts;
+    m_store.upsertMediaAsset(asset);
+    (*rec)["assetId"] = asset.value("id", "");
+    m_store.upsertMediaRecording(*rec);
+    recOut = *rec;
+    assetOut = asset;
+    return true;
+}
+
+
 bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
     const int64_t ts = nowMs();
     auto audit = [&](const char* action, const std::string& resource, const char* result) {
@@ -5457,9 +5669,66 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
             if (!body.contains("mode")) body["mode"] = "on_demand";
             if (!body.contains("status")) body["status"] = "pending";
             if (!body.contains("container")) body["container"] = "hls";
+            bool hasSource = false;
+            nlohmann::json source = nlohmann::json::object();
+            if (body.contains("source") && body["source"].is_object()) {
+                source = body["source"];
+                hasSource = true;
+            } else if (body.contains("streamId") && body["streamId"].is_string()) {
+                if (auto sd = m_store.findStream(body["streamId"].get<std::string>(), true)) {
+                    auto extra = sd->value("extra", nlohmann::json::object());
+                    if (sd->contains("source") && (*sd)["source"].is_object()) {
+                        source = (*sd)["source"];
+                    } else if (extra.is_object() && extra.contains("framedag") &&
+                               extra["framedag"].is_object()) {
+                        source = extra["framedag"];
+                    }
+                    if (source.is_object() &&
+                        (source.value("type", "") == "framedag" || source.contains("sessionId"))) {
+                        hasSource = true;
+                    }
+                }
+            }
+            std::string playlistPath =
+                (std::filesystem::path(m_cfg.mediaStorageDir) / "recordings" / id /
+                 "index.m3u8")
+                    .string();
+            if (hasSource) {
+                body["sessionId"] = jStr(source, "sessionId", jStr(body, "sessionId", ""));
+                body["playlistPath"] = playlistPath;
+                body["outputPath"] = playlistPath;
+                body["metadataPath"] =
+                    (std::filesystem::path(playlistPath).parent_path() / "metadata.json").string();
+                body["startedAtMs"] = body.value("startedAtMs", ts);
+                body["status"] = "starting";
+                body["source"] = source;
+            }
             if (!m_store.upsertMediaRecording(body)) {
                 rc.send(makeJsonResp(http::status::internal_server_error,
                                      {{"error", "store_failed"}}, rc.cors));
+                return true;
+            }
+            if (hasSource) {
+                std::error_code dirEc;
+                std::filesystem::create_directories(
+                    std::filesystem::path(playlistPath).parent_path(), dirEc);
+                nlohmann::json recOut;
+                std::string startErr;
+                if (!startFramedagRecording(id, source, playlistPath, recOut, startErr)) {
+                    body["status"] = "error";
+                    body["error"] = startErr;
+                    body["updatedAtMs"] = nowMs();
+                    m_store.upsertMediaRecording(body);
+                    audit("recording.start", id, "error");
+                    rc.send(makeJsonResp(http::status::bad_gateway,
+                                         {{"error", "framedag_recording_start_failed"},
+                                          {"detail", startErr},
+                                          {"recording", body}},
+                                         rc.cors));
+                    return true;
+                }
+                audit("recording.start", id, "ok");
+                rc.send(makeJsonResp(http::status::created, recOut, rc.cors));
                 return true;
             }
             audit("recording.create", id, "ok");
@@ -5471,6 +5740,7 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
     static const std::regex recRe("^/v1/recordings/([^/]+)$");
     static const std::regex recStopRe("^/v1/recordings/([^/]+)/stop$");
     static const std::regex recSegRe("^/v1/recordings/([^/]+)/segments$");
+    static const std::regex recCompleteRe("^/v1/recordings/([^/]+)/complete$");
     std::smatch rm;
     if (std::regex_match(rc.path, rm, recRe)) {
         const std::string id = rm[1].str();
@@ -5501,6 +5771,46 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
             rc.send(makeJsonResp(http::status::not_found, {{"error", "recording_not_found"}}, rc.cors));
             return true;
         }
+        auto source = rec->value("source", nlohmann::json::object());
+        if (source.is_object()) {
+            const std::string sid = jStr(source, "framedagSessionId", "");
+            const std::string rid = jStr(source, "framedagRecordingId", "");
+            if (!sid.empty() && !rid.empty()) {
+                int st = 0;
+                std::string err;
+                framedagRequest("DELETE", "/v1/sessions/" + urlEncodePath(sid) +
+                                             "/recordings/" + urlEncodePath(rid),
+                                nlohmann::json::object(), st, err);
+                if (st < 200 || st >= 300) {
+                    spdlog::warn("Framedag recording stop failed for {}: {}", id, err);
+                }
+            }
+        }
+        nlohmann::json metadata = nlohmann::json::object();
+        if (!rc.req.body().empty()) {
+            auto parsed = nlohmann::json::parse(rc.req.body(), nullptr, false);
+            if (parsed.is_object()) {
+                metadata = parsed.contains("metadata") && parsed["metadata"].is_object()
+                               ? parsed["metadata"] : parsed;
+            }
+        }
+        if (metadata.empty() && !rec->value("metadataPath", "").empty()) {
+            std::ifstream in(rec->value("metadataPath", ""));
+            if (in) {
+                auto parsed = nlohmann::json::parse(in, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) metadata = parsed;
+            }
+        }
+        if (!metadata.empty() || !rec->value("playlistPath", "").empty()) {
+            nlohmann::json recOut = *rec;
+            nlohmann::json assetOut;
+            std::string err;
+            if (ingestRecordingMetadata(id, metadata, recOut, assetOut, err)) {
+                audit("recording.stop", id, "ok");
+                rc.send(makeJsonResp(http::status::ok, recOut, rc.cors));
+                return true;
+            }
+        }
         (*rec)["status"] = "stopped";
         (*rec)["stoppedAtMs"] = ts;
         (*rec)["updatedAtMs"] = ts;
@@ -5509,6 +5819,46 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
         m_store.upsertMediaRecording(*rec);
         audit("recording.stop", id, "ok");
         rc.send(makeJsonResp(http::status::ok, *rec, rc.cors));
+        return true;
+    }
+    if (std::regex_match(rc.path, rm, recCompleteRe) && rc.req.method() == http::verb::post) {
+        if (!rc.requireScope("media:write")) return true;
+        const std::string id = rm[1].str();
+        auto rec = m_store.findMediaRecording(id);
+        if (!rec) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "recording_not_found"}}, rc.cors));
+            return true;
+        }
+        nlohmann::json metadata = nlohmann::json::object();
+        if (!rc.req.body().empty()) {
+            auto parsed = nlohmann::json::parse(rc.req.body(), nullptr, false);
+            if (parsed.is_object()) {
+                metadata = parsed.contains("metadata") && parsed["metadata"].is_object()
+                               ? parsed["metadata"] : parsed;
+            }
+        }
+        if (metadata.empty() && !rec->value("metadataPath", "").empty()) {
+            std::ifstream in(rec->value("metadataPath", ""));
+            if (in) {
+                auto parsed = nlohmann::json::parse(in, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) metadata = parsed;
+            }
+        }
+        nlohmann::json recOut;
+        nlohmann::json assetOut;
+        std::string err;
+        if (!ingestRecordingMetadata(id, metadata, recOut, assetOut, err)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", err}}, rc.cors));
+            return true;
+        }
+        audit("recording.complete", id, "ok");
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"ok", true},
+                              {"recording", recOut},
+                              {"asset", assetOut},
+                              {"segments", m_store.listMediaSegments(id)}},
+                             rc.cors));
         return true;
     }
 
@@ -5650,12 +6000,25 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
             return true;
         }
         const std::string recId = asset->value("recordingId", "");
-        const bool ready = asset->value("status", "") == "ready" &&
-                           !asset->value("playlistPath", "").empty();
+        const std::string playlistPath = asset->value("playlistPath", "");
+        const bool ready = asset->value("status", "") == "ready" && !playlistPath.empty();
+        const int64_t expiresAtMs = ts + 3600 * 1000;
+        const std::string token = makeMediaToken(aid, expiresAtMs);
+        nlohmann::json playback = {
+            {"mode", "vod"}, {"ready", ready}, {"expiresAtMs", expiresAtMs},
+            {"token", token}};
+        if (ready) {
+            const std::string filename =
+                std::filesystem::path(playlistPath).filename().string();
+            const std::string base = "/v1/media/" + urlEncodePath(aid) + "/" +
+                                     urlEncodePath(token) + "/";
+            playback["baseUrl"] = base;
+            playback["playlistUrl"] = base + urlEncodePath(filename);
+        }
         rc.send(makeJsonResp(http::status::ok,
                              {{"asset", *asset},
                               {"events", m_store.listMediaEventMarkers(aid, recId)},
-                              {"playback", {{"mode", "vod"}, {"ready", ready}}}},
+                              {"playback", playback}},
                              rc.cors));
         return true;
     }

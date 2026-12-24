@@ -130,6 +130,18 @@ private:
     bool handleHardExampleExportRoutes(RequestContext& rc);
     bool handleStreamRoutes(RequestContext& rc);
     bool handleMediaAssetRoutes(RequestContext& rc);
+    bool startFramedagRecording(const std::string& recId,
+                                const nlohmann::json& source,
+                                const std::string& playlistPath,
+                                nlohmann::json& recOut,
+                                std::string& errorOut);
+    bool ingestRecordingMetadata(const std::string& recId,
+                                 const nlohmann::json& metadata,
+                                 nlohmann::json& recOut,
+                                 nlohmann::json& assetOut,
+                                 std::string& errorOut);
+    std::string makeMediaToken(const std::string& assetId, int64_t expiresAtMs) const;
+    bool verifyMediaToken(const std::string& assetId, const std::string& token) const;
     bool handlePolicyTriggerRoutes(RequestContext& rc);
     bool handleDeviceRoutes(RequestContext& rc);
 
@@ -193,6 +205,7 @@ private:
     MetadataStore m_store;
     PolicyEngine m_policyEngine;
     std::unique_ptr<Gb28181SipServer> m_gbServer;
+    std::string m_mediaUrlSecret;
     framedag_auth::Ed25519KeyPair m_jwtKey;
     std::unique_ptr<framedag_auth::JwksClient> m_oidcJwks;
 

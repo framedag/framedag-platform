@@ -1788,3 +1788,86 @@ TEST(ControlPlaneIntegrationTest, MediaAssetsCatalogApi) {
     EXPECT_EQ(httpCall(port, http::verb::delete_, "/v1/recordings/" + recId, "", token).status, 200);
     EXPECT_EQ(httpCall(port, http::verb::get, "/v1/recordings/" + recId, "", token).status, 404);
 }
+
+TEST(ControlPlaneIntegrationTest, MediaRecordingCompletionAndPlayback) {
+    TempDir tmpDir("framedag_media_playback_test");
+    ASSERT_TRUE(tmpDir.valid());
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+    const std::filesystem::path mediaDir = cfg.mediaStorageDir;
+    const std::filesystem::path recDir = mediaDir / "recordings" / "rec_test";
+    std::filesystem::create_directories(recDir);
+    const std::filesystem::path playlist = recDir / "index.m3u8";
+    const std::filesystem::path metadataPath = recDir / "metadata.json";
+    {
+        std::ofstream(playlist) << "#EXTM3U\n#EXT-X-VERSION:7\n"
+                                << "#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n"
+                                << "segment_00000.m4s\n#EXT-X-ENDLIST\n";
+        std::ofstream(recDir / "init.mp4") << "init";
+        std::ofstream(recDir / "segment_00000.m4s") << "segment-bytes";
+        std::ofstream(metadataPath)
+            << R"({"id":"rec_test","container":"hls","startedAtMs":1000,"stoppedAtMs":5000,"durationMs":4000,"codecVideo":"h264","codecAudio":"opus","width":640,"height":480,"segments":[{"index":0,"file":"segment_00000.m4s","startMs":0,"durationMs":4000}]})";
+    }
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto recRes = httpCall(
+        port, http::verb::post, "/v1/recordings",
+        nlohmann::json({{"id", "rec_test"}, {"name", "demo"}, {"sessionId", "sess"},
+                        {"streamId", "str"}, {"status", "recording"},
+                        {"playlistPath", playlist.string()},
+                        {"metadataPath", metadataPath.string()},
+                        {"startedAtMs", 1000}})
+            .dump(),
+        token);
+    ASSERT_EQ(recRes.status, 201) << recRes.body;
+
+    auto completeRes = httpCall(port, http::verb::post,
+                                "/v1/recordings/rec_test/complete", "{}", token);
+    ASSERT_EQ(completeRes.status, 200) << completeRes.body;
+    const auto completeJson = nlohmann::json::parse(completeRes.body);
+    EXPECT_EQ(completeJson["recording"].value("status", ""), "stopped");
+    EXPECT_EQ(completeJson["recording"].value("durationMs", 0), 4000);
+    EXPECT_EQ(completeJson["segments"].size(), 1u);
+    const std::string assetId = completeJson["asset"].value("id", "");
+    ASSERT_FALSE(assetId.empty());
+    EXPECT_EQ(completeJson["asset"].value("status", ""), "ready");
+    EXPECT_EQ(completeJson["asset"].value("codecVideo", ""), "h264");
+
+    auto playRes = httpCall(port, http::verb::get,
+                            "/v1/assets/" + assetId + "/playback", "", token);
+    ASSERT_EQ(playRes.status, 200) << playRes.body;
+    const auto playJson = nlohmann::json::parse(playRes.body);
+    ASSERT_TRUE(playJson["playback"].value("ready", false));
+    const std::string playlistUrl = playJson["playback"].value("playlistUrl", "");
+    const std::string baseUrl = playJson["playback"].value("baseUrl", "");
+    ASSERT_NE(playlistUrl.rfind("/v1/media/", 0), std::string::npos);
+    auto fileRes = httpCall(port, http::verb::get, playlistUrl);
+    ASSERT_EQ(fileRes.status, 200) << fileRes.body;
+    EXPECT_NE(fileRes.body.find("#EXTM3U"), std::string::npos);
+    auto segRes = httpCall(port, http::verb::get, baseUrl + "segment_00000.m4s");
+    ASSERT_EQ(segRes.status, 200);
+    EXPECT_EQ(segRes.body, "segment-bytes");
+    auto badRes = httpCall(port, http::verb::get,
+                           "/v1/media/" + assetId + "/bad-token/index.m3u8");
+    EXPECT_EQ(badRes.status, 401);
+    auto eventsRes = httpCall(port, http::verb::get,
+                              "/v1/assets/" + assetId + "/events", "", token);
+    ASSERT_EQ(eventsRes.status, 200);
+}
