@@ -14,6 +14,8 @@
 #include <string_view>
 #include <utility>
 
+#include <spdlog/spdlog.h>
+
 #include "Event.h"
 #include "MediaSource.h"
 
@@ -338,6 +340,40 @@ bool DagExecutor::init(const std::string& pipelineJson,
     m_pipelineEventPolicy = EventPolicySettings{};
     applyEventPolicyJson(m_pipelineEventPolicy, m_spec.eventPolicy);
     m_pipelineVersion = m_spec.version;
+
+    // Pipelines containing typed image/mask/value nodes use the pull-based
+    // typed graph runtime. Existing plugin-only DAGs continue through the
+    // native v1 execution path below (legacy plugins are still bridged as
+    // Frame -> Frame nodes when mixed with typed nodes).
+    bool usesTypedNodes = false;
+    for (const auto& n : m_spec.nodes) {
+        if (typed_graph::findBuiltInDescriptor(n.type) != nullptr) {
+            usesTypedNodes = true;
+            break;
+        }
+    }
+    if (usesTypedNodes) {
+        m_sourceType = "source.test_pattern";
+        m_sourceConfig = json::object();
+        for (const auto& n : m_spec.nodes) {
+            if (n.type.rfind("source.", 0) == 0) {
+                m_sourceType = n.type;
+                m_sourceConfig = n.config;
+                break;
+            }
+        }
+        auto dagJson = json::parse(pipelineJson, nullptr, false);
+        if (dagJson.is_discarded() || !dagJson.is_object()) {
+            errorOut = "Invalid typed graph JSON object";
+            return false;
+        }
+        m_typedGraph = std::make_unique<typed_graph::GraphRuntime>();
+        if (!m_typedGraph->compile(dagJson, modelPaths, m_plugins, errorOut)) {
+            m_typedGraph.reset();
+            return false;
+        }
+        return true;
+    }
 
     for (const auto& n : m_spec.nodes) {
         if (n.type.rfind("source.", 0) == 0) {
@@ -725,6 +761,9 @@ bool DagExecutor::updateNodeConfig(const std::string& nodeId,
                                    const std::string& patchJson,
                                    std::string& errorOut)
 {
+    if (m_typedGraph) {
+        return m_typedGraph->updateNodeConfig(nodeId, patchJson, errorOut);
+    }
     auto it = m_nodes.find(nodeId);
     if (it == m_nodes.end()) {
         errorOut = "Node not found or not configurable: " + nodeId;
@@ -998,10 +1037,87 @@ void DagExecutor::sourceLoop(std::stop_token st)
     }
 }
 
+void DagExecutor::executeTypedPacket(
+    framedag_core::FramePacket& pkt,
+    std::vector<framedag::common::NodeDebugOutput>* debugOut,
+    std::vector<framedag::common::FrameDAGEvent>* eventsOut)
+{
+    m_lastTypedError.clear();
+    std::vector<typed_graph::DebugNodeResult> debug;
+    std::string err;
+    const bool ok = m_typedGraph &&
+                    m_typedGraph->execute(pkt, debugOut ? &debug : nullptr, err);
+    if (debugOut) {
+        for (const auto& d : debug) {
+            framedag::common::NodeDebugOutput out;
+            out.set_node_id(d.nodeId);
+            out.set_node_type(d.nodeType);
+            out.set_duration_us(d.durationUs);
+            if (!d.previewJpeg.empty()) {
+                out.set_preview_jpeg(d.previewJpeg.data(), d.previewJpeg.size());
+            }
+            out.set_annotations_json(d.annotationsJson.empty() ? "{}" : d.annotationsJson);
+            if (!d.error.empty()) out.set_error(d.error);
+            for (const auto& p : d.ports) {
+                auto* pp = out.add_ports();
+                pp->set_port(p.port);
+                pp->set_type(p.type);
+                if (!p.previewJpeg.empty()) {
+                    pp->set_preview_jpeg(p.previewJpeg.data(), p.previewJpeg.size());
+                }
+                pp->set_summary_json(p.summaryJson.empty() ? "{}" : p.summaryJson);
+            }
+            debugOut->push_back(std::move(out));
+        }
+    }
+    if (!ok || !m_typedGraph) {
+        m_lastTypedError = err.empty() ? "typed graph execution failed" : err;
+        spdlog::warn("Deployment {} typed graph frame failed: {}", m_deploymentId,
+                     m_lastTypedError);
+        return;
+    }
+
+    json timings = pkt.annotations.value("node_timings_us", json::object());
+    if (!pkt.annotations.contains("events") || !pkt.annotations["events"].is_array()) {
+        pkt.annotations["events"] = json::array();
+    }
+    const int64_t packetTs = nowMs();
+    const bool alertsOn = m_alertEnabled.load(std::memory_order_acquire);
+    const std::vector<uint8_t> snapJpeg = pkt.image.encodeJpeg(78);
+    std::string actState;
+    std::string actReason;
+    {
+        std::lock_guard<std::mutex> lock(m_actMutex);
+        actState = m_activationState;
+        actReason = m_activationReason;
+    }
+    auto snap = std::make_shared<OverlaySnapshot>();
+    snap->frameId = pkt.frameId;
+    snap->timestampMs = packetTs;
+    snap->width = pkt.image.width();
+    snap->height = pkt.image.height();
+    snap->fps = m_fps.load(std::memory_order_acquire);
+    snap->droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
+    snap->jpeg = snapJpeg;
+    snap->annotationsJson = pkt.annotations.dump();
+    snap->nodeTimingsJson = timings.dump();
+    snap->activationState = actState;
+    snap->activationReason = actReason;
+    snap->alertEnabled = alertsOn;
+    std::lock_guard<std::mutex> lock(m_snapMutex);
+    m_latest = std::move(snap);
+    m_executedFrames.fetch_add(1, std::memory_order_relaxed);
+    (void)eventsOut;
+}
+
 void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
                                 std::vector<framedag::common::NodeDebugOutput>* debugOut,
                                 std::vector<framedag::common::FrameDAGEvent>* eventsOut)
 {
+    if (m_typedGraph) {
+        executeTypedPacket(pkt, debugOut, eventsOut);
+        return;
+    }
     json timings = json::object();
     if (!pkt.annotations.is_object()) {
         pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
@@ -1865,6 +1981,14 @@ bool DagExecutor::debugSingleFrame(const std::string& pipelineJson,
     std::vector<framedag::common::FrameDAGEvent> events;
     exec.executePacket(pkt, &nodeOutputs, &events);
 
+    if (!exec.m_lastTypedError.empty()) {
+        replyOut.set_ok(false);
+        replyOut.set_error(exec.m_lastTypedError);
+        for (auto& no : nodeOutputs) {
+            *replyOut.add_nodes() = std::move(no);
+        }
+        return false;
+    }
     replyOut.set_ok(true);
     replyOut.set_image_width(pkt.image.width());
     replyOut.set_image_height(pkt.image.height());

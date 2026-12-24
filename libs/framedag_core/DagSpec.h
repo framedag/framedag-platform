@@ -16,7 +16,10 @@ namespace framedag_core {
 struct DagNodeSpec {
     std::string id;
     std::string type;
+    std::string version;
     nlohmann::json config = nlohmann::json::object();
+    // Typed-graph (schema 2.0) unconnected input literal values keyed by port.
+    nlohmann::json inputs = nlohmann::json::object();
 };
 
 struct DagEdgeSpec {

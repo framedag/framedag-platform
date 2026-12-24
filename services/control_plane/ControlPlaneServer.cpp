@@ -241,16 +241,34 @@ std::string buildCorsOrigin(const ControlPlaneConfig& cfg, const std::string& or
     return {};
 }
 
+nlohmann::json operatorPortToJson(const framedag::common::OperatorPort& p) {
+    nlohmann::json out = {{"name", p.name()}, {"type", p.type()}};
+    if (!p.label().empty()) out["label"] = p.label();
+    out["required"] = p.required();
+    out["literal"] = p.literal();
+    if (p.variadic()) out["variadic"] = true;
+    if (!p.default_json().empty()) {
+        out["defaultValue"] = parseJsonSafe(p.default_json(), nullptr);
+    }
+    if (!p.value_schema_json().empty()) {
+        out["valueSchema"] = parseJsonSafe(p.value_schema_json(), nlohmann::json::object());
+    }
+    if (!p.ui_json().empty()) {
+        out["ui"] = parseJsonSafe(p.ui_json(), nlohmann::json::object());
+    }
+    return out;
+}
+
 nlohmann::json operatorProtoToJson(const framedag::common::OperatorDescriptor& op) {
     nlohmann::json ins = nlohmann::json::array();
     for (const auto& p : op.input_ports()) {
-        ins.push_back({{"name", p.name()}, {"type", p.type()}});
+        ins.push_back(operatorPortToJson(p));
     }
     nlohmann::json outs = nlohmann::json::array();
     for (const auto& p : op.output_ports()) {
-        outs.push_back({{"name", p.name()}, {"type", p.type()}});
+        outs.push_back(operatorPortToJson(p));
     }
-    return {
+    nlohmann::json out = {
         {"typeId", op.type_id()},
         {"displayName", op.display_name()},
         {"category", op.category()},
@@ -259,7 +277,11 @@ nlohmann::json operatorProtoToJson(const framedag::common::OperatorDescriptor& o
         {"configJsonSchema", parseJsonSafe(op.config_json_schema(), nlohmann::json::object())},
         {"inputPorts", std::move(ins)},
         {"outputPorts", std::move(outs)},
+        {"nodeVersion", op.node_version()},
+        {"spatialEffect", op.spatial_effect()},
+        {"nodeKind", op.node_kind().empty() ? "legacy" : op.node_kind()},
     };
+    return out;
 }
 
 nlohmann::json protoEventToPublicJson(const framedag::common::FrameDAGEvent& e)
@@ -2777,6 +2799,15 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
             }
             nlohmann::json nodesArr = nlohmann::json::array();
             for (const auto& n : drep.nodes()) {
+                nlohmann::json portsArr = nlohmann::json::array();
+                for (const auto& p : n.ports()) {
+                    portsArr.push_back({
+                        {"port", p.port()},
+                        {"type", p.type()},
+                        {"previewJpegBase64", framedag_auth::base64Encode(p.preview_jpeg())},
+                        {"summary", parseJsonSafe(p.summary_json(), nlohmann::json::object())},
+                    });
+                }
                 nodesArr.push_back({
                     {"nodeId", n.node_id()},
                     {"nodeType", n.node_type()},
@@ -2784,6 +2815,7 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                     {"previewJpegBase64", framedag_auth::base64Encode(n.preview_jpeg())},
                     {"annotations",
                      parseJsonSafe(n.annotations_json(), nlohmann::json::object())},
+                    {"ports", std::move(portsArr)},
                     {"error", n.error()},
                 });
             }

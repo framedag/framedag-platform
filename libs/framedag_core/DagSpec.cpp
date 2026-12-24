@@ -142,7 +142,8 @@ bool DagSpec::parseAndValidate(const json& j, DagSpec& outSpec, std::string& err
         }
         DagNodeSpec node;
         if (!readString(nj, "id", node.id, errorOut, true) ||
-            !readString(nj, "type", node.type, errorOut, true)) {
+            !readString(nj, "type", node.type, errorOut, true) ||
+            !readString(nj, "version", node.version, errorOut)) {
             return false;
         }
         if (node.id.empty() || node.type.empty()) {
@@ -159,6 +160,13 @@ bool DagSpec::parseAndValidate(const json& j, DagSpec& outSpec, std::string& err
                 return false;
             }
             node.config = nj["config"];
+        }
+        if (nj.contains("inputs") && !nj["inputs"].is_null()) {
+            if (!nj["inputs"].is_object()) {
+                errorOut = "Node '" + node.id + "' inputs must be an object";
+                return false;
+            }
+            node.inputs = nj["inputs"];
         }
         nodeIndex[node.id] = spec.nodes.size();
         spec.nodes.push_back(std::move(node));

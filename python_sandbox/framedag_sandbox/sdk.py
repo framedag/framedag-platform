@@ -31,6 +31,26 @@ class FrameView:
 OperatorFn = Callable[[FrameView, Dict[str, Any]], Dict[str, Any]]
 _REGISTRY: Dict[str, OperatorFn] = {}
 
+# Reserved annotations key consumed by the host: custom Python operators may
+# return an image by using with_image(annotations, np_array, "BGR8").
+OUTPUT_IMAGE_KEY = "__framedag_output_image__"
+
+
+def with_image(
+    annotations: Optional[Dict[str, Any]],
+    image: np.ndarray,
+    format: str = "BGR8",
+) -> Dict[str, Any]:
+    """Attach a processed image to an operator's annotations return value.
+
+    The host copies ``image`` into the shared-memory output slot and strips
+    this reserved key before persisting annotations. Supported formats are
+    BGR8, RGB8 and GRAY8 (uint8 arrays with HxW or HxWx3 shape).
+    """
+    out = dict(annotations) if isinstance(annotations, dict) else {}
+    out[OUTPUT_IMAGE_KEY] = {"data": image, "format": str(format).upper()}
+    return out
+
 
 def operator(name: str) -> Callable[[OperatorFn], OperatorFn]:
     def decorator(fn: OperatorFn) -> OperatorFn:

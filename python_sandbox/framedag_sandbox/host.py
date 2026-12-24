@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import json
 import mmap
 import os
@@ -10,11 +11,47 @@ import socket
 import struct
 import sys
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from framedag_sandbox.sdk import FrameView, InputView, get_operator, list_operators
+from framedag_sandbox.sdk import (
+    OUTPUT_IMAGE_KEY,
+    FrameView,
+    InputView,
+    get_operator,
+    list_operators,
+)
+
+
+def _load_custom_operators(operator_dir: str) -> List[str]:
+    """Load user custom operator .py files from operator_dir.
+
+    Each file is executed as an isolated module; operators register themselves
+    through the @operator decorator from framedag_sandbox.sdk.
+    """
+    loaded: List[str] = []
+    if not operator_dir:
+        return loaded
+    if not os.path.isdir(operator_dir):
+        raise RuntimeError(f"operator_dir does not exist: {operator_dir}")
+    for name in sorted(os.listdir(operator_dir)):
+        if not name.endswith(".py") or name.startswith("_"):
+            continue
+        path = os.path.join(operator_dir, name)
+        if not os.path.isfile(path):
+            continue
+        mod_name = "framedag_custom_" + str(abs(hash(path)))
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load custom operator file: {path}")
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"failed to load custom operator {name}: {exc}") from exc
+        loaded.append(name)
+    return loaded
 
 
 def _load_builtin_operators() -> None:
@@ -62,12 +99,13 @@ def main() -> int:
 
     shm_path = "/dev/shm/" + args.shm.lstrip("/")
     fd = os.open(shm_path, os.O_RDWR)
-    shm_map = mmap.mmap(fd, args.shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
+    shm_map = mmap.mmap(fd, args.shm_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.connect(args.socket)
 
     active_cfg: Dict[str, Any] = {}
+    loaded_custom_dirs: Dict[str, List[str]] = {}
     try:
         while True:
             try:
@@ -82,11 +120,24 @@ def main() -> int:
 
             if cmd == "configure":
                 op_name = req.get("operator", "")
+                cfg = req.get("config", {})
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                op_dir = str(cfg.get("operator_dir", "") or "")
+                if op_dir:
+                    try:
+                        if op_dir not in loaded_custom_dirs:
+                            loaded_custom_dirs[op_dir] = _load_custom_operators(op_dir)
+                    except Exception as exc:  # noqa: BLE001
+                        _send_json(sock, {"ok": False, "error": str(exc)})
+                        continue
                 if get_operator(op_name) is None:
                     _send_json(sock, {"ok": False, "error": f"Unknown python operator: {op_name}"})
                     continue
-                active_cfg[op_name] = req.get("config", {})
-                _send_json(sock, {"ok": True})
+                active_cfg[op_name] = cfg
+                _send_json(sock, {"ok": True, "loaded_custom_files": sorted(
+                    {f for files in loaded_custom_dirs.values() for f in files}
+                )})
                 continue
 
             if cmd == "process":
@@ -159,8 +210,59 @@ def main() -> int:
                     )
                 try:
                     out_ann = op_fn(fv, active_cfg.get(op_name, {}))
+                    if out_ann is None:
+                        out_ann = {}
+                    if not isinstance(out_ann, dict):
+                        raise TypeError("operator must return an annotations dict")
+                    out_ann = dict(out_ann)
+                    output_image = None
+                    image_payload = out_ann.pop(OUTPUT_IMAGE_KEY, None)
+                    if image_payload is not None:
+                        if not isinstance(image_payload, dict):
+                            raise TypeError("with_image payload must be a dict")
+                        arr = np.asarray(image_payload.get("data"))
+                        fmt = str(image_payload.get("format", "BGR8")).upper()
+                        if fmt not in ("BGR8", "RGB8", "GRAY8"):
+                            raise ValueError(f"unsupported output image format: {fmt}")
+                        if arr.dtype != np.uint8:
+                            raise TypeError("output image must be uint8")
+                        if fmt == "GRAY8":
+                            if arr.ndim != 2:
+                                raise ValueError("GRAY8 output image must be HxW")
+                            h, w = int(arr.shape[0]), int(arr.shape[1])
+                            ch = 1
+                        else:
+                            if arr.ndim != 3 or int(arr.shape[2]) != 3:
+                                raise ValueError(f"{fmt} output image must be HxWx3")
+                            h, w, ch = int(arr.shape[0]), int(arr.shape[1]), 3
+                        if h <= 0 or w <= 0:
+                            raise ValueError("output image has invalid dimensions")
+                        out_offset = int(req.get("output_offset", -1))
+                        out_capacity = int(req.get("output_capacity", 0))
+                        if out_offset < 0 or out_capacity <= 0:
+                            raise RuntimeError("sandbox output slot is not configured")
+                        contiguous = np.ascontiguousarray(arr)
+                        raw = contiguous.tobytes()
+                        if len(raw) > out_capacity:
+                            raise ValueError(
+                                f"output image exceeds slot capacity ({len(raw)} > {out_capacity})"
+                            )
+                        if out_offset + len(raw) > len(shm_map):
+                            raise RuntimeError("output image exceeds shared memory bounds")
+                        shm_map[out_offset:out_offset + len(raw)] = raw
+                        output_image = {
+                            "offset": out_offset,
+                            "width": w,
+                            "height": h,
+                            "channels": ch,
+                            "format": fmt,
+                            "data_size": len(raw),
+                        }
                     elapsed_us = int((time.perf_counter() - t0) * 1_000_000)
-                    _send_json(sock, {"ok": True, "annotations": out_ann, "timing_us": elapsed_us})
+                    resp = {"ok": True, "annotations": out_ann, "timing_us": elapsed_us}
+                    if output_image is not None:
+                        resp["output_image"] = output_image
+                    _send_json(sock, resp)
                 except Exception as exc:
                     _send_json(sock, {"ok": False, "error": str(exc)})
                 continue

@@ -21,6 +21,7 @@
 #include "DagSpec.h"
 #include "FramePacket.h"
 #include "PluginLoader.h"
+#include "TypedGraph.h"
 #include "stream/MotionDetector.h"
 #include "stream/StreamHub.h"
 #include "stream/StreamTypes.h"
@@ -171,6 +172,9 @@ private:
     void executePacket(framedag_core::FramePacket& pkt,
                        std::vector<framedag::common::NodeDebugOutput>* debugOut,
                        std::vector<framedag::common::FrameDAGEvent>* eventsOut);
+    void executeTypedPacket(framedag_core::FramePacket& pkt,
+                            std::vector<framedag::common::NodeDebugOutput>* debugOut,
+                            std::vector<framedag::common::FrameDAGEvent>* eventsOut);
 
     std::string m_deploymentId;
     std::string m_pipelineId;
@@ -199,6 +203,8 @@ private:
     void flushPreRollToQueue();
 
     framedag_core::DagSpec m_spec;
+    std::unique_ptr<typed_graph::GraphRuntime> m_typedGraph;
+    std::string m_lastTypedError;
     std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_nodes;
     std::string m_sourceType = "source.test_pattern";
     nlohmann::json m_sourceConfig = nlohmann::json::object();

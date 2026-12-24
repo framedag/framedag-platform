@@ -72,6 +72,8 @@ void releaseOutput(FrameDAGFrameContext* ctx)
     if (!ctx) return;
     delete[] ctx->out_annotations_json;
     ctx->out_annotations_json = nullptr;
+    delete[] ctx->out_image_data;
+    ctx->out_image_data = nullptr;
 }
 
 int clampTimeoutMs(int ms)
@@ -371,7 +373,8 @@ struct PythonProxyState {
             return false;
         }
 
-        const size_t shmSize = kMaxFrameSlotBytes * maxInputs;
+        // Input slots [0..maxInputs) plus one writable output image slot.
+        const size_t shmSize = kMaxFrameSlotBytes * (maxInputs + 1);
         shmFd = -1;
         for (int attempt = 0; attempt < 8 && shmFd < 0; ++attempt) {
             const uint64_t seq = g_instanceSeq.fetch_add(1);
@@ -792,6 +795,9 @@ int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
             inputsJson.push_back(std::move(item));
         }
         req["inputs"] = std::move(inputsJson);
+        const size_t outputOffset = st->maxInputs * kMaxFrameSlotBytes;
+        req["output_offset"] = outputOffset;
+        req["output_capacity"] = kMaxFrameSlotBytes;
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             std::string startErr;
@@ -869,6 +875,47 @@ int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
                     {"task", "python_operator"},
                 });
                 ctx->out_annotations_json = dupCString(outAnn.dump());
+                if (resp.contains("output_image") && resp["output_image"].is_object()) {
+                    const auto& oi = resp["output_image"];
+                    auto readIntField = [&](const char* key, int64_t& val) -> bool {
+                        auto it = oi.find(key);
+                        if (it == oi.end() || (!it->is_number_integer() &&
+                                               !it->is_number_unsigned())) {
+                            return false;
+                        }
+                        val = it->get<int64_t>();
+                        return true;
+                    };
+                    int64_t off = -1, w = 0, h = 0, ch = 0, dataSize = 0;
+                    const std::string fmt = safeString(oi, "format", "BGR8");
+                    const bool okFields = readIntField("offset", off) &&
+                                          readIntField("width", w) &&
+                                          readIntField("height", h) &&
+                                          readIntField("channels", ch) &&
+                                          readIntField("data_size", dataSize);
+                    FrameDAGPixelFormat outFmt = FRAMEDAG_PIX_BGR8;
+                    if (fmt == "RGB8") outFmt = FRAMEDAG_PIX_RGB8;
+                    else if (fmt == "GRAY8") outFmt = FRAMEDAG_PIX_GRAY8;
+                    const int expectedCh = (outFmt == FRAMEDAG_PIX_GRAY8) ? 1 : 3;
+                    const bool valid = okFields && off == static_cast<int64_t>(outputOffset) &&
+                                       w > 0 && w <= 16384 && h > 0 && h <= 16384 &&
+                                       ch == expectedCh && dataSize == w * h * ch &&
+                                       dataSize > 0 &&
+                                       static_cast<size_t>(off + dataSize) <= st->mappedSize;
+                    if (!valid) {
+                        copyErr(err, errLen,
+                                "Python sandbox returned invalid output_image metadata");
+                        return -1;
+                    }
+                    auto* outBuf = new uint8_t[static_cast<size_t>(dataSize)];
+                    std::memcpy(outBuf, st->shmPtr + off, static_cast<size_t>(dataSize));
+                    ctx->out_image_data = outBuf;
+                    ctx->out_width = static_cast<int32_t>(w);
+                    ctx->out_height = static_cast<int32_t>(h);
+                    ctx->out_channels = static_cast<int32_t>(ch);
+                    ctx->out_stride = static_cast<int32_t>(w * ch);
+                    ctx->out_format = outFmt;
+                }
                 ctx->release_output = releaseOutput;
                 return 0;
             }
@@ -917,7 +964,18 @@ static constexpr char kPySchema[] = R"JSON({
     "num_frames": { "type": "integer", "title": "VGGT 多帧窗口", "default": 2, "minimum": 1, "maximum": 16 },
     "output_dir": { "type": "string", "title": "3D 结果输出目录", "default": "" },
     "device": { "type": "string", "title": "推理设备", "enum": ["auto", "cpu", "cuda", "gpu"], "default": "auto" },
-    "max_inputs": { "type": "integer", "title": "最大多输入数量 (SHM slots)", "default": 4, "minimum": 1, "maximum": 16 }
+    "max_inputs": { "type": "integer", "title": "最大多输入数量 (SHM slots)", "default": 4, "minimum": 1, "maximum": 16 },
+    "operator_dir": { "type": "string", "title": "自定义算子目录", "default": "" }
+  }
+})JSON";
+
+static constexpr char kPyCustomSchema[] = R"JSON({
+  "type": "object",
+  "properties": {
+    "operator": { "type": "string", "title": "Python 自定义算子名", "default": "custom_example_py" },
+    "operator_dir": { "type": "string", "title": "自定义算子目录", "default": "" },
+    "timeout_ms": { "type": "integer", "title": "超时熔断(ms)", "default": 1500, "minimum": 50, "maximum": 300000 },
+    "sandbox_dir": { "type": "string", "title": "沙箱目录（可选）", "default": "" }
   }
 })JSON";
 
@@ -930,6 +988,18 @@ static const FrameDAGOperatorDescriptorV1 kOperators[] = {
         "python",
         "独立进程 Python 算子沙箱（UDS 控制 + POSIX /dev/shm 零拷贝，支持 SAM/VGGT 等基础模型算子与崩溃自恢复）",
         kPySchema,
+        kFrameIn, 1,
+        kFrameOut, 1,
+        pyCreate, pyConfigure, pyConfigure, pyProcess, pyDestroy,
+    },
+    {
+        FRAMEDAG_OPERATOR_ABI_VERSION,
+        "python.custom_op",
+        "自定义 Python 算法节点",
+        "image.custom",
+        "python",
+        "从 operator_dir 动态加载用户 Python 算子；算子可通过 with_image 输出处理后的 BGR8/RGB8/GRAY8 图像，适合用户自定义图像算法节点",
+        kPyCustomSchema,
         kFrameIn, 1,
         kFrameOut, 1,
         pyCreate, pyConfigure, pyConfigure, pyProcess, pyDestroy,

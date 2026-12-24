@@ -71,9 +71,10 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
-包含 11 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据与 SAM/VGGT 基础模型算子）：
+包含 12 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据、基础模型算子与类型化图像节点图）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）、Event v1 派生/来源归因/`event_policy` 开关与 `BenchmarkModel`
+- `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、旧插件混排与 per-port 调试输出
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
 - `stream_hub_and_ffmpeg`：FFmpeg 探测、`StreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
 - `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
@@ -100,6 +101,27 @@ Python 沙箱在 NumPy 算子之外提供基础模型适配：
 - `sam_segment_py`：ONNX Runtime 运行 SlimSAM/SAM 编码器 + 提示/掩码解码器，支持点/框提示及从检测框自动生成提示，输出 `annotations.segmentations`（bbox、面积、RLE 与可选 PNG 掩码）。
 - `vggt_reconstruct_py`：缓冲多帧后运行 VGGT-1B，输出 `annotations.reconstruction`（相机外参/内参、深度统计、PLY/GLB 点云与镜头位姿 JSON）；支持多流多视角输入。
 - 模型与运行环境可从 ModelScope / HuggingFace 镜像下载，详细配置、安装步骤和许可证说明见 [`docs/FOUNDATION_MODELS.md`](docs/FOUNDATION_MODELS.md)。
+
+## 图像处理节点与自定义算法节点
+
+DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `Mask` / 标量 / `Color` /
+`Transform2D` 等类型化 socket 连接，参数也是可连接的 socket（未连接时填写内联字面值）。
+
+- **内置图像节点**：曝光补偿（线性光 EV）、灰度（Rec.601/709）、颜色通道提取、像素格式转换、
+  缩放（stretch/fit/fill）、旋转（扩展画布）、裁剪、翻转、矩形/椭圆/多边形/阈值遮罩、
+  遮罩反转/合并/羽化/应用/合成、高斯模糊、阈值二值化、参数节点（数值/数学/比较/条件选择）
+  与图像尺寸查询。
+- **几何与标注一致性**：缩放/旋转/裁剪/翻转会同步变换检测框、分割/OCR bbox、区域/关键点
+  坐标；可选的 Mask 输入会随同一变换重采样，空间不一致时明确报错。
+- **按需求值**：以 sink 为根拉取上游，扇出共享不可变输出，未连接分支不执行；支持字面值
+  热更新和单帧 per-port 预览调试。
+- **自定义算法节点**：`python.custom_op` 从 `operator_dir` 动态加载用户 `@operator` Python
+  文件，支持用 `with_image` 输出 BGR8/RGB8/GRAY8 图像并通过 annotations 返回结构化结果；
+  示例见 `python_sandbox/custom_operators/custom_example_py.py`。旧 C++ 推理/CV 插件无需修改
+  即可与图像节点混排。
+- **Studio 节点编辑器**：多端口类型化节点、按类型着色/形状的句柄、节点内联参数控件、类型
+  连线校验、分类搜索节点库、节点位置持久化以及调试端口切换。
+- 详细格式、节点清单与示例见 [`docs/IMAGE_NODE_GRAPH.md`](docs/IMAGE_NODE_GRAPH.md)。
 
 ## 多流与多输入编排
 

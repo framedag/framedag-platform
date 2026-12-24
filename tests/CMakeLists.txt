@@ -84,6 +84,18 @@ framedag_add_test(test_engine_and_ort test_engine_and_ort.cpp engine_and_ort
     FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
 
+framedag_add_test(test_image_graph test_image_graph.cpp image_graph
+  TIMEOUT 180
+  LABELS integration
+  LIBRARIES
+    framedag_engine_lib
+    PkgConfig::GRPC
+  DEFINITIONS
+    FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+    FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
+    FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
+)
+
 framedag_add_test(test_python_sandbox test_python_sandbox.cpp python_shm_sandbox
   TIMEOUT 180
   LABELS integration

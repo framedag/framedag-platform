@@ -11,18 +11,28 @@ message StatusReply {
 
 message OperatorPort {
   string name = 1;
-  string type = 2; // "frame", "detections", "events", "any"
+  string type = 2; // Frame | Mask | Float | Int | Bool | String | Enum | Color | Transform2D
+  string label = 3;
+  bool required = 4;
+  string default_json = 5;
+  string value_schema_json = 6;
+  string ui_json = 7;
+  bool literal = 8; // accepts a literal value when unconnected
+  bool variadic = 9;
 }
 
 message OperatorDescriptor {
   string type_id = 1;
   string display_name = 2;
-  string category = 3; // source | preprocess | cv_classic | ai_infer | postprocess | logic | sink
+  string category = 3; // source | image.* | value | cv_classic | ai_infer | logic | sink
   string runtime = 4;  // cpp | python
   string description = 5;
   string config_json_schema = 6;
   repeated OperatorPort input_ports = 7;
   repeated OperatorPort output_ports = 8;
+  string node_version = 9;
+  string spatial_effect = 10; // none | transform | opaque
+  string node_kind = 11;      // typed | legacy
 }
 
 message Detection {
@@ -46,6 +56,13 @@ message Measurement {
   double max_tol = 6;
 }
 
+message NodeDebugPortOutput {
+  string port = 1;
+  string type = 2;
+  bytes preview_jpeg = 3;
+  string summary_json = 4;
+}
+
 message NodeDebugOutput {
   string node_id = 1;
   string node_type = 2;
@@ -53,6 +70,7 @@ message NodeDebugOutput {
   bytes preview_jpeg = 4;
   string annotations_json = 5;
   string error = 6;
+  repeated NodeDebugPortOutput ports = 7;
 }
 
 message EventArtifact {

@@ -44,6 +44,21 @@ export interface AuditLogEntry {
 export interface OperatorPort {
   name: string
   type: string
+  label?: string
+  required?: boolean
+  literal?: boolean
+  variadic?: boolean
+  defaultValue?: unknown
+  valueSchema?: {
+    minimum?: number
+    maximum?: number
+    enum?: string[]
+  }
+  ui?: {
+    widget?: string
+    step?: number
+    unit?: string
+  }
 }
 
 export interface OperatorDescriptor {
@@ -69,12 +84,17 @@ export interface OperatorDescriptor {
   }
   inputPorts: OperatorPort[]
   outputPorts: OperatorPort[]
+  nodeVersion?: string
+  spatialEffect?: string
+  nodeKind?: 'typed' | 'legacy'
 }
 
 export interface DagNodeSpec {
   id: string
   type: string
-  config: Record<string, unknown>
+  version?: string
+  config?: Record<string, unknown>
+  inputs?: Record<string, unknown>
 }
 
 export interface DagEdgeSpec {
@@ -92,6 +112,9 @@ export interface DagSpec {
   queue_capacity?: number
   nodes: DagNodeSpec[]
   edges: DagEdgeSpec[]
+  ui?: {
+    positions?: Record<string, { x: number; y: number }>
+  }
 }
 
 export interface PipelineInfo {
@@ -217,12 +240,20 @@ export interface FrameAnnotations {
   inference_runs?: Array<Record<string, unknown>>
 }
 
+export interface NodeDebugPortOutput {
+  port: string
+  type: string
+  previewJpegBase64: string
+  summary: Record<string, unknown>
+}
+
 export interface NodeDebugOutput {
   nodeId: string
   nodeType: string
   durationUs: number
   previewJpegBase64: string
   annotations: FrameAnnotations
+  ports?: NodeDebugPortOutput[]
   error: string
 }
 

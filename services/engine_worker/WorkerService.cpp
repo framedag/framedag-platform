@@ -19,6 +19,7 @@
 
 #include "OrtBackend.h"
 
+#include "TypedGraph.h"
 #include "device/DeviceScannerHub.h"
 #include "device/IsapiClient.h"
 #include "device/OnvifClient.h"
@@ -59,7 +60,8 @@ void addBuiltInPseudoOperators(
         })JSON");
         auto* p = op->add_output_ports();
         p->set_name("frame");
-        p->set_type("frame");
+        p->set_type("Frame");
+        p->set_label("图像帧");
     }
     {
         auto* op = out->Add();
@@ -77,7 +79,8 @@ void addBuiltInPseudoOperators(
         })JSON");
         auto* p = op->add_output_ports();
         p->set_name("frame");
-        p->set_type("frame");
+        p->set_type("Frame");
+        p->set_label("图像帧");
     }
     {
         auto* op = out->Add();
@@ -105,7 +108,8 @@ void addBuiltInPseudoOperators(
         })JSON");
         auto* p = op->add_output_ports();
         p->set_name("frame");
-        p->set_type("frame");
+        p->set_type("Frame");
+        p->set_label("图像帧");
     }
     {
         auto* op = out->Add();
@@ -122,7 +126,9 @@ void addBuiltInPseudoOperators(
         })JSON");
         auto* p = op->add_input_ports();
         p->set_name("frame");
-        p->set_type("frame");
+        p->set_type("Frame");
+        p->set_label("图像帧");
+        p->set_required(true);
     }
 }
 
@@ -242,6 +248,34 @@ void WorkerService::fillOperators(
     google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out) const
 {
     addBuiltInPseudoOperators(out);
+    for (const auto& d : framedag_engine::typed_graph::builtInDescriptors()) {
+        auto* op = out->Add();
+        op->set_type_id(d.typeId);
+        op->set_display_name(d.displayName);
+        op->set_category(d.category);
+        op->set_runtime(d.runtime);
+        op->set_description(d.description);
+        op->set_config_json_schema("{}");
+        op->set_node_version(d.version);
+        op->set_spatial_effect(d.spatialEffect);
+        op->set_node_kind("typed");
+        auto addPort = [](google::protobuf::RepeatedPtrField<framedag::common::OperatorPort>* ports,
+                          const framedag_engine::typed_graph::PortSpec& spec) {
+            auto* p = ports->Add();
+            p->set_name(spec.name);
+            p->set_type(framedag_engine::typed_graph::typeName(spec.type));
+            p->set_label(spec.label);
+            p->set_required(spec.required);
+            if (!spec.defaultValue.is_null()) p->set_default_json(spec.defaultValue.dump());
+            if (!spec.valueSchema.is_null() && !spec.valueSchema.empty()) {
+                p->set_value_schema_json(spec.valueSchema.dump());
+            }
+            if (!spec.ui.is_null() && !spec.ui.empty()) p->set_ui_json(spec.ui.dump());
+            p->set_literal(spec.literal);
+        };
+        for (const auto& p : d.inputs) addPort(op->mutable_input_ports(), p);
+        for (const auto& p : d.outputs) addPort(op->mutable_output_ports(), p);
+    }
     for (const auto& lo : m_plugins.listOperators()) {
         const auto* d = lo.descriptor;
         auto* op = out->Add();
@@ -251,15 +285,28 @@ void WorkerService::fillOperators(
         op->set_runtime(d->runtime ? d->runtime : "cpp");
         op->set_description(d->description ? d->description : "");
         op->set_config_json_schema(d->config_json_schema ? d->config_json_schema : "{}");
+        op->set_node_version("1.0.0");
+        op->set_spatial_effect("opaque");
+        op->set_node_kind("legacy");
+        auto mapType = [](const char* t) -> std::string {
+            if (!t || std::string_view(t) == "frame" || std::string_view(t) == "any") {
+                return "Frame";
+            }
+            return std::string(t);
+        };
         for (size_t i = 0; i < d->input_port_count; ++i) {
             auto* p = op->add_input_ports();
-            p->set_name(d->input_ports[i].name);
-            p->set_type(d->input_ports[i].type);
+            p->set_name(d->input_ports[i].name ? d->input_ports[i].name : "frame");
+            p->set_type(mapType(d->input_ports[i].type));
+            p->set_label("图像帧");
+            p->set_required(true);
+            p->set_literal(false);
         }
         for (size_t i = 0; i < d->output_port_count; ++i) {
             auto* p = op->add_output_ports();
-            p->set_name(d->output_ports[i].name);
-            p->set_type(d->output_ports[i].type);
+            p->set_name(d->output_ports[i].name ? d->output_ports[i].name : "frame");
+            p->set_type(mapType(d->output_ports[i].type));
+            p->set_label("图像帧");
         }
     }
 }
