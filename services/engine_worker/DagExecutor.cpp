@@ -1051,6 +1051,22 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
                         "point_cloud", pc["path"].get<std::string>(), "application/x-ply",
                         {{"sampled_points", pc.value("sampled_points", 0)}}));
                 }
+                if (pc.contains("glb_path") && pc["glb_path"].is_string() &&
+                    !pc["glb_path"].get<std::string>().empty()) {
+                    env.artifacts.push_back(makeFileArtifact(
+                        "glb", pc["glb_path"].get<std::string>(), "model/gltf-binary",
+                        {{"sampled_points", pc.value("sampled_points", 0)}}));
+                }
+                if (recon.contains("camera_poses") && recon["camera_poses"].is_object()) {
+                    const auto& cam = recon["camera_poses"];
+                    if (cam.contains("path") && cam["path"].is_string() &&
+                        !cam["path"].get<std::string>().empty()) {
+                        env.artifacts.push_back(makeFileArtifact(
+                            "camera_poses", cam["path"].get<std::string>(),
+                            "application/json",
+                            {{"frame_count", cam.value("frame_count", 0)}}));
+                    }
+                }
                 env.payload = {
                     {"reconstruction", recon},
                 };

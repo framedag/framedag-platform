@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   Box,
   CalendarClock,
+  Cuboid,
   GitBranch,
   HardDrive,
   LayoutDashboard,
@@ -25,6 +26,7 @@ import { LoginPage } from '@/pages/LoginPage'
 import { ModelsPage } from '@/pages/ModelsPage'
 import { PipelineStudioPage } from '@/pages/PipelineStudioPage'
 import { PoliciesPage } from '@/pages/PoliciesPage'
+import { ReconstructionPage } from '@/pages/ReconstructionPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { StreamsPage } from '@/pages/StreamsPage'
 
@@ -35,6 +37,7 @@ const NAV_ITEMS = [
   { id: 'policies', label: '生效策略', icon: CalendarClock },
   { id: 'studio', label: '流程编排', icon: GitBranch },
   { id: 'monitor', label: '实时监控', icon: Video },
+  { id: 'reconstruction', label: '三维重建', icon: Cuboid },
   { id: 'models', label: '模型库', icon: Box },
   { id: 'events', label: '告警与难例', icon: TriangleAlert },
   { id: 'settings', label: '系统设置', icon: Settings },
@@ -44,6 +47,7 @@ export function App() {
   const { user, loading, logout } = useAuth()
   const [tab, setTab] = useState('overview')
   const [monitorDepId, setMonitorDepId] = useState<string | undefined>(undefined)
+  const [reconstructionEventId, setReconstructionEventId] = useState<string | undefined>(undefined)
   const [streamsFilterDeviceId, setStreamsFilterDeviceId] = useState<string | undefined>(undefined)
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
 
@@ -78,6 +82,11 @@ export function App() {
     setTab('streams')
   }
 
+  const openReconstruction = (eventId: string) => {
+    setReconstructionEventId(eventId)
+    setTab('reconstruction')
+  }
+
   return (
     <div className="min-h-screen flex bg-background text-foreground">
       <aside className="w-56 shrink-0 border-r bg-card flex flex-col">
@@ -99,6 +108,7 @@ export function App() {
                 type="button"
                 onClick={() => {
                   if (item.id === 'streams') setStreamsFilterDeviceId(undefined)
+                  if (item.id === 'reconstruction') setReconstructionEventId(undefined)
                   setTab(item.id)
                 }}
                 className={`w-full flex items-center gap-2.5 rounded-md px-3 py-2 text-sm transition-colors ${
@@ -155,8 +165,11 @@ export function App() {
           {tab === 'policies' && <PoliciesPage />}
           {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}
           {tab === 'monitor' && <LiveMonitorPage initialDeploymentId={monitorDepId} />}
+          {tab === 'reconstruction' && (
+            <ReconstructionPage initialEventId={reconstructionEventId} />
+          )}
           {tab === 'models' && <ModelsPage />}
-          {tab === 'events' && <EventsAndDataPage />}
+          {tab === 'events' && <EventsAndDataPage onOpen3D={openReconstruction} />}
           {tab === 'settings' && <SettingsPage />}
         </div>
       </main>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, Download, Flag, Gauge, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
+import { Check, Cuboid, Download, Flag, Gauge, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -102,7 +102,11 @@ function StatBars({
   )
 }
 
-export function EventsAndDataPage() {
+interface EventsAndDataPageProps {
+  onOpen3D?: (eventId: string) => void
+}
+
+export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
   const [events, setEvents] = useState<FrameDAGEventInfo[]>([])
   const [totalEvents, setTotalEvents] = useState(0)
   const [hardExamples, setHardExamples] = useState<HardExampleInfo[]>([])
@@ -377,6 +381,20 @@ export function EventsAndDataPage() {
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="flex flex-wrap gap-1.5 pt-0">
+                    {onOpen3D &&
+                      (ev.eventType === 'inference.reconstruction' ||
+                        ev.artifacts?.some((a) =>
+                          ['glb', 'mesh', 'point_cloud'].includes(a.kind),
+                        )) && (
+                        <Button
+                          size="sm"
+                          className="h-7 text-xs"
+                          onClick={() => onOpen3D(ev.id)}
+                        >
+                          <Cuboid className="h-3 w-3 mr-1" />
+                          3D 查看
+                        </Button>
+                      )}
                     <Button
                       size="sm"
                       variant={ev.feedback === 'confirm' ? 'default' : 'outline'}

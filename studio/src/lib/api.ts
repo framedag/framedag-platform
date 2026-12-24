@@ -676,3 +676,38 @@ export async function deviceMaintenance(
     body: JSON.stringify({ action }),
   })
 }
+
+export async function fetchAuthedJson<T>(path: string): Promise<T> {
+  const res = await rawFetch(path)
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`
+    try {
+      const data = (await res.json()) as { error?: string; detail?: string }
+      msg = data.detail ? `${data.error ?? 'error'}: ${data.detail}` : data.error ?? msg
+    } catch {
+      // ignore parse error
+    }
+    throw new Error(msg)
+  }
+  return (await res.json()) as T
+}
+
+export function eventArtifactPath(eventId: string, kind: string): string {
+  return `/v1/events/${encodeURIComponent(eventId)}/artifacts/${encodeURIComponent(kind)}`
+}
+
+export async function downloadEventArtifact(
+  eventId: string,
+  kind: string,
+  filename?: string,
+): Promise<void> {
+  const url = await fetchAuthedBlobUrl(eventArtifactPath(eventId, kind))
+  try {
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename || `${eventId}_${kind}`
+    a.click()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}

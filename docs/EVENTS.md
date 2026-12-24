@@ -89,7 +89,7 @@ FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT
 - `detections` → `inference.detection`（推理节点）或 `algorithm.detection`（OpenCV/Python 算法节点）
 - `classifications` → `inference.classification`
 - `segmentations` → `inference.segmentation`（含 `mask` artifact）
-- `reconstruction` → `inference.reconstruction`（含 `point_cloud` PLY artifact）
+- `reconstruction` → `inference.reconstruction`（含 `point_cloud` PLY、`glb`、`camera_poses` artifacts）
 - `measurements` → `algorithm.measurement`
 - `judgement` 变化 → `quality.judgement`（仅状态变化时发出）
 - `ocr` → `inference.ocr`
@@ -185,7 +185,7 @@ emit_event(
 | `GET /v1/events/stats` | 统计分析：`total`、`confidence`（avg/min/max）、`byEventType`、`byCategory`、`bySeverity`、`byKind`、`bySource`、`byNode`、`byLabel`、`timeline`（`bucketMs` 分桶） |
 | `GET /v1/events/export` | 导出 NDJSON（默认 `format=jsonl`）或 `format=json` |
 | `GET /v1/events/:id/snapshot` | 获取事件快照 JPEG |
-| `GET /v1/events/:id/artifacts/:kind` | 获取事件 artifact（如 `mask`、`point_cloud`），仅允许数据目录、`/tmp/framedag_*` 或 `FRAMEDAG_ARTIFACT_ROOTS` 下的文件 |
+| `GET /v1/events/:id/artifacts/:kind` | 获取事件 artifact（如 `mask`、`point_cloud`、`glb`、`camera_poses`），仅允许数据目录、`/tmp/framedag_*` 或 `FRAMEDAG_ARTIFACT_ROOTS` 下的文件 |
 | `POST /v1/events/:id/feedback` | 确认/误报/加入难例 |
 
 查询响应示例：
@@ -276,4 +276,5 @@ CTest 中包含真实链路验证：
   SQLite 持久化、过滤分页查询、统计聚合、NDJSON 导出、快照/Artifact 下载、
   WebSocket 实时流、Webhook 签名投递与订阅 CRUD。
 - `foundation_models`：验证 SAM 输出 `inference.segmentation`（含 mask artifact）、
-  VGGT 输出 `inference.reconstruction`（含 PLY artifact）事件。
+  VGGT 输出 `inference.reconstruction`（含 PLY / GLB / camera_poses artifacts）事件；
+  Studio「三维重建」页面可直接在浏览器查看这些结果，见 [`3D_VIEWER.md`](3D_VIEWER.md)。

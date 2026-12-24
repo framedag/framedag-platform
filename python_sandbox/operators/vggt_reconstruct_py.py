@@ -14,10 +14,12 @@ them.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import struct
 import sys
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -151,7 +153,7 @@ def _load_vggt(config: Dict[str, Any]):
     return _MODEL_CACHE[cache_key]
 
 
-def _write_ply(path: str, points: np.ndarray, colors: np.ndarray) -> None:
+def _write_ply(path: str, points: np.ndarray, colors: Optional[np.ndarray]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     n = int(points.shape[0])
     with open(path, "w", encoding="utf-8") as f:
@@ -164,6 +166,111 @@ def _write_ply(path: str, points: np.ndarray, colors: np.ndarray) -> None:
             x, y, z = points[i]
             r, g, b = colors[i] if colors is not None else (128, 128, 128)
             f.write(f"{float(x):.6f} {float(y):.6f} {float(z):.6f} {int(r)} {int(g)} {int(b)}\n")
+
+
+def _write_glb(path: str, points: np.ndarray, colors: Optional[np.ndarray]) -> None:
+    """Write a self-contained glTF 2.0 binary (GLB) point-cloud scene."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    n = int(pts.shape[0])
+    if colors is not None:
+        cols = np.asarray(colors, dtype=np.float32).reshape(-1, 3)
+        if cols.shape[0] != n:
+            cols = np.full((n, 3), 168.0, dtype=np.float32)
+        cols = np.clip(cols / 255.0, 0.0, 1.0)
+    else:
+        cols = np.full((n, 3), 0.65, dtype=np.float32)
+    pts = np.ascontiguousarray(pts, dtype="<f4")
+    cols = np.ascontiguousarray(cols, dtype="<f4")
+    pos_bytes = pts.tobytes()
+    col_bytes = cols.tobytes()
+    bin_data = pos_bytes + col_bytes
+    bin_pad = (-len(bin_data)) % 4
+    if bin_pad:
+        bin_data += b"\x00" * bin_pad
+    if n > 0:
+        min_v = [float(v) for v in pts.min(axis=0)]
+        max_v = [float(v) for v in pts.max(axis=0)]
+    else:
+        min_v = [0.0, 0.0, 0.0]
+        max_v = [0.0, 0.0, 0.0]
+    gltf = {
+        "asset": {"version": "2.0", "generator": "FrameDAG VGGT"},
+        "scene": 0,
+        "scenes": [{"name": "VGGT Reconstruction", "nodes": [0]}],
+        "nodes": [{"name": "vggt_point_cloud", "mesh": 0}],
+        "meshes": [
+            {
+                "name": "point_cloud",
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "COLOR_0": 1},
+                        "mode": 0,
+                    }
+                ],
+            }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": n,
+                "type": "VEC3",
+                "min": min_v,
+                "max": max_v,
+            },
+            {"bufferView": 1, "componentType": 5126, "count": n, "type": "VEC3"},
+        ],
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": 0,
+                "byteLength": len(pos_bytes),
+                "target": 34962,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": len(pos_bytes),
+                "byteLength": len(col_bytes),
+                "target": 34962,
+            },
+        ],
+        "buffers": [{"byteLength": len(bin_data)}],
+        "extras": {"frameDAGPointCount": n},
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_pad = (-len(json_bytes)) % 4
+    if json_pad:
+        json_bytes += b" " * json_pad
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_data)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4sII", b"glTF", 2, total_len))
+        f.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        f.write(json_bytes)
+        f.write(struct.pack("<II", len(bin_data), 0x004E4942))
+        f.write(bin_data)
+
+
+def _write_cameras_json(
+    path: str,
+    frame_ids: List[int],
+    extrinsics: Any,
+    intrinsics: Any,
+    input_h: int,
+    input_w: int,
+) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    payload = {
+        "schema": "framedag.cameras.v1",
+        "coordinateSystem": "opencv-world-to-camera",
+        "frameIds": list(frame_ids),
+        "extrinsics": extrinsics,
+        "intrinsics": intrinsics,
+        "imageSize": [int(input_h), int(input_w)],
+        "convention": "pinhole",
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
 def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[str, Any]) -> Dict[str, Any]:
@@ -260,8 +367,13 @@ def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[st
         max_points = int(config.get("max_points", 12000) or 12000)
         max_points = max(100, min(max_points, 200000))
         ply_path = os.path.join(output_dir, f"vggt_recon_{frame_ids[0]}.ply")
+        glb_path = os.path.join(output_dir, f"vggt_recon_{frame_ids[0]}.glb")
+        camera_path = os.path.join(output_dir, f"vggt_cameras_{frame_ids[0]}.json")
         sampled_points = 0
         total_source_points = 0
+        sampled_xyz = None
+        sampled_rgb = None
+        glb_written = False
         if world_points is not None:
             wp = world_points.float().cpu()
             if wp.ndim != 5:
@@ -300,8 +412,27 @@ def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[st
                     colors = rgb_flat[top_idx].numpy()
                 except Exception:
                     colors = None
-                _write_ply(ply_path, pts.numpy(), colors)
+                sampled_xyz = pts.numpy()
+                sampled_rgb = colors
+                _write_ply(ply_path, sampled_xyz, sampled_rgb)
                 sampled_points = int(pts.shape[0])
+        if config.get("export_glb", True) and sampled_points > 0 and sampled_xyz is not None:
+            _write_glb(glb_path, sampled_xyz, sampled_rgb)
+            glb_written = True
+        camera_written = False
+        try:
+            if extrinsics is not None:
+                _write_cameras_json(
+                    camera_path,
+                    frame_ids,
+                    extrinsics[0].tolist(),
+                    intrinsics[0].tolist() if intrinsics is not None else None,
+                    input_h,
+                    input_w,
+                )
+                camera_written = True
+        except Exception:
+            camera_written = False
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         result = {
             "model": os.path.basename(model_path),
@@ -314,9 +445,15 @@ def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[st
             "depth_stats": depth_stats,
             "point_cloud": {
                 "path": ply_path,
+                "glb_path": glb_path if glb_written else "",
                 "sampled_points": sampled_points,
                 "total_valid_points": total_source_points,
                 "max_points": max_points,
+            },
+            "camera_poses": {
+                "path": camera_path if camera_written else "",
+                "schema": "framedag.cameras.v1",
+                "frame_count": frame_count,
             },
             "device": device,
             "dtype": dtype_name,
@@ -367,6 +504,25 @@ def vggt_reconstruct_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
                     "metadata": {"sampled_points": pc.get("sampled_points", 0)},
                 }
             )
+        if pc.get("glb_path"):
+            artifacts.append(
+                {
+                    "kind": "glb",
+                    "path": pc["glb_path"],
+                    "mimeType": "model/gltf-binary",
+                    "metadata": {"sampled_points": pc.get("sampled_points", 0)},
+                }
+            )
+        cam = recon.get("camera_poses", {}) or {}
+        if cam.get("path"):
+            artifacts.append(
+                {
+                    "kind": "camera_poses",
+                    "path": cam["path"],
+                    "mimeType": "application/json",
+                    "metadata": {"frame_count": cam.get("frame_count", 0)},
+                }
+            )
         emit_event(
             annotations,
             "inference.reconstruction",
@@ -395,6 +551,7 @@ def vggt_reconstruct_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
                 "intrinsics": recon.get("intrinsics"),
                 "depth_stats": recon.get("depth_stats", []),
                 "point_cloud": pc,
+                "camera_poses": recon.get("camera_poses", {}),
                 "device": recon.get("device", ""),
                 "dtype": recon.get("dtype", ""),
                 "elapsed_ms": recon.get("elapsed_ms", 0),

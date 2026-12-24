@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -220,7 +221,35 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
     EXPECT_TRUE(std::filesystem::exists(plyPath));
     EXPECT_GT(std::filesystem::file_size(plyPath, ec), 1000u);
 
-    // VGGT emits a canonical Event v1 reconstruction event with PLY artifact.
+    // GLB scene (same colored point cloud) and camera-poses JSON for browser viewing.
+    const std::string glbPath = pc.value("glb_path", "");
+    ASSERT_FALSE(glbPath.empty());
+    EXPECT_TRUE(std::filesystem::exists(glbPath));
+    EXPECT_GT(std::filesystem::file_size(glbPath, ec), 1000u);
+    {
+        std::ifstream ifs(glbPath, std::ios::binary);
+        char magic[4] = {};
+        ifs.read(magic, 4);
+        EXPECT_EQ(std::string(magic, 4), "glTF");
+    }
+    ASSERT_TRUE(rec.contains("camera_poses"));
+    const std::string cameraPath = rec["camera_poses"].value("path", "");
+    ASSERT_FALSE(cameraPath.empty());
+    EXPECT_TRUE(std::filesystem::exists(cameraPath));
+    {
+        std::ifstream ifs(cameraPath);
+        nlohmann::json cameras = nlohmann::json::parse(ifs, nullptr, false);
+        ASSERT_FALSE(cameras.is_discarded());
+        EXPECT_EQ(cameras.value("schema", ""), "framedag.cameras.v1");
+        ASSERT_TRUE(cameras.contains("extrinsics"));
+        ASSERT_EQ(cameras["extrinsics"].size(), 2u);
+        ASSERT_TRUE(cameras.contains("intrinsics"));
+        ASSERT_EQ(cameras["intrinsics"].size(), 2u);
+        ASSERT_TRUE(cameras.contains("frameIds"));
+        ASSERT_EQ(cameras["frameIds"].size(), 2u);
+    }
+
+    // VGGT emits a canonical Event v1 reconstruction event with PLY/GLB/camera artifacts.
     ASSERT_TRUE(finalAnn.contains("events"));
     bool sawReconEvent = false;
     for (const auto& ev : finalAnn["events"]) {
@@ -237,6 +266,20 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
         ASSERT_FALSE(ev["artifacts"].empty());
         EXPECT_EQ(ev["artifacts"][0].value("kind", ""), "point_cloud");
         EXPECT_EQ(ev["artifacts"][0].value("path", ""), plyPath);
+        bool sawGlbArtifact = false;
+        bool sawCameraArtifact = false;
+        for (const auto& art : ev["artifacts"]) {
+            if (art.value("kind", "") == "glb") {
+                sawGlbArtifact = true;
+                EXPECT_EQ(art.value("path", ""), glbPath);
+                EXPECT_EQ(art.value("mimeType", ""), "model/gltf-binary");
+            } else if (art.value("kind", "") == "camera_poses") {
+                sawCameraArtifact = true;
+                EXPECT_EQ(art.value("path", ""), cameraPath);
+            }
+        }
+        EXPECT_TRUE(sawGlbArtifact);
+        EXPECT_TRUE(sawCameraArtifact);
     }
     EXPECT_TRUE(sawReconEvent);
     op->destroy(handle);

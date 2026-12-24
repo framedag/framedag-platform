@@ -657,3 +657,56 @@ export interface Gb28181Info {
     matchedDeviceId: string
   }>
 }
+
+export interface ReconstructionDepthStat {
+  frame: number
+  min?: number | null
+  max?: number | null
+  mean?: number | null
+  confidence_mean?: number
+}
+
+export interface ReconstructionPointCloud {
+  path?: string
+  glb_path?: string
+  sampled_points?: number
+  total_valid_points?: number
+  max_points?: number
+}
+
+export interface ReconstructionPayload {
+  model?: string
+  frame_count?: number
+  frame_ids?: number[]
+  preprocess_mode?: string
+  input_size?: [number, number]
+  extrinsics?: number[][][]
+  intrinsics?: number[][][] | null
+  depth_stats?: ReconstructionDepthStat[]
+  point_cloud?: ReconstructionPointCloud
+  camera_poses?: { path?: string; schema?: string; frame_count?: number }
+  device?: string
+  dtype?: string
+  elapsed_ms?: number
+  [key: string]: unknown
+}
+
+export interface CameraPosesArtifact {
+  schema?: string
+  coordinateSystem?: string
+  frameIds?: number[]
+  extrinsics?: number[][][]
+  intrinsics?: number[][][] | null
+  imageSize?: [number, number]
+  convention?: string
+  [key: string]: unknown
+}
+
+export interface Viewer3DStats {
+  points: number
+  triangles: number
+  meshes: number
+  cameras: number
+  radius: number
+  center: [number, number, number]
+}

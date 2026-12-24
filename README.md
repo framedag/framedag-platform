@@ -34,7 +34,7 @@ framedag-platform/
 ├── services/
 │   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (StreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
 │   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
-├── studio/                     # FrameDAG Studio: Vite + React 19 + TypeScript + Tailwind v4 + shadcn/ui + React Flow
+├── studio/                     # FrameDAG Studio: Vite + React 19 + TypeScript + Tailwind v4 + shadcn/ui + React Flow + Three.js 3D Viewer
 ├── tests/                      # GTest/CTest 单元、ORT、Python 沙箱、StreamHub、WHEP、策略引擎、设备发现/ONVIF/ISAPI/GB28181 与集成测试
 └── scripts/                    # setup_deps.sh, start_framedag.sh
 ```
@@ -99,6 +99,16 @@ FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，
 
 详细配置、算子配置示例、构建选项与缓存策略见 [`docs/INFERENCE_BACKENDS.md`](docs/INFERENCE_BACKENDS.md)。
 
+## 浏览器三维重建查看器
+
+Studio 内置「三维重建」页面，可直接在浏览器查看 **PLY 点云 / GLB 模型 / 镜头位姿**：
+
+- VGGT 算子同时输出 `point_cloud` (PLY)、`glb` (glTF 2.0 binary) 与 `camera_poses` (JSON) Artifact。
+- 浏览器端基于 Three.js 解析 PLY / GLB，绘制相机中心、视锥、帧号与运动轨迹，支持自动适配、
+  旋转/平移/缩放、点大小、网格/坐标轴开关与 PNG 截图。
+- 支持从重建事件列表或事件卡片「3D 查看」进入，也支持拖拽本地 `.ply` / `.glb` / `.json` 文件预览。
+- 详细说明见 [`docs/3D_VIEWER.md`](docs/3D_VIEWER.md)。
+
 ## 统一事件模型 (Event v1)
 
 FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等推理输出，
@@ -133,6 +143,7 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
 - **单帧步进调试**：Studio 中一键执行 `DebugSingleFrame`，查看每个节点的耗时、预览图与标注 JSON。
 - **在线热更新**：在监控页鼠标绘制 ROI 多边形，通过 `PATCH /v1/deployments/:id/nodes/:nodeId` 不断流生效。
 - **统一事件与通知**：推理框架/检测算法输出自动生成结构化 Event v1（事件类型/来源/节点/帧/置信度/Artifacts），控制面 SQLite 落库并提供多条件检索、统计分析、NDJSON 导出、`WS /v1/ws/events` 实时推送与带 HMAC 签名的 Webhook 订阅通知。
+- **浏览器三维重建查看**：VGGT 输出 PLY / GLB 点云与 `framedag.cameras.v1` 镜头位姿 JSON，Studio 内置 Three.js 查看器支持事件 Artifact 与本地文件预览、相机视锥/轨迹可视化与截图。
 - **难例数据闭环**：支持置信度区间自动回流（`sink.hard_example`）与告警人工标注（确认/误报/加难例），一键导出标准 **YOLO** / **COCO** ZIP 包。
 - **安全认证**：访问令牌仅驻留内存，Refresh Token 经 `HttpOnly` Cookie 轮换与家族吊销；服务间调用使用 `framedag_sk_<id>.<secret>` 前缀化 Scoped API Key。
 
