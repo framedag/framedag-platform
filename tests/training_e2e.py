@@ -129,11 +129,18 @@ def main():
         st, ds = req("POST", "/v1/datasets",
                      {"name": "e2e colors", "labels": ["red", "blue"], "samples": samples}, token)
         assert st == 201, (st, ds)
+        gpu_ok = False
+        try:
+            gpu_ok = subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+        except Exception:
+            gpu_ok = False
+        train_device = "cuda" if gpu_ok else "cpu"
         st, job = req("POST", "/v1/training-jobs", {
             "name": "e2e torch train", "datasetId": ds["id"],
             "config": {"epochs": 8, "inputSize": 16, "batchSize": 8,
                        "learningRate": 0.005, "valRatio": 0.25, "seed": 42,
-                       "modelName": "e2e-torch-cls"},
+                       "device": train_device, "modelName": "e2e-torch-cls"},
         }, token)
         assert st == 201, (st, job)
         final = None
@@ -146,10 +153,12 @@ def main():
             time.sleep(0.2)
         assert final and final["status"] == "succeeded", final
         assert final["metrics"]["valAccuracy"] >= 0.8, final["metrics"]
+        assert final["metrics"].get("device") == train_device, final["metrics"]
         model_id = final["modelId"]
         st, models = req("GET", "/v1/models", token=token)
         mdl = next(m for m in models["models"] if m["id"] == model_id)
         assert mdl["runtime"] == "libtorch" and mdl["labels"] == ["red", "blue"], mdl
+        assert mdl.get("device") == train_device, mdl
 
         dag = {
             "id": "torch-infer-e2e", "name": "Torch infer",
@@ -182,8 +191,11 @@ def main():
                 break
             time.sleep(0.2)
         assert found, "no inference.classification event"
+        expected_backend = "libtorch_cuda" if gpu_ok else "libtorch_cpu"
+        assert evs["events"][0]["source"].get("backend") == expected_backend, evs["events"][0]
         req("POST", f"/v1/deployments/{dep['id']}/stop", {}, token)
-        print("TRAINING_E2E_OK", model_id, final["metrics"]["valAccuracy"])
+        print("TRAINING_E2E_OK", model_id, final["metrics"]["valAccuracy"], train_device,
+              evs["events"][0]["source"].get("backend"))
         return 0
     finally:
         for p in reversed(procs):

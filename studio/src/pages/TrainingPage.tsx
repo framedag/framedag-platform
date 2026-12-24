@@ -62,6 +62,7 @@ export function TrainingPage() {
   const [learningRate, setLearningRate] = useState(0.003)
   const [valRatio, setValRatio] = useState(0.25)
   const [seed, setSeed] = useState(42)
+  const [device, setDevice] = useState('auto')
   const [submitting, setSubmitting] = useState(false)
   const [detailJob, setDetailJob] = useState<TrainingJobInfo | null>(null)
 
@@ -187,7 +188,7 @@ export function TrainingPage() {
           learningRate,
           valRatio,
           seed,
-          device: 'cpu',
+          device,
           modelName: modelName.trim() || 'trained-classifier',
         },
       })
@@ -342,6 +343,18 @@ export function TrainingPage() {
               <div className="space-y-1.5">
                 <Label className="text-xs">随机种子</Label>
                 <Input type="number" value={seed} onChange={(e) => setSeed(Number(e.target.value) || 0)} className="h-8 text-xs" />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs">训练设备</Label>
+                <select
+                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  value={device}
+                  onChange={(e) => setDevice(e.target.value)}
+                >
+                  <option value="auto">auto (优先 GPU)</option>
+                  <option value="cuda">CUDA GPU</option>
+                  <option value="cpu">CPU</option>
+                </select>
               </div>
             </div>
             <div className="flex justify-end">

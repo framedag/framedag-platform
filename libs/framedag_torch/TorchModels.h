@@ -36,7 +36,8 @@ public:
                                                  int inputSize,
                                                  int numClasses,
                                                  const std::vector<std::string>& labels,
-                                                 std::string& errorOut);
+                                                 std::string& errorOut,
+                                                 const std::string& device = "auto");
 
     bool predict(const cv::Mat& bgr,
                  ClassifierPrediction& out,
@@ -46,6 +47,8 @@ public:
     int inputSize() const;
     int numClasses() const;
     std::string architecture() const;
+    bool isCuda() const;
+    std::string backend() const;
 
 private:
     struct Impl;

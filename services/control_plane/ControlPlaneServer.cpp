@@ -113,7 +113,7 @@ nlohmann::json buildDefaultTrainingWorkflow(const nlohmann::json& cfg) {
               {"inputs", {{"epochs", c.value("epochs", 8)},
                           {"batch_size", c.value("batchSize", c.value("batch_size", 16))},
                           {"seed", c.value("seed", 42)},
-                          {"device", c.value("device", std::string("cpu"))}}}},
+                          {"device", c.value("device", std::string("auto"))}}}},
              {{"id", "evaluate"}, {"type", "torch.evaluate"}, {"inputs", empty}},
              {{"id", "publish"}, {"type", "model.register"},
               {"inputs", {{"name", c.value("modelName", std::string("trained-classifier"))}}}},

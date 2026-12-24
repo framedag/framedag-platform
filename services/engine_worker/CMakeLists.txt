@@ -68,6 +68,10 @@ target_link_libraries(framedag_engine_lib
     Threads::Threads
 )
 
+if(FRAMEDAG_LIBTORCH_CUDA_FOUND)
+  target_compile_definitions(framedag_engine_lib PUBLIC FRAMEDAG_LIBTORCH_CUDA=1)
+endif()
+
 set_target_properties(framedag_engine_lib PROPERTIES
   BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib"
 )

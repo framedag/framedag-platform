@@ -140,15 +140,15 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 平台同时支持推理工作流和训练工作流，二者共享类型化节点模型、模型注册表与 Studio：
 
 - **训练工作流**：数据集 → 训练/评估 → 模型注册。当前内置 LibTorch C++ 分类训练器
-  （`small_cnn_classifier`），由独立 `framedag_trainer` 进程执行，支持进度、指标、日志、
-  取消和模型自动注册。
+  （`small_cnn_classifier`），由独立 `framedag_trainer` 进程执行，支持 `auto/cuda/cpu`
+  设备选择、进度、指标、日志、取消和模型自动注册；有可用 GPU 时默认优先使用 CUDA。
 - **数据集 API**：`GET/POST /v1/datasets`、`GET/DELETE /v1/datasets/:id`；当前支持图像分类
   数据集上传（图像 + 标签）。
 - **训练任务 API**：`POST/GET /v1/training-jobs`、`GET /v1/training-jobs/:id`、
   `POST /v1/training-jobs/:id/cancel`；详情包含进度、指标、日志、模型 ID 和输出目录。
 - **LibTorch 推理节点**：`torch.classifier` 加载训练产出的原生 LibTorch 分类模型
-  （也可加载 TorchScript 分类模型），在推理工作流中输出分类 annotations 和统一事件；
-  模型路径、标签、架构、输入尺寸会由控制面根据模型注册表自动注入。
+  （也可加载 TorchScript 分类模型），支持 `auto/cuda/cpu` 推理设备，在推理工作流中输出分类
+  annotations 和统一事件；模型路径、标签、架构、输入尺寸、设备会由控制面根据模型注册表自动注入。
 - **Studio「训练工作流」页面**：创建/浏览数据集、提交训练任务、实时查看进度和指标、取消任务，
   训练完成后模型自动出现在模型库并可用于 `torch.classifier` 节点。
 - 详细设计与实现状态见 [`docs/TRAINING_WORKFLOWS.md`](docs/TRAINING_WORKFLOWS.md)。

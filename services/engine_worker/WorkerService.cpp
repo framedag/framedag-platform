@@ -271,7 +271,12 @@ void WorkerService::heartbeatLoop(std::stop_token st)
                 if (hasTrt) addBackend("tensorrt");
                 if (hasOv) addBackend("openvino");
                 if (hasPython) addBackend("python_shm");
-                if (hasTorch) addBackend("libtorch_cpu");
+                if (hasTorch) {
+                    addBackend("libtorch_cpu");
+#ifdef FRAMEDAG_LIBTORCH_CUDA
+                    addBackend("libtorch_cuda");
+#endif
+                }
             }
             fillOperators(info.mutable_operators());
 

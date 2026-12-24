@@ -53,6 +53,7 @@ struct TorchClassifierState {
     int inputSize = 32;
     int numClasses = 2;
     std::vector<std::string> labels;
+    std::string device = "auto";
     std::shared_ptr<framedag_torch::ClassifierModel> model;
     std::mutex mutex;
 };
@@ -93,6 +94,7 @@ int torchConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
         st->architecture = j.value("architecture", std::string("small_cnn_classifier"));
         st->inputSize = j.value("input_size", 32);
         st->numClasses = j.value("num_classes", 2);
+        st->device = j.value("device", std::string("auto"));
         st->labels.clear();
         if (j.contains("labels") && j["labels"].is_array()) {
             for (const auto& l : j["labels"]) {
@@ -113,7 +115,8 @@ int torchConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
         }
         std::string lerr;
         auto model = framedag_torch::ClassifierModel::load(
-            st->modelPath, st->architecture, st->inputSize, st->numClasses, st->labels, lerr);
+            st->modelPath, st->architecture, st->inputSize, st->numClasses, st->labels, lerr,
+            st->device);
         if (!model) {
             copyErr(err, errLen, lerr);
             return -1;
@@ -186,7 +189,7 @@ int torchProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
                                               {"label", label},
                                               {"score", pred.confidence}});
         framedag_infer::appendInferenceRun(
-            ann, "torch.classifier", "libtorch", std::string("libtorch_cpu"), "fp32",
+            ann, "torch.classifier", "libtorch", st->model->backend(), "fp32",
             "classification", st->modelId, st->modelPath);
         ctx->out_annotations_json = dupCString(ann.dump());
         ctx->release_output = releaseOutput;

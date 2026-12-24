@@ -4,6 +4,7 @@
 #include "TorchModels.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -150,7 +151,8 @@ std::shared_ptr<ClassifierModel> ClassifierModel::load(
     int inputSize,
     int numClasses,
     const std::vector<std::string>& labels,
-    std::string& errorOut)
+    std::string& errorOut,
+    const std::string& device)
 {
     try {
         if (!fileExistsNonEmpty(modelPath)) {
@@ -162,10 +164,27 @@ std::shared_ptr<ClassifierModel> ClassifierModel::load(
         model->m_impl->inputSize = inputSize > 0 ? inputSize : 32;
         model->m_impl->numClasses = numClasses;
         model->m_impl->labels = labels;
-        model->m_impl->device = torch::Device(torch::kCPU);
+        std::string requestedDevice = device;
+        std::transform(requestedDevice.begin(), requestedDevice.end(), requestedDevice.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (requestedDevice.empty()) requestedDevice = "auto";
+        bool useCuda = false;
+        if (requestedDevice == "cuda") {
+            if (!torch::cuda::is_available()) {
+                errorOut = "CUDA inference requested but CUDA is not available";
+                return nullptr;
+            }
+            useCuda = true;
+        } else if (requestedDevice == "auto") {
+            useCuda = torch::cuda::is_available();
+        } else if (requestedDevice != "cpu") {
+            errorOut = "invalid device '" + device + "' (expected auto/cpu/cuda)";
+            return nullptr;
+        }
+        model->m_impl->device = torch::Device(useCuda ? torch::kCUDA : torch::kCPU);
         if (model->m_impl->architecture == "torchscript") {
             auto module = torch::jit::load(modelPath);
-            module.to(torch::kCPU);
+            module.to(model->m_impl->device);
             module.eval();
             model->m_impl->scripted = std::make_shared<torch::jit::Module>(std::move(module));
         } else if (model->m_impl->architecture == "small_cnn_classifier") {
@@ -175,7 +194,7 @@ std::shared_ptr<ClassifierModel> ClassifierModel::load(
             }
             SmallCnnClassifier net(model->m_impl->numClasses, model->m_impl->inputSize);
             torch::load(net, modelPath);
-            net->to(torch::kCPU);
+            net->to(model->m_impl->device);
             net->eval();
             model->m_impl->native = net;
         } else {
@@ -242,6 +261,10 @@ const std::vector<std::string>& ClassifierModel::labels() const { return m_impl-
 int ClassifierModel::inputSize() const { return m_impl->inputSize; }
 int ClassifierModel::numClasses() const { return m_impl->numClasses; }
 std::string ClassifierModel::architecture() const { return m_impl->architecture; }
+bool ClassifierModel::isCuda() const { return m_impl->device.is_cuda(); }
+std::string ClassifierModel::backend() const {
+    return m_impl->device.is_cuda() ? "libtorch_cuda" : "libtorch_cpu";
+}
 
 TrainResult trainClassifier(const std::vector<DatasetSample>& samples,
                             const std::vector<std::string>& labels,

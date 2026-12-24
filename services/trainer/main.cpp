@@ -134,7 +134,7 @@ int main(int argc, char** argv)
             cfg.weightDecay = c.value("weightDecay", c.value("weight_decay", cfg.weightDecay));
             cfg.valRatio = c.value("valRatio", c.value("val_ratio", cfg.valRatio));
             cfg.seed = c.value("seed", cfg.seed);
-            const std::string device = c.value("device", std::string("cpu"));
+            const std::string device = c.value("device", std::string("auto"));
             cfg.allowCuda = (device == "cuda" || device == "auto");
         };
         applyConfig(job.value("config", nlohmann::json::object()));

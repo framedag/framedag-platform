@@ -95,6 +95,8 @@ cmake -S . -B build -G Ninja \
 - 独立库 `framedag_torch` 封装 LibTorch，仅在内部头文件使用 Torch/ATen 类型，
   不暴露到公共插件 C ABI。
 - 训练器可执行程序 `framedag_trainer` 链接 `framedag_torch`。
+- CUDA 路径需要可加载的 CUDA/cuDNN 运行库；本机已将 cuDNN 组件目录加入
+  `/etc/ld.so.conf.d/framedag-sdk.conf` 并执行 `ldconfig`。
 - 插件 `framedag_plugin_torch` 提供 `torch.classifier` 推理节点。
 - LibTorch 缺失时跳过相关目标，Worker 不广告 `libtorch_cpu` / `libtorch_cuda` 能力。
 - 测试 `libtorch_workflow`：
@@ -124,9 +126,9 @@ cmake -S . -B build -G Ninja \
 - 训练任务 API：创建、查询、日志、取消，控制面按单任务进程调度并在成功后自动注册模型；
 - `torch.classifier` 推理节点（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
 - 控制面模型元数据自动注入 `torch.*` 节点（模型路径、架构、输入尺寸、标签、类别数、设备）；
-- Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务；
-- `libtorch_workflow` 单元/集成测试和 `training_workflow_e2e` 全天候端到端测试
-  （数据集 → 训练 → 模型注册 → torch.classifier 推理 → 分类事件）。
+- Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务，支持训练设备 `auto/cuda/cpu` 选择；
+- `libtorch_workflow` 单元/集成测试和 `training_workflow_e2e` 端到端测试
+  （数据集 → 训练 → 模型注册 → torch.classifier 推理 → 分类事件），在有 GPU 的环境下自动覆盖 CUDA 训练与 CUDA 推理路径；无 GPU 时自动回退 CPU。
 
 后续增量（规划中）：完整训练节点编辑模式、检测/分割训练、事件/难例自动构建数据集、
 数据增强节点、检查点暂停/恢复、远程 Trainer Worker 调度、ONNX 导出与多 GPU 训练。
