@@ -95,6 +95,10 @@ cmake --build build -j$(nproc)
 - `onvif_and_isapi_clients`：Mock 海康 ISAPI HTTP MD5 Digest 与 ONVIF SOAP `WS-UsernameToken` SHA-1 Digest（含探测、通道/Profile、PTZ 与校时/重启）
 - `gb28181_native_sip_and_ps`：内置 `Gb28181SipServer` 全链路（`REGISTER` 401 MD5 Digest / `Catalog` / `DeviceControl` PTZ / `INVITE` / `Gb28181StreamIn` RTP MPEG-PS H.264 解复用与解码 / `BYE`）
 - `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / 统一事件检索统计与 NDJSON 导出 / WebSocket 事件流 / HMAC Webhook 投递 / YOLO & COCO ZIP 导出
+- `foundation_models`：真实 SAM / VGGT 基础模型推理与三维重建产物
+- `libtorch_workflow`：真实 LibTorch 分类模型 CPU/GPU 训练、指标收敛、模型保存/加载、推理一致性
+- `training_workflow_e2e`：数据集上传 → LibTorch GPU 训练任务 → 模型自动注册 → `torch.classifier` 推理部署 → 分类事件
+- Playwright UI 实测与中间过程截图：[`docs/e2e/training-gpu/REPORT.md`](docs/e2e/training-gpu/REPORT.md)
 
 ### 3. 启动服务与 Studio
 
