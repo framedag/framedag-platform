@@ -790,3 +790,111 @@ export interface Viewer3DStats {
   radius: number
   center: [number, number, number]
 }
+
+export interface MediaRecordingInfo {
+  id: string
+  name: string
+  sessionId: string
+  streamId: string
+  mode: string
+  status: string
+  container: string
+  outputPath: string
+  playlistPath: string
+  metadataPath: string
+  storagePrefix: string
+  startedAtMs: number
+  stoppedAtMs: number
+  durationMs: number
+  retentionSec: number
+  segmentDurationSec: number
+  source?: Record<string, unknown>
+  error?: string
+  assetId?: string
+  createdAtMs: number
+  updatedAtMs: number
+  segments?: MediaSegmentInfo[]
+}
+
+export interface MediaSegmentInfo {
+  recordingId: string
+  seq: number
+  filePath: string
+  storageKey?: string
+  startMs: number
+  durationMs: number
+  startedAtMs: number
+  sizeBytes: number
+  keyframe?: boolean
+  uploaded?: boolean
+}
+
+export interface MediaAssetInfo {
+  id: string
+  kind: string
+  recordingId: string
+  sessionId: string
+  streamId: string
+  name: string
+  status: string
+  playlistPath: string
+  storagePrefix?: string
+  thumbnailPath?: string
+  durationMs: number
+  startedAtMs: number
+  stoppedAtMs: number
+  sizeBytes: number
+  codecVideo?: string
+  codecAudio?: string
+  width?: number
+  height?: number
+  tags?: string[]
+  sourceEventId?: string
+  createdAtMs: number
+  updatedAtMs: number
+  events?: MediaEventMarker[]
+  segments?: MediaSegmentInfo[]
+}
+
+export interface MediaEventMarker {
+  id: string
+  assetId: string
+  recordingId?: string
+  eventId?: string
+  eventType: string
+  severity: string
+  assetTimeMs: number
+  wallclockMs: number
+  label?: string
+  payload?: Record<string, unknown>
+  createdAtMs: number
+}
+
+export interface MediaPlaybackInfo {
+  asset: MediaAssetInfo
+  events: MediaEventMarker[]
+  playback: {
+    mode: string
+    ready: boolean
+    playlistUrl?: string
+    baseUrl?: string
+    token?: string
+    expiresAtMs?: number
+  }
+}
+
+export interface MediaClipJob {
+  id: string
+  recordingId: string
+  assetId?: string
+  startMs: number
+  endMs: number
+  preRollMs: number
+  postRollMs: number
+  reason?: string
+  status: string
+  outputAssetId?: string
+  error?: string
+  createdAtMs: number
+  updatedAtMs: number
+}

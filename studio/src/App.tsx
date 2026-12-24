@@ -6,6 +6,7 @@ import {
   GitBranch,
   GraduationCap,
   HardDrive,
+  Film,
   LayoutDashboard,
   LogOut,
   Moon,
@@ -25,6 +26,7 @@ import { DashboardPage } from '@/pages/DashboardPage'
 import { DevicesPage } from '@/pages/DevicesPage'
 import { EventsAndDataPage } from '@/pages/EventsAndDataPage'
 import { LiveMonitorPage } from '@/pages/LiveMonitorPage'
+import { MediaAssetsPage } from '@/pages/MediaAssetsPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { ModelsPage } from '@/pages/ModelsPage'
 import { PipelineStudioPage } from '@/pages/PipelineStudioPage'
@@ -42,6 +44,7 @@ const NAV_ITEMS = [
   { id: 'studio', label: 'Pipeline Studio', icon: GitBranch },
   { id: 'training', label: 'Training', icon: GraduationCap },
   { id: 'monitor', label: 'Live Monitor', icon: Video },
+  { id: 'media', label: 'Media Library', icon: Film },
   { id: 'reconstruction', label: '3D Reconstruction', icon: Cuboid },
   { id: 'models', label: 'Models', icon: Box },
   { id: 'events', label: 'Events & Hard Examples', icon: TriangleAlert },
@@ -173,6 +176,7 @@ export function App() {
           {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}
           {tab === 'training' && <TrainingPage />}
           {tab === 'monitor' && <LiveMonitorPage initialDeploymentId={monitorDepId} />}
+          {tab === 'media' && <MediaAssetsPage />}
           {tab === 'reconstruction' && (
             <ReconstructionPage initialEventId={reconstructionEventId} />
           )}

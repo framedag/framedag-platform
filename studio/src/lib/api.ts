@@ -31,6 +31,11 @@ import type {
   EventSubscriptionInfo,
   EventDeliveryInfo,
   WorkerInfo,
+  MediaRecordingInfo,
+  MediaAssetInfo,
+  MediaEventMarker,
+  MediaPlaybackInfo,
+  MediaClipJob,
 } from './types'
 
 const API_BASE = '/framedag-api'
@@ -790,4 +795,73 @@ export async function downloadEventArtifact(
   } finally {
     URL.revokeObjectURL(url)
   }
+}
+
+// Media assets, recordings, playback and clips
+export async function fetchMediaRecordings(params: { status?: string; sessionId?: string; limit?: number } = {}): Promise<MediaRecordingInfo[]> {
+  const sp = new URLSearchParams()
+  if (params.status) sp.set('status', params.status)
+  if (params.sessionId) sp.set('sessionId', params.sessionId)
+  if (params.limit) sp.set('limit', String(params.limit))
+  const q = sp.toString()
+  const d = await requestJson<{ recordings: MediaRecordingInfo[] }>(`/v1/recordings${q ? `?${q}` : ''}`)
+  return d.recordings
+}
+
+export async function createMediaRecording(payload: Record<string, unknown>): Promise<MediaRecordingInfo> {
+  return requestJson<MediaRecordingInfo>('/v1/recordings', { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function stopMediaRecording(id: string): Promise<MediaRecordingInfo> {
+  return requestJson<MediaRecordingInfo>(`/v1/recordings/${encodeURIComponent(id)}/stop`, { method: 'POST', body: '{}' })
+}
+
+export async function completeMediaRecording(id: string): Promise<{ recording: MediaRecordingInfo; asset: MediaAssetInfo }> {
+  return requestJson(`/v1/recordings/${encodeURIComponent(id)}/complete`, { method: 'POST', body: '{}' })
+}
+
+export async function deleteMediaRecording(id: string): Promise<void> {
+  await requestJson(`/v1/recordings/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function fetchMediaAssets(params: { kind?: string; recordingId?: string; search?: string; limit?: number } = {}): Promise<MediaAssetInfo[]> {
+  const sp = new URLSearchParams()
+  if (params.kind) sp.set('kind', params.kind)
+  if (params.recordingId) sp.set('recordingId', params.recordingId)
+  if (params.search) sp.set('search', params.search)
+  if (params.limit) sp.set('limit', String(params.limit))
+  const q = sp.toString()
+  const d = await requestJson<{ assets: MediaAssetInfo[] }>(`/v1/assets${q ? `?${q}` : ''}`)
+  return d.assets
+}
+
+export async function fetchMediaAsset(id: string): Promise<MediaAssetInfo> {
+  return requestJson<MediaAssetInfo>(`/v1/assets/${encodeURIComponent(id)}`)
+}
+
+export async function deleteMediaAsset(id: string): Promise<void> {
+  await requestJson(`/v1/assets/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function fetchMediaPlayback(assetId: string): Promise<MediaPlaybackInfo> {
+  return requestJson<MediaPlaybackInfo>(`/v1/assets/${encodeURIComponent(assetId)}/playback`)
+}
+
+export async function fetchMediaAssetEvents(assetId: string): Promise<MediaEventMarker[]> {
+  const d = await requestJson<{ events: MediaEventMarker[] }>(`/v1/assets/${encodeURIComponent(assetId)}/events`)
+  return d.events
+}
+
+export async function createMediaClip(assetId: string, payload: Record<string, unknown>): Promise<MediaClipJob> {
+  return requestJson<MediaClipJob>(`/v1/assets/${encodeURIComponent(assetId)}/clips`, { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function fetchMediaClips(params: { status?: string; recordingId?: string; limit?: number } = {}): Promise<MediaClipJob[]> {
+  const sp = new URLSearchParams()
+  if (params.status) sp.set('status', params.status)
+  if (params.recordingId) sp.set('recordingId', params.recordingId)
+  if (params.limit) sp.set('limit', String(params.limit))
+  const q = sp.toString()
+  const d = await requestJson<{ clips: MediaClipJob[] }>(`/v1/clips${q ? `?${q}` : ''}`)
+  return d.clips
 }
