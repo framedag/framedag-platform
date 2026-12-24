@@ -52,12 +52,12 @@ json baseGraph(json nodes, json edges)
 
 json makeSrc(const char* id = "src")
 {
-    return json{{"id", id}, {"type", "source.test_pattern"}, {"config", json::object()}};
+    return json{{"id", id}, {"type", "source.test_pattern"}, {"inputs", json::object()}};
 }
 
 json makeSink(const char* id = "out")
 {
-    return json{{"id", id}, {"type", "sink.whip_preview"}, {"config", json::object()}};
+    return json{{"id", id}, {"type", "sink.whip_preview"}, {"inputs", json::object()}};
 }
 
 std::vector<uint8_t> encodePngBgr(const framedag_core::ImageBuffer& img)
@@ -121,7 +121,7 @@ TEST(ImageGraphTest, GrayscaleWeightsAndChannelOrder) {
         framedag_engine::typed_graph::GraphRuntime rt;
         json dag = baseGraph(
             json::array({makeSrc(), {{"id", "op"}, {"type", type}, {"inputs", std::move(inputs)}},
-                         {{"id", "out"}, {"type", "sink.whip_preview"}, {"config", json::object()}}}),
+                         {{"id", "out"}, {"type", "sink.whip_preview"}, {"inputs", json::object()}}}),
             json::array({{{"from", "src:frame"}, {"to", "op:frame"}},
                          {{"from", "op:frame"}, {"to", "out:frame"}}}));
         ASSERT_TRUE(compileGraph(dag, rt));
@@ -283,7 +283,7 @@ TEST(ImageGraphTest, LegacyInferencePluginBridgesInsideTypedGraph) {
         json::array({makeSrc(),
                      {{"id", "exp"}, {"type", "image.exposure"}, {"inputs", {{"ev", 0.25}}}},
                      {{"id", "yolo"}, {"type", "ort.yolo_detect"},
-                      {"config", {{"model_path", yoloPath},
+                      {"inputs", {{"model_path", yoloPath},
                                   {"input_width", 64},
                                   {"input_height", 64},
                                   {"conf", 0.25},
@@ -353,9 +353,9 @@ TEST(ImageGraphTest, CustomPythonOperatorOutputsProcessedImage) {
     json dag = baseGraph(
         json::array({makeSrc(),
                      {{"id", "custom"}, {"type", "python.custom_op"},
-                      {"config", {{"operator", "custom_example_py"},
+                      {"inputs", {{"operator", "custom_example_py"},
                                   {"operator_dir", std::string(FRAMEDAG_SANDBOX_DIR) + "/custom_operators"},
-                                  {"gain", 1.5},
+                                  {"params", {{"gain", 1.5}}},
                                   {"timeout_ms", 5000}}}},
                      makeSink("out")}),
         json::array({{{"from", "src:frame"}, {"to", "custom:frame"}},
@@ -372,4 +372,126 @@ TEST(ImageGraphTest, CustomPythonOperatorOutputsProcessedImage) {
     EXPECT_EQ(out.at<cv::Vec3b>(0, 1), cv::Vec3b(150, 165, 180));
     ASSERT_TRUE(pkt.annotations.contains("custom_example"));
     EXPECT_EQ(pkt.annotations["custom_example"]["gain"].get<double>(), 1.5);
+}
+
+TEST(ImageGraphTest, NodeGroupExpandsAndPropagatesLiteralInputs) {
+    const auto img = makeBgrImage({{80, 80, 80}}, 1, 1);
+    json group = {
+        {"name", "曝光灰度"},
+        {"inputs",
+         json::array({
+             {{"name", "frame"}, {"type", "Frame"}, {"required", true}, {"target", "exp:frame"}},
+             {{"name", "ev"}, {"type", "Float"}, {"literal", true}, {"defaultValue", 0.0}, {"target", "exp:ev"}},
+         })},
+        {"outputs",
+         json::array({
+             {{"name", "frame"}, {"type", "Frame"}, {"source", "gray:frame"}},
+         })},
+        {"nodes",
+         json::array({
+             {{"id", "exp"}, {"type", "image.exposure"}, {"inputs", {{"ev", 0.0}}}},
+             {{"id", "gray"}, {"type", "image.grayscale"}, {"inputs", {{"weights", "rec601"}}}},
+         })},
+        {"edges",
+         json::array({
+             {{"from", "exp:frame"}, {"to", "gray:frame"}},
+         })},
+    };
+    json dag = baseGraph(
+        json::array({makeSrc(),
+                     {{"id", "g"}, {"type", "group.boost_gray"}, {"inputs", {{"ev", 1.0}}}},
+                     makeSink("out")}),
+        json::array({{{"from", "src:frame"}, {"to", "g:frame"}},
+                     {{"from", "g:frame"}, {"to", "out:frame"}}}));
+    dag["groups"] = json{{"boost_gray", group}};
+
+    framedag_engine::typed_graph::GraphRuntime rt;
+    std::string err;
+    ASSERT_TRUE(rt.compile(dag, {}, nullptr, err)) << err;
+    auto pkt = makePacket(img);
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> debug;
+    ASSERT_TRUE(rt.execute(pkt, &debug, err)) << err;
+    EXPECT_EQ(pkt.image.format(), FRAMEDAG_PIX_GRAY8);
+    // +1 EV in linear light should make 80 noticeably brighter.
+    EXPECT_GT(pkt.image.toCvMatView().at<uint8_t>(0, 0), 90);
+    bool sawFlattened = false;
+    for (const auto& d : debug) {
+        if (d.nodeId == "g/exp" || d.nodeId == "g/gray") sawFlattened = true;
+    }
+    EXPECT_TRUE(sawFlattened);
+    EXPECT_FALSE(pkt.annotations.contains("groups"));
+}
+
+TEST(ImageGraphTest, NodeGroupRejectsRecursiveDefinitions) {
+    json recursive = {
+        {"name", "recursive"},
+        {"inputs", json::array({{{"name", "frame"}, {"type", "Frame"}, {"target", "self:frame"}}})},
+        {"outputs", json::array({{{"name", "frame"}, {"type", "Frame"}, {"source", "self:frame"}}})},
+        {"nodes", json::array({{{"id", "self"}, {"type", "group.recursive"}}})},
+        {"edges", json::array()},
+    };
+    json dag = baseGraph(
+        json::array({makeSrc(), {{"id", "g"}, {"type", "group.recursive"}}, makeSink("out")}),
+        json::array({{{"from", "src:frame"}, {"to", "g:frame"}},
+                     {{"from", "g:frame"}, {"to", "out:frame"}}}));
+    dag["groups"] = json{{"recursive", recursive}};
+    framedag_engine::typed_graph::GraphRuntime rt;
+    std::string err;
+    EXPECT_FALSE(rt.compile(dag, {}, nullptr, err));
+    EXPECT_NE(err.find("recursive node group"), std::string::npos) << err;
+}
+
+TEST(ImageGraphTest, ExtraFiltersAndAffineTransform) {
+    const auto img = makeBgrImage({{10, 20, 30}, {40, 50, 60}, {70, 80, 90}}, 1, 3);
+    auto run = [&](const char* type, json inputs, framedag_core::ImageBuffer& out) {
+        framedag_engine::typed_graph::GraphRuntime rt;
+        json dag = baseGraph(
+            json::array({makeSrc(), {{"id", "op"}, {"type", type}, {"inputs", std::move(inputs)}},
+                         makeSink("out")}),
+            json::array({{{"from", "src:frame"}, {"to", "op:frame"}},
+                         {{"from", "op:frame"}, {"to", "out:frame"}}}));
+        ASSERT_TRUE(compileGraph(dag, rt));
+        auto pkt = makePacket(img);
+        std::string err;
+        ASSERT_TRUE(rt.execute(pkt, nullptr, err)) << err;
+        out = pkt.image;
+    };
+
+    json lutVals = json::array();
+    for (int i = 0; i < 256; ++i) lutVals.push_back(255 - i);
+    framedag_core::ImageBuffer lutOut;
+    run("image.lut", {{"values", lutVals}}, lutOut);
+    EXPECT_EQ(lutOut.toCvMatView().at<cv::Vec3b>(0, 0), cv::Vec3b(245, 235, 225));
+
+    framedag_core::ImageBuffer morphOut;
+    run("image.morphology", {{"op", "dilate"}, {"kernel_size", 3}, {"iterations", 1}}, morphOut);
+    EXPECT_EQ(morphOut.width(), 3);
+    EXPECT_EQ(morphOut.height(), 1);
+    EXPECT_GT(morphOut.toCvMatView().at<cv::Vec3b>(0, 1)[0], 40);
+
+    framedag_core::ImageBuffer claheOut;
+    run("image.clahe", {{"clip_limit", 2.0}, {"tile_width", 4}, {"tile_height", 4}}, claheOut);
+    EXPECT_EQ(claheOut.width(), 3);
+
+    // Affine horizontal flip: x' = -x + (W - 1)
+    framedag_core::ImageBuffer flipOut;
+    run("image.affine", {{"matrix", json::array({-1, 0, 2, 0, 1, 0})},
+                         {"interpolation", "nearest"}}, flipOut);
+    const cv::Mat fm = flipOut.toCvMatView();
+    ASSERT_EQ(fm.cols, 3);
+    EXPECT_EQ(fm.at<cv::Vec3b>(0, 0)[0], 70);
+    EXPECT_EQ(fm.at<cv::Vec3b>(0, 2)[0], 10);
+
+    // Compile-level parameter validation for LUT length.
+    framedag_engine::typed_graph::GraphRuntime rt;
+    std::string err;
+    json bad = baseGraph(
+        json::array({makeSrc(), {{"id", "lut"}, {"type", "image.lut"}, {"inputs", {{"values", json::array({1, 2})}}}},
+                     makeSink("out")}),
+        json::array({{{"from", "src:frame"}, {"to", "lut:frame"}},
+                     {{"from", "lut:frame"}, {"to", "out:frame"}}}));
+    ASSERT_TRUE(rt.compile(bad, {}, nullptr, err));
+    auto pkt = makePacket(img);
+    EXPECT_FALSE(rt.execute(pkt, nullptr, err));
+    EXPECT_NE(err.find("256"), std::string::npos) << err;
 }

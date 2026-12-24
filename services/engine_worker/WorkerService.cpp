@@ -40,98 +40,6 @@ double percentile(std::vector<double>& sorted, double p)
     return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
 }
 
-void addBuiltInPseudoOperators(
-    google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out)
-{
-    {
-        auto* op = out->Add();
-        op->set_type_id("source.test_pattern");
-        op->set_display_name("合成测试流");
-        op->set_category("source");
-        op->set_runtime("cpp");
-        op->set_description("内置工业传送带动态目标测试流（无需真实相机即可调试/演示）");
-        op->set_config_json_schema(R"JSON({
-          "type": "object",
-          "properties": {
-            "width": { "type": "integer", "title": "宽度", "default": 640 },
-            "height": { "type": "integer", "title": "高度", "default": 480 },
-            "target_fps": { "type": "integer", "title": "目标帧率", "default": 10, "minimum": 1, "maximum": 30 }
-          }
-        })JSON");
-        auto* p = op->add_output_ports();
-        p->set_name("frame");
-        p->set_type("Frame");
-        p->set_label("图像帧");
-    }
-    {
-        auto* op = out->Add();
-        op->set_type_id("source.video_or_rtsp");
-        op->set_display_name("RTSP / 视频文件源");
-        op->set_category("source");
-        op->set_runtime("cpp");
-        op->set_description("通过 OpenCV VideoCapture 接入 RTSP 流或本地视频文件");
-        op->set_config_json_schema(R"JSON({
-          "type": "object",
-          "properties": {
-            "url": { "type": "string", "title": "RTSP / 文件路径", "default": "" },
-            "target_fps": { "type": "integer", "title": "采样帧率", "default": 15, "minimum": 1, "maximum": 60 }
-          }
-        })JSON");
-        auto* p = op->add_output_ports();
-        p->set_name("frame");
-        p->set_type("Frame");
-        p->set_label("图像帧");
-    }
-    {
-        auto* op = out->Add();
-        op->set_type_id("source.managed_stream");
-        op->set_display_name("托管视频流 (StreamHub)");
-        op->set_category("source");
-        op->set_runtime("cpp");
-        op->set_description("从平台视频流管理中心订阅 1-to-N 零拷贝帧扇出；单流或通过 inputs 绑定多流多输入（RTSP/RTMP/HLS/SRT/WHEP/File）");
-        op->set_config_json_schema(R"JSON({
-          "type": "object",
-          "properties": {
-            "stream_id": { "type": "string", "title": "视频流 ID", "default": "" },
-            "inputs": {
-              "type": "array",
-              "title": "多流输入绑定",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "name": { "type": "string", "title": "逻辑输入名" },
-                  "stream_id": { "type": "string", "title": "视频流 ID" }
-                }
-              }
-            }
-          }
-        })JSON");
-        auto* p = op->add_output_ports();
-        p->set_name("frame");
-        p->set_type("Frame");
-        p->set_label("图像帧");
-    }
-    {
-        auto* op = out->Add();
-        op->set_type_id("sink.whip_preview");
-        op->set_display_name("实时预览输出 (WHEP/WS)");
-        op->set_category("sink");
-        op->set_runtime("cpp");
-        op->set_description("输出结构化标注流与实时画面预览（支持按需对接 framedag_portal WHEP）");
-        op->set_config_json_schema(R"JSON({
-          "type": "object",
-          "properties": {
-            "portal_url": { "type": "string", "title": "FrameDAG Portal WHIP URL (可选)", "default": "" }
-          }
-        })JSON");
-        auto* p = op->add_input_ports();
-        p->set_name("frame");
-        p->set_type("Frame");
-        p->set_label("图像帧");
-        p->set_required(true);
-    }
-}
-
 json parseJsonObjectOrEmpty(const std::string& text)
 {
     if (text.empty()) return json::object();
@@ -247,7 +155,21 @@ bool WorkerService::hasControlStub() const
 void WorkerService::fillOperators(
     google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out) const
 {
-    addBuiltInPseudoOperators(out);
+    auto addPorts = [](google::protobuf::RepeatedPtrField<framedag::common::OperatorPort>* ports,
+                       const framedag_engine::typed_graph::PortSpec& spec) {
+        auto* p = ports->Add();
+        p->set_name(spec.name);
+        p->set_type(framedag_engine::typed_graph::typeName(spec.type));
+        p->set_label(spec.label);
+        p->set_required(spec.required);
+        p->set_literal(spec.literal);
+        p->set_variadic(spec.variadic);
+        if (!spec.defaultValue.is_null()) p->set_default_json(spec.defaultValue.dump());
+        if (!spec.valueSchema.is_null() && !spec.valueSchema.empty()) {
+            p->set_value_schema_json(spec.valueSchema.dump());
+        }
+        if (!spec.ui.is_null() && !spec.ui.empty()) p->set_ui_json(spec.ui.dump());
+    };
     for (const auto& d : framedag_engine::typed_graph::builtInDescriptors()) {
         auto* op = out->Add();
         op->set_type_id(d.typeId);
@@ -255,59 +177,38 @@ void WorkerService::fillOperators(
         op->set_category(d.category);
         op->set_runtime(d.runtime);
         op->set_description(d.description);
-        op->set_config_json_schema("{}");
-        op->set_node_version(d.version);
         op->set_spatial_effect(d.spatialEffect);
-        op->set_node_kind("typed");
-        auto addPort = [](google::protobuf::RepeatedPtrField<framedag::common::OperatorPort>* ports,
-                          const framedag_engine::typed_graph::PortSpec& spec) {
-            auto* p = ports->Add();
-            p->set_name(spec.name);
-            p->set_type(framedag_engine::typed_graph::typeName(spec.type));
-            p->set_label(spec.label);
-            p->set_required(spec.required);
-            if (!spec.defaultValue.is_null()) p->set_default_json(spec.defaultValue.dump());
-            if (!spec.valueSchema.is_null() && !spec.valueSchema.empty()) {
-                p->set_value_schema_json(spec.valueSchema.dump());
-            }
-            if (!spec.ui.is_null() && !spec.ui.empty()) p->set_ui_json(spec.ui.dump());
-            p->set_literal(spec.literal);
-        };
-        for (const auto& p : d.inputs) addPort(op->mutable_input_ports(), p);
-        for (const auto& p : d.outputs) addPort(op->mutable_output_ports(), p);
+        for (const auto& p : d.inputs) addPorts(op->mutable_input_ports(), p);
+        for (const auto& p : d.outputs) addPorts(op->mutable_output_ports(), p);
     }
     for (const auto& lo : m_plugins.listOperators()) {
         const auto* d = lo.descriptor;
         auto* op = out->Add();
         op->set_type_id(d->type_id ? d->type_id : "");
         op->set_display_name(d->display_name ? d->display_name : "");
-        op->set_category(d->category ? d->category : "cv_classic");
+        op->set_category(d->category ? d->category : "plugin");
         op->set_runtime(d->runtime ? d->runtime : "cpp");
         op->set_description(d->description ? d->description : "");
-        op->set_config_json_schema(d->config_json_schema ? d->config_json_schema : "{}");
-        op->set_node_version("1.0.0");
-        op->set_spatial_effect("opaque");
-        op->set_node_kind("legacy");
-        auto mapType = [](const char* t) -> std::string {
-            if (!t || std::string_view(t) == "frame" || std::string_view(t) == "any") {
-                return "Frame";
+        op->set_spatial_effect((d->spatial_effect && *d->spatial_effect) ? d->spatial_effect : "none");
+        auto addPluginPorts = [&](const FrameDAGNodePort* ports, size_t count, bool input) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto& spec = ports[i];
+                auto* p = input ? op->add_input_ports() : op->add_output_ports();
+                p->set_name(spec.name ? spec.name : "");
+                p->set_type(spec.type ? spec.type : "Frame");
+                p->set_label(spec.label ? spec.label : (spec.name ? spec.name : ""));
+                p->set_required(spec.required != 0);
+                p->set_literal(spec.literal != 0);
+                p->set_variadic(spec.variadic != 0);
+                if (spec.default_json && *spec.default_json) p->set_default_json(spec.default_json);
+                if (spec.value_schema_json && *spec.value_schema_json) {
+                    p->set_value_schema_json(spec.value_schema_json);
+                }
+                if (spec.ui_json && *spec.ui_json) p->set_ui_json(spec.ui_json);
             }
-            return std::string(t);
         };
-        for (size_t i = 0; i < d->input_port_count; ++i) {
-            auto* p = op->add_input_ports();
-            p->set_name(d->input_ports[i].name ? d->input_ports[i].name : "frame");
-            p->set_type(mapType(d->input_ports[i].type));
-            p->set_label("图像帧");
-            p->set_required(true);
-            p->set_literal(false);
-        }
-        for (size_t i = 0; i < d->output_port_count; ++i) {
-            auto* p = op->add_output_ports();
-            p->set_name(d->output_ports[i].name ? d->output_ports[i].name : "frame");
-            p->set_type(mapType(d->output_ports[i].type));
-            p->set_label("图像帧");
-        }
+        addPluginPorts(d->inputs, d->input_count, true);
+        addPluginPorts(d->outputs, d->output_count, false);
     }
 }
 

@@ -47,50 +47,9 @@ struct EventThrottleState {
     std::string lastSignature;
 };
 
-// RAII owner for a plugin operator instance. Destroy ordering is tied to the
-// NodeInstance lifetime even when init() fails midway through configure().
-class PluginOperatorHandle {
-public:
-    PluginOperatorHandle() = default;
-    PluginOperatorHandle(const FrameDAGOperatorDescriptorV1* d, void* h)
-        : desc(d), handle(h) {}
-    ~PluginOperatorHandle() { reset(); }
-
-    PluginOperatorHandle(const PluginOperatorHandle&) = delete;
-    PluginOperatorHandle& operator=(const PluginOperatorHandle&) = delete;
-
-    PluginOperatorHandle(PluginOperatorHandle&& other) noexcept
-        : desc(other.desc), handle(other.handle) {
-        other.desc = nullptr;
-        other.handle = nullptr;
-    }
-    PluginOperatorHandle& operator=(PluginOperatorHandle&& other) noexcept {
-        if (this != &other) {
-            reset();
-            desc = other.desc;
-            handle = other.handle;
-            other.desc = nullptr;
-            other.handle = nullptr;
-        }
-        return *this;
-    }
-
-    void reset() {
-        if (desc && handle && desc->destroy) {
-            desc->destroy(handle);
-        }
-        handle = nullptr;
-        desc = nullptr;
-    }
-
-    const FrameDAGOperatorDescriptorV1* desc = nullptr;
-    void* handle = nullptr;
-};
-
 struct NodeInstance {
     std::string id;
     std::string type;
-    PluginOperatorHandle op;
     nlohmann::json config;
     EventPolicySettings eventPolicy;
     std::unordered_map<std::string, EventThrottleState> eventThrottle;
@@ -166,15 +125,12 @@ public:
                                  framedag::worker::DebugFrameReply& replyOut);
 
 private:
-    static bool isVirtualSourceOrSink(const std::string& type);
     void sourceLoop(std::stop_token st);
     void processLoop(std::stop_token st);
     void executePacket(framedag_core::FramePacket& pkt,
                        std::vector<framedag::common::NodeDebugOutput>* debugOut,
                        std::vector<framedag::common::FrameDAGEvent>* eventsOut);
-    void executeTypedPacket(framedag_core::FramePacket& pkt,
-                            std::vector<framedag::common::NodeDebugOutput>* debugOut,
-                            std::vector<framedag::common::FrameDAGEvent>* eventsOut);
+    NodeInstance& eventNodeFor(const typed_graph::PluginNodeTrace& trace);
 
     std::string m_deploymentId;
     std::string m_pipelineId;
@@ -203,9 +159,9 @@ private:
     void flushPreRollToQueue();
 
     framedag_core::DagSpec m_spec;
-    std::unique_ptr<typed_graph::GraphRuntime> m_typedGraph;
-    std::string m_lastTypedError;
-    std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_nodes;
+    std::unique_ptr<typed_graph::GraphRuntime> m_graph;
+    std::string m_lastGraphError;
+    std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_eventNodes;
     std::string m_sourceType = "source.test_pattern";
     nlohmann::json m_sourceConfig = nlohmann::json::object();
     EventPolicySettings m_pipelineEventPolicy;

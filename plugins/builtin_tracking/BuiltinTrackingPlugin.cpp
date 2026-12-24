@@ -17,7 +17,8 @@
 
 #include <nlohmann/json.hpp>
 
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
+#include "framedag_operator_cpp.h"
 
 namespace {
 
@@ -615,81 +616,56 @@ int heProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     }
 }
 
-static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
+FRAMEDAG_TYPED_WRAPPER(bt, btCreate, btConfigure, btProcess, btDestroy)
+FRAMEDAG_TYPED_WRAPPER(zr, zrCreate, zrConfigure, zrProcess, zrDestroy)
+FRAMEDAG_TYPED_WRAPPER(he, heCreate, heConfigure, heProcess, heDestroy)
 
-static constexpr char kBtSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "track_thresh": { "type": "number", "title": "高置信度阈值", "default": 0.5, "minimum": 0.1, "maximum": 0.99 },
-    "match_iou": { "type": "number", "title": "IoU 匹配阈值", "default": 0.3, "minimum": 0.05, "maximum": 0.9 },
-    "max_lost": { "type": "integer", "title": "最大丢失帧数", "default": 30, "minimum": 1, "maximum": 300 }
-  }
-})JSON";
+static const FrameDAGNodePort kBtIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("track_thresh", "Float", "高置信度阈值", "0.5", R"({"minimum":0.1,"maximum":0.99})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("match_iou", "Float", "IoU 匹配阈值", "0.3", R"({"minimum":0.05,"maximum":0.9})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("max_lost", "Int", "最大丢失帧数", "30", R"({"minimum":1,"maximum":300})", "{}"),
+};
+static const FrameDAGNodePort kZrIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("debounce_ms", "Int", "告警防抖(ms)", "1500", R"({"minimum":0,"maximum":60000})", "{}"),
+    FRAMEDAG_PORT_PARAM("zones", "Json", "电子围栏多边形 ROI", "[]", "{}", R"({"widget":"textarea"})"),
+};
+static const FrameDAGNodePort kHeIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("min_conf", "Float", "最低采集置信度", "0.25", R"({"minimum":0.0,"maximum":1.0})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_conf", "Float", "最高采集置信度", "0.65", R"({"minimum":0.0,"maximum":1.0})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_per_min", "Int", "每分钟上限", "12", R"({"minimum":1,"maximum":120})", "{}"),
+};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
 
-static constexpr char kZrSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "debounce_ms": { "type": "integer", "title": "告警防抖(ms)", "default": 1500, "minimum": 0, "maximum": 60000 },
-    "zones": {
-      "type": "array",
-      "title": "电子围栏多边形 ROI",
-      "default": []
-    }
-  }
-})JSON";
-
-static constexpr char kHeSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "min_conf": { "type": "number", "title": "最低采集置信度", "default": 0.25, "minimum": 0.0, "maximum": 1.0 },
-    "max_conf": { "type": "number", "title": "最高采集置信度", "default": 0.65, "minimum": 0.0, "maximum": 1.0 },
-    "max_per_min": { "type": "integer", "title": "每分钟上限", "default": 12, "minimum": 1, "maximum": 120 }
-  }
-})JSON";
-
-static const FrameDAGOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "track.bytetrack",
-        "ByteTrack 多目标跟踪",
-        "logic",
-        "cpp",
-        "双阶段高低置信度 IoU + 恒速预测目标跟踪，分配稳定 track_id",
-        kBtSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        btCreate, btConfigure, btConfigure, btProcess, btDestroy,
+        "track.bytetrack", "ByteTrack 多目标跟踪", "logic", "cpp",
+        "双阶段高低置信度 IoU + 恒速预测目标跟踪，分配稳定 track_id", "none",
+        kBtIn, std::size(kBtIn), kFrameOut, std::size(kFrameOut),
+        btTypedCreate, btTypedConfigure, btTypedConfigure, btTypedProcess,
+        btTypedDestroy, btTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "rule.polygon_zone",
-        "多边形 ROI 区域入侵",
-        "logic",
-        "cpp",
-        "射线法判断目标中心是否进入告警区域，支持防抖与在线热绘 ROI",
-        kZrSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        zrCreate, zrConfigure, zrConfigure, zrProcess, zrDestroy,
+        "rule.polygon_zone", "多边形 ROI 区域入侵", "logic", "cpp",
+        "射线法判断目标中心是否进入告警区域，支持防抖与在线热绘 ROI", "none",
+        kZrIn, std::size(kZrIn), kFrameOut, std::size(kFrameOut),
+        zrTypedCreate, zrTypedConfigure, zrTypedConfigure, zrTypedProcess,
+        zrTypedDestroy, zrTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "sink.hard_example",
-        "难例自动回流采样",
-        "sink",
-        "cpp",
-        "按置信度区间与限流规则自动标记低置信度难例样本，供 YOLO/COCO 导出",
-        kHeSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        heCreate, heConfigure, heConfigure, heProcess, heDestroy,
+        "sink.hard_example", "难例自动回流采样", "sink", "cpp",
+        "按置信度区间与限流规则自动标记低置信度难例样本，供 YOLO/COCO 导出", "none",
+        kHeIn, std::size(kHeIn), kFrameOut, std::size(kFrameOut),
+        heTypedCreate, heTypedConfigure, heTypedConfigure, heTypedProcess,
+        heTypedDestroy, heTypedRelease,
     },
 };
 
 } // namespace
 
-extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

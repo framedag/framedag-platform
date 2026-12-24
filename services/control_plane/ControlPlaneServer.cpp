@@ -274,12 +274,9 @@ nlohmann::json operatorProtoToJson(const framedag::common::OperatorDescriptor& o
         {"category", op.category()},
         {"runtime", op.runtime()},
         {"description", op.description()},
-        {"configJsonSchema", parseJsonSafe(op.config_json_schema(), nlohmann::json::object())},
         {"inputPorts", std::move(ins)},
         {"outputPorts", std::move(outs)},
-        {"nodeVersion", op.node_version()},
         {"spatialEffect", op.spatial_effect()},
-        {"nodeKind", op.node_kind().empty() ? "legacy" : op.node_kind()},
     };
     return out;
 }
@@ -345,8 +342,8 @@ nlohmann::json protoEventToPublicJson(const framedag::common::FrameDAGEvent& e)
 nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
     if (!dag.is_object() || !dag.contains("nodes") || !dag["nodes"].is_array()) return dag;
     for (auto& n : dag["nodes"]) {
-        if (!n.is_object() || !n.contains("config") || !n["config"].is_object()) continue;
-        auto& cfg = n["config"];
+        if (!n.is_object() || !n.contains("inputs") || !n["inputs"].is_object()) continue;
+        auto& cfg = n["inputs"];
         if (!cfg.contains("model_id") || !cfg["model_id"].is_string()) continue;
         auto mdl = store.findModel(cfg["model_id"].get<std::string>());
         if (!mdl) continue;
@@ -386,6 +383,43 @@ nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
                 }
             }
         }
+    }
+    return dag;
+}
+
+nlohmann::json injectCustomOperators(nlohmann::json dag, MetadataStore& store) {
+    if (!dag.is_object()) return dag;
+    std::vector<std::string> names;
+    auto collect = [&](const nlohmann::json& nodes) {
+        if (!nodes.is_array()) return;
+        for (const auto& n : nodes) {
+            if (!n.is_object()) continue;
+            const std::string type = n.value("type", "");
+            if (type.rfind("python.", 0) != 0) continue;
+            if (!n.contains("inputs") || !n["inputs"].is_object()) continue;
+            const auto& in = n["inputs"];
+            if (!in.contains("operator") || !in["operator"].is_string()) continue;
+            const std::string op = in["operator"].get<std::string>();
+            if (op.empty()) continue;
+            if (std::find(names.begin(), names.end(), op) == names.end()) names.push_back(op);
+        }
+    };
+    collect(dag.value("nodes", nlohmann::json::array()));
+    if (dag.contains("groups") && dag["groups"].is_object()) {
+        for (const auto& [_, def] : dag["groups"].items()) {
+            if (def.is_object()) collect(def.value("nodes", nlohmann::json::array()));
+        }
+    }
+    nlohmann::json bundled = nlohmann::json::array();
+    for (const auto& name : names) {
+        auto op = store.findCustomOperator(name);
+        if (!op) continue;
+        bundled.push_back({{"name", name}, {"source", op->value("source", "")}});
+    }
+    if (!bundled.empty()) {
+        dag["custom_operators"] = std::move(bundled);
+    } else if (dag.contains("custom_operators")) {
+        dag.erase("custom_operators");
     }
     return dag;
 }
@@ -2667,6 +2701,73 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
 }
 
 bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
+    // Custom Python operator definitions (used by python.custom_op nodes)
+    {
+        static const std::regex customOpRe("^/v1/custom-operators(?:/([^/]+))?$");
+        std::smatch m;
+        if (std::regex_match(rc.path, m, customOpRe)) {
+            const bool item = m[1].matched;
+            if (rc.req.method() == http::verb::get && !item) {
+                if (!rc.requireScope("pipelines:read")) return true;
+                rc.send(makeJsonResp(http::status::ok,
+                                  {{"customOperators", m_store.listCustomOperators()}},
+                                  rc.cors));
+                return true;
+            }
+            if (rc.req.method() == http::verb::post && !item) {
+                if (!rc.requireScope("pipelines:write")) return true;
+                nlohmann::json body;
+                if (!rc.parseBody(body)) return true;
+                const std::string id = body.value("id", body.value("name", ""));
+                if (id.empty() || !std::regex_match(id, std::regex("^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"))) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                      {{"error", "invalid_operator_id"}}, rc.cors));
+                    return true;
+                }
+                const std::string source = body.value("source", "");
+                if (source.empty() || source.size() > 512 * 1024) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                      {{"error", "invalid_source"}}, rc.cors));
+                    return true;
+                }
+                nlohmann::json op = {
+                    {"id", id},
+                    {"name", body.value("name", id)},
+                    {"description", body.value("description", "")},
+                    {"source", source},
+                };
+                if (!m_store.upsertCustomOperator(op)) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                      {{"error", "persist_failed"}}, rc.cors));
+                    return true;
+                }
+                if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                            "custom_operator.upsert", id, "ok")) {
+                    spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+                }
+                auto saved = m_store.findCustomOperator(id);
+                rc.send(makeJsonResp(http::status::ok, saved ? *saved : op, rc.cors));
+                return true;
+            }
+            if (rc.req.method() == http::verb::get && item) {
+                if (!rc.requireScope("pipelines:read")) return true;
+                auto op = m_store.findCustomOperator(m[1].str());
+                if (!op) {
+                    rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                    return true;
+                }
+                rc.send(makeJsonResp(http::status::ok, *op, rc.cors));
+                return true;
+            }
+            if (rc.req.method() == http::verb::delete_ && item) {
+                if (!rc.requireScope("pipelines:write")) return true;
+                const bool ok = m_store.deleteCustomOperator(m[1].str());
+                rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
+                                  {{"ok", ok}}, rc.cors));
+                return true;
+            }
+        }
+    }
     // Pipelines
     if (rc.req.method() == http::verb::get && rc.path == "/v1/pipelines") {
         if (!rc.requireScope("pipelines:read")) return true;
@@ -2775,7 +2876,9 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                 auto dec = framedag_auth::base64Decode(body["imageBase64"].get<std::string>());
                 if (dec) imageBytes = std::move(*dec);
             }
-            auto dagJson = applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store);
+            auto dagJson = injectCustomOperators(
+                applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store),
+                m_store);
             auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
             grpc::ClientContext ctx;
             setRpcDeadline(ctx, std::chrono::seconds(30));
@@ -2882,9 +2985,9 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             for (auto& n : dag["nodes"]) {
                 if (n.value("type", "").rfind("source.", 0) == 0) {
                     n["type"] = "source.managed_stream";
-                    n["config"] = {{"stream_id", streamId}};
+                    n["inputs"] = {{"stream_id", streamId}};
                     if (inputDefs.size() > 1) {
-                        n["config"]["inputs"] = sourceInputsJson;
+                        n["inputs"]["inputs"] = sourceInputsJson;
                     }
                     break;
                 }
@@ -2920,7 +3023,8 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             framedag::worker::DeployRequest dreq;
             dreq.set_deployment_id(depId);
             dreq.set_pipeline_id(pipeId);
-            dreq.set_pipeline_json(applyModelMetadata(dag, m_store).dump());
+            dreq.set_pipeline_json(
+                injectCustomOperators(applyModelMetadata(dag, m_store), m_store).dump());
             for (const auto& [mid, mp] : collectModelPaths()) {
                 (*dreq.mutable_model_paths())[mid] = mp;
             }
@@ -3013,7 +3117,8 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
                 framedag::worker::DeployRequest dreq;
                 dreq.set_deployment_id(depId);
                 dreq.set_pipeline_id(d->value("pipelineId", ""));
-                dreq.set_pipeline_json(applyModelMetadata((*d)["dag"], m_store).dump());
+                dreq.set_pipeline_json(
+                    injectCustomOperators(applyModelMetadata((*d)["dag"], m_store), m_store).dump());
                 for (const auto& [mid, mp] : collectModelPaths()) {
                     (*dreq.mutable_model_paths())[mid] = mp;
                 }
@@ -3066,11 +3171,11 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             if (dag.contains("nodes") && dag["nodes"].is_array()) {
                 for (auto& n : dag["nodes"]) {
                     if (n.value("id", "") == nodeId) {
-                        if (!n.contains("config") || !n["config"].is_object()) {
-                            n["config"] = nlohmann::json::object();
+                        if (!n.contains("inputs") || !n["inputs"].is_object()) {
+                            n["inputs"] = nlohmann::json::object();
                         }
                         for (auto it = patch.begin(); it != patch.end(); ++it) {
-                            n["config"][it.key()] = it.value();
+                            n["inputs"][it.key()] = it.value();
                         }
                     }
                 }

@@ -18,7 +18,7 @@ framedag-platform/
 ├── brand/framedag-mark.svg     # 品牌图形标识
 ├── proto/                      # gRPC / Protobuf 契约 (FrameDAGWorkerService / FrameDAGControlService)
 ├── libs/
-│   ├── framedag_sdk/           # 稳定 C ABI v1 算子插件接口 (framedag_register_operators)
+│   ├── framedag_sdk/           # 类型化 C ABI 算子插件接口 (framedag_register_operators)
 │   ├── framedag_infer/         # 公共推理预处理/后处理（Letterbox、YOLO/NMS、分类、后端选项）
 │   ├── framedag_ort/           # ONNX Runtime Execution Provider 配置与 CPU 回退
 │   ├── framedag_auth/          # Ed25519 JWT, scrypt, framedag_sk_ API Key, OIDC/JWKS, CredentialVault (AES-256-GCM)
@@ -117,7 +117,7 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
   热更新和单帧 per-port 预览调试。
 - **自定义算法节点**：`python.custom_op` 从 `operator_dir` 动态加载用户 `@operator` Python
   文件，支持用 `with_image` 输出 BGR8/RGB8/GRAY8 图像并通过 annotations 返回结构化结果；
-  示例见 `python_sandbox/custom_operators/custom_example_py.py`。旧 C++ 推理/CV 插件无需修改
+  示例见 `python_sandbox/custom_operators/custom_example_py.py`。现有 C++ 推理/CV 插件无需修改
   即可与图像节点混排。
 - **Studio 节点编辑器**：多端口类型化节点、按类型着色/形状的句柄、节点内联参数控件、类型
   连线校验、分类搜索节点库、节点位置持久化以及调试端口切换。

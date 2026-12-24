@@ -27,7 +27,8 @@
 #include <opencv2/imgproc.hpp>
 
 #include "InferenceCommon.h"
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
+#include "framedag_operator_cpp.h"
 
 namespace {
 
@@ -1344,65 +1345,58 @@ int clsProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     }
 }
 
-static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
+FRAMEDAG_TYPED_WRAPPER(yolo, yoloCreate, yoloConfigure, yoloProcess, yoloDestroy)
+FRAMEDAG_TYPED_WRAPPER(cls, clsCreate, clsConfigure, clsProcess, clsDestroy)
 
-static constexpr char kYoloSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "model_id": { "type": "string", "title": "模型 ID", "default": "" },
-    "model_path": { "type": "string", "title": "ONNX 模型路径", "default": "" },
-    "precision": { "type": "string", "title": "TensorRT 精度", "enum": ["fp32", "fp16"], "default": "fp32" },
-    "workspace_mb": { "type": "integer", "title": "Workspace (MB)", "default": 1024, "minimum": 64 },
-    "device_id": { "type": "integer", "title": "CUDA 设备 ID", "default": 0, "minimum": 0 },
-    "cache_dir": { "type": "string", "title": "Engine 缓存目录", "default": "" },
-    "conf": { "type": "number", "title": "置信度阈值", "default": 0.35 },
-    "iou": { "type": "number", "title": "NMS IoU 阈值", "default": 0.5 }
-  }
-})JSON";
+static constexpr const char* kTrtPrecisions = R"({"enum":["fp32","fp16"]})";
+static const FrameDAGNodePort kTrtYoloIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "ONNX 模型路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("precision", "Enum", "TensorRT 精度", "\"fp32\"", kTrtPrecisions, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("workspace_mb", "Int", "Workspace (MB)", "1024", R"({"minimum":64})", "{}"),
+    FRAMEDAG_PORT_PARAM("device_id", "Int", "CUDA 设备 ID", "0", R"({"minimum":0})", "{}"),
+    FRAMEDAG_PORT_PARAM("cache_dir", "String", "Engine 缓存目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_width", "Int", "输入宽度", "640", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("input_height", "Int", "输入高度", "640", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", R"(["object","defect","person"])", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("conf", "Float", "置信度阈值", "0.35", R"({"minimum":0.01,"maximum":0.99})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("iou", "Float", "NMS IoU 阈值", "0.5", R"({"minimum":0.05,"maximum":0.95})", R"({"widget":"slider","step":0.01})"),
+};
+static const FrameDAGNodePort kTrtClsIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "ONNX 模型路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("precision", "Enum", "TensorRT 精度", "\"fp32\"", kTrtPrecisions, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("workspace_mb", "Int", "Workspace (MB)", "1024", R"({"minimum":64})", "{}"),
+    FRAMEDAG_PORT_PARAM("device_id", "Int", "CUDA 设备 ID", "0", R"({"minimum":0})", "{}"),
+    FRAMEDAG_PORT_PARAM("cache_dir", "String", "Engine 缓存目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_width", "Int", "输入宽度", "224", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("input_height", "Int", "输入高度", "224", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", R"(["ok","ng"])", "{}", R"({"widget":"textarea"})"),
+};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
 
-static constexpr char kClsSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "model_id": { "type": "string", "title": "模型 ID", "default": "" },
-    "model_path": { "type": "string", "title": "ONNX 模型路径", "default": "" },
-    "precision": { "type": "string", "title": "TensorRT 精度", "enum": ["fp32", "fp16"], "default": "fp32" },
-    "workspace_mb": { "type": "integer", "title": "Workspace (MB)", "default": 1024, "minimum": 64 },
-    "device_id": { "type": "integer", "title": "CUDA 设备 ID", "default": 0, "minimum": 0 },
-    "cache_dir": { "type": "string", "title": "Engine 缓存目录", "default": "" }
-  }
-})JSON";
-
-static const FrameDAGOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "trt.yolo_detect",
-        "TensorRT 目标检测 (YOLO)",
-        "ai_infer",
-        "cpp",
-        "NVIDIA TensorRT 通用目标检测（FP16/FP32、Engine 缓存、Letterbox + NMS）",
-        kYoloSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        yoloCreate, yoloConfigure, yoloConfigure, yoloProcess, yoloDestroy,
+        "trt.yolo_detect", "TensorRT 目标检测 (YOLO)", "ai_infer", "cpp",
+        "NVIDIA TensorRT 通用目标检测（FP16/FP32、Engine 缓存、Letterbox + NMS）", "none",
+        kTrtYoloIn, std::size(kTrtYoloIn), kFrameOut, std::size(kFrameOut),
+        yoloTypedCreate, yoloTypedConfigure, yoloTypedConfigure, yoloTypedProcess,
+        yoloTypedDestroy, yoloTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "trt.classifier",
-        "TensorRT 图像分类",
-        "ai_infer",
-        "cpp",
-        "NVIDIA TensorRT 图像分类与 OK/NG 质量判别",
-        kClsSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        clsCreate, clsConfigure, clsConfigure, clsProcess, clsDestroy,
+        "trt.classifier", "TensorRT 图像分类", "ai_infer", "cpp",
+        "NVIDIA TensorRT 图像分类与 OK/NG 质量判别", "none",
+        kTrtClsIn, std::size(kTrtClsIn), kFrameOut, std::size(kFrameOut),
+        clsTypedCreate, clsTypedConfigure, clsTypedConfigure, clsTypedProcess,
+        clsTypedDestroy, clsTypedRelease,
     },
 };
 
 } // namespace
 
-extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

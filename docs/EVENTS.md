@@ -128,7 +128,7 @@ emit_event(
 
 ### 事件策略 (`event_policy`)
 
-可在 Pipeline 根节点或单个算子 `config` 中配置。默认开启自动事件提取并对每个
+可在 Pipeline 根节点或单个算子 `inputs` 中配置。默认开启自动事件提取并对每个
 `node+eventType+groupKey` 以 1 秒间隔节流，避免逐帧刷屏。
 
 ```json

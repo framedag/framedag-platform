@@ -99,14 +99,12 @@ bool DagSpec::parseAndValidate(std::string_view jsonStr,
 bool DagSpec::parseAndValidate(const json& j, DagSpec& outSpec, std::string& errorOut)
 {
     DagSpec spec;
-    if (!readString(j, "schema_version", spec.schemaVersion, errorOut) ||
-        !readString(j, "id", spec.id, errorOut) ||
+    if (!readString(j, "id", spec.id, errorOut) ||
         !readString(j, "name", spec.name, errorOut) ||
         !readString(j, "execution_mode", spec.executionMode, errorOut) ||
         !readString(j, "version", spec.version, errorOut)) {
         return false;
     }
-    if (spec.schemaVersion.empty()) spec.schemaVersion = "1.0";
     if (spec.executionMode.empty()) spec.executionMode = "realtime_stream";
     if (spec.executionMode != "realtime_stream" && spec.executionMode != "strict_deterministic") {
         errorOut = "execution_mode must be 'realtime_stream' or 'strict_deterministic'";
@@ -142,8 +140,7 @@ bool DagSpec::parseAndValidate(const json& j, DagSpec& outSpec, std::string& err
         }
         DagNodeSpec node;
         if (!readString(nj, "id", node.id, errorOut, true) ||
-            !readString(nj, "type", node.type, errorOut, true) ||
-            !readString(nj, "version", node.version, errorOut)) {
+            !readString(nj, "type", node.type, errorOut, true)) {
             return false;
         }
         if (node.id.empty() || node.type.empty()) {
@@ -153,13 +150,6 @@ bool DagSpec::parseAndValidate(const json& j, DagSpec& outSpec, std::string& err
         if (nodeIndex.contains(node.id)) {
             errorOut = "Duplicate node id: " + node.id;
             return false;
-        }
-        if (nj.contains("config") && !nj["config"].is_null()) {
-            if (!nj["config"].is_object()) {
-                errorOut = "Node '" + node.id + "' config must be an object";
-                return false;
-            }
-            node.config = nj["config"];
         }
         if (nj.contains("inputs") && !nj["inputs"].is_null()) {
             if (!nj["inputs"].is_object()) {

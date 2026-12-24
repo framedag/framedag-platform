@@ -534,6 +534,14 @@ CREATE TABLE IF NOT EXISTS model_benchmarks (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS custom_operators (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pipelines (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -865,7 +873,6 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
     const int64_t ts = nowMs();
 
     nlohmann::json demo1 = {
-        {"schema_version", "1.0"},
         {"id", "industrial-defect-demo"},
         {"name", "产线轮廓缺陷检测 + 追踪 + 区域入侵"},
         {"execution_mode", "realtime_stream"},
@@ -874,19 +881,19 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
          nlohmann::json::array({
              {{"id", "src"},
               {"type", "source.test_pattern"},
-              {"config", {{"width", 640}, {"height", 360}, {"fps", 15}}}},
+              {"inputs", {{"width", 640}, {"height", 360}, {"target_fps", 15}}}},
              {{"id", "prep"},
               {"type", "cv.preprocess"},
-              {"config", {{"blur_kernel", 3}}}},
+              {"inputs", {{"blur_kernel", 3}}}},
              {{"id", "contour"},
               {"type", "cv.threshold_contour"},
-              {"config", {{"threshold", 150}, {"min_area", 400}, {"label", "part"}}}},
+              {"inputs", {{"threshold", 150}, {"min_area", 400}, {"label", "part"}}}},
              {{"id", "track"},
               {"type", "track.bytetrack"},
-              {"config", {{"track_thresh", 0.4}, {"match_iou", 0.25}, {"max_lost", 15}}}},
+              {"inputs", {{"track_thresh", 0.4}, {"match_iou", 0.25}, {"max_lost", 15}}}},
              {{"id", "zone"},
               {"type", "rule.polygon_zone"},
-              {"config",
+              {"inputs",
                {{"debounce_ms", 2000},
                 {"zones",
                  nlohmann::json::array({{{"name", "警戒检测区"},
@@ -895,11 +902,11 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
                                               {{160, 72}, {500, 72}, {500, 306}, {160, 306}})}}})}}}},
              {{"id", "measure"},
               {"type", "cv.geometry_measure"},
-              {"config", {{"mm_per_pixel", 0.25}, {"min_width_mm", 5.0}, {"max_width_mm", 90.0}}}},
+              {"inputs", {{"mm_per_pixel", 0.25}, {"min_width_mm", 5.0}, {"max_width_mm", 90.0}}}},
              {{"id", "hard"},
               {"type", "sink.hard_example"},
-              {"config", {{"min_conf", 0.2}, {"max_conf", 0.95}, {"max_per_min", 15}}}},
-             {{"id", "preview"}, {"type", "sink.whip_preview"}, {"config", {}}},
+              {"inputs", {{"min_conf", 0.2}, {"max_conf", 0.95}, {"max_per_min", 15}}}},
+             {{"id", "preview"}, {"type", "sink.whip_preview"}, {"inputs", {}}},
          })},
         {"edges",
          nlohmann::json::array({
@@ -914,7 +921,6 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
     };
 
     nlohmann::json demo2 = {
-        {"schema_version", "1.0"},
         {"id", "python-sandbox-demo"},
         {"name", "混合 CV + Python SHM 边缘缺陷算子"},
         {"execution_mode", "realtime_stream"},
@@ -923,18 +929,18 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
          nlohmann::json::array({
              {{"id", "src"},
               {"type", "source.test_pattern"},
-              {"config", {{"width", 640}, {"height", 360}, {"fps", 10}}}},
+              {"inputs", {{"width", 640}, {"height", 360}, {"target_fps", 10}}}},
              {{"id", "prep"},
               {"type", "cv.preprocess"},
-              {"config", {{"blur_kernel", 3}}}},
+              {"inputs", {{"blur_kernel", 3}}}},
              {{"id", "py_edge"},
               {"type", "python.sandbox_op"},
-              {"config",
+              {"inputs",
                {{"operator", "edge_defect_py"},
                 {"edge_threshold", 40},
                 {"min_area", 300},
                 {"timeout_ms", 2000}}}},
-             {{"id", "preview"}, {"type", "sink.whip_preview"}, {"config", {}}},
+             {{"id", "preview"}, {"type", "sink.whip_preview"}, {"inputs", {}}},
          })},
         {"edges",
          nlohmann::json::array({
@@ -1558,6 +1564,73 @@ nlohmann::json MetadataStore::listModelBenchmarks(const std::string& modelId) {
     }
     rowsFinished(rc, stmt, "listModelBenchmarks");
     return arr;
+}
+
+bool MetadataStore::upsertCustomOperator(const nlohmann::json& op) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string id = op.value("id", op.value("name", ""));
+    if (id.empty()) return false;
+    const std::string name = op.value("name", id);
+    const std::string description = op.value("description", "");
+    const std::string source = op.value("source", "");
+    const int64_t ts = nowMs();
+    auto stmt = prepareSql(
+        "INSERT INTO custom_operators (id, name, description, source, updated_at_ms) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "name=excluded.name, description=excluded.description, source=excluded.source, "
+        "updated_at_ms=excluded.updated_at_ms;");
+    if (!stmt || !bindParams(stmt, "upsertCustomOperator", id, name, description, source, ts) ||
+        !stepDone(stmt, "upsertCustomOperator")) {
+        return false;
+    }
+    return true;
+}
+
+std::optional<nlohmann::json> MetadataStore::findCustomOperator(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql(
+        "SELECT id, name, description, source, updated_at_ms FROM custom_operators WHERE id=?;");
+    if (!stmt) return std::nullopt;
+    if (!bindParams(stmt, "findCustomOperator", id)) return std::nullopt;
+    if (!stepRow(stmt, "findCustomOperator")) return std::nullopt;
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"description", colText(stmt, 2)},
+        {"source", colText(stmt, 3)},
+        {"updatedAt", sqlite3_column_int64(stmt, 4)},
+    };
+}
+
+nlohmann::json MetadataStore::listCustomOperators() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    auto stmt = prepareSql(
+        "SELECT id, name, description, source, updated_at_ms FROM custom_operators "
+        "ORDER BY updated_at_ms DESC, id ASC;");
+    if (!stmt) return arr;
+    int rc = SQLITE_OK;
+    while ((rc = stmt.step()) == SQLITE_ROW) {
+        arr.push_back({
+            {"id", colText(stmt, 0)},
+            {"name", colText(stmt, 1)},
+            {"description", colText(stmt, 2)},
+            {"source", colText(stmt, 3)},
+            {"updatedAt", sqlite3_column_int64(stmt, 4)},
+        });
+    }
+    rowsFinished(rc, stmt, "listCustomOperators");
+    return arr;
+}
+
+bool MetadataStore::deleteCustomOperator(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql("DELETE FROM custom_operators WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "deleteCustomOperator", id) ||
+        !stepDone(stmt, "deleteCustomOperator")) {
+        return false;
+    }
+    return sqlite3_changes(m_db) > 0;
 }
 
 bool MetadataStore::insertPipeline(const nlohmann::json& p, const std::string& note) {

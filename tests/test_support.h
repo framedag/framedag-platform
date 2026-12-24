@@ -20,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +34,7 @@
 #include <sstream>
 #include <stop_token>
 #include <string>
+#include <nlohmann/json.hpp>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -42,7 +44,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
 
 namespace framedag_test {
 
@@ -249,15 +251,23 @@ private:
     int fd_ = -1;
 };
 
+inline void releaseTestOutput(FrameDAGFrameContext* ctx) {
+    if (!ctx) return;
+    delete[] ctx->out_annotations_json;
+    ctx->out_annotations_json = nullptr;
+    delete[] ctx->out_image_data;
+    ctx->out_image_data = nullptr;
+}
+
 class PluginHandle {
 public:
     PluginHandle() = default;
-    PluginHandle(const FrameDAGOperatorDescriptorV1* desc, void* handle)
+    PluginHandle(const FrameDAGNodeDescriptor* desc, void* handle)
         : desc_(desc), handle_(handle) {}
 
-    static PluginHandle create(const FrameDAGOperatorDescriptorV1* desc) {
+    static PluginHandle create(const FrameDAGNodeDescriptor* desc) {
         if (!desc || !desc->create) return {};
-        return PluginHandle(desc, desc->create());
+        return PluginHandle(desc, desc->create(desc));
     }
 
     ~PluginHandle() { reset(); }
@@ -266,15 +276,125 @@ public:
     PluginHandle& operator=(const PluginHandle&) = delete;
 
     PluginHandle(PluginHandle&& other) noexcept
-        : desc_(other.desc_), handle_(other.releaseRaw()) {}
+        : desc_(other.desc_), handle_(other.releaseRaw()), configured_(std::move(other.configured_)) {}
 
     PluginHandle& operator=(PluginHandle&& other) noexcept {
         if (this != &other) {
             reset();
             desc_ = other.desc_;
             handle_ = other.releaseRaw();
+            configured_ = std::move(other.configured_);
         }
         return *this;
+    }
+
+    int configure(const char* json, char* err, size_t len) {
+        if (!desc_ || !desc_->configure) return -1;
+        const int rc = desc_->configure(handle_, json ? json : "{}", err, len);
+        if (rc == 0) configured_ = json ? json : "{}";
+        return rc;
+    }
+
+    // Calls the typed plugin ABI using values parsed from the last successful
+    // configure JSON (for scalar ports) and the FrameDAGFrameContext (for Frame
+    // inputs), then exposes the first Frame output through ctx.out_*.
+    int process(FrameDAGFrameContext& ctx, char* err, size_t len) {
+        if (!desc_ || !desc_->process || !handle_) return -1;
+        auto cfg = nlohmann::json::parse(configured_.empty() ? "{}" : configured_, nullptr, false);
+        if (cfg.is_discarded() || !cfg.is_object()) cfg = nlohmann::json::object();
+        std::deque<std::string> strings;
+        std::vector<std::vector<FrameDAGFrameInput>> frameLists(desc_->input_count);
+        std::vector<FrameDAGValue> ins(desc_->input_count);
+        for (size_t i = 0; i < desc_->input_count; ++i) {
+            const auto& p = desc_->inputs[i];
+            const std::string type = p.type ? p.type : "";
+            auto& v = ins[i];
+            if (type == "Frame") {
+                v.type = FRAMEDAG_VALUE_FRAME;
+                if (p.variadic && ctx.input_count > 0 && ctx.inputs) {
+                    auto& list = frameLists[i];
+                    for (size_t k = 0; k < ctx.input_count; ++k) {
+                        const auto& iv = ctx.inputs[k];
+                        FrameDAGFrameInput fi{};
+                        fi.name = iv.name;
+                        fi.stream_id = iv.stream_id;
+                        fi.frame_id = iv.frame_id;
+                        fi.timestamp_ns = iv.timestamp_ns;
+                        fi.image = iv.image;
+                        fi.annotations_json = iv.annotations_json;
+                        list.push_back(fi);
+                    }
+                    v.frames = list.data();
+                    v.frame_count = list.size();
+                }
+                v.image = ctx.image;
+                v.annotations_json = ctx.annotations_json;
+                v.frame_id = ctx.frame_id;
+                v.timestamp_ns = ctx.timestamp_ns;
+                v.stream_id = ctx.stream_id;
+                continue;
+            }
+            const std::string name = p.name ? p.name : "";
+            nlohmann::json val;
+            if (cfg.contains(name)) val = cfg[name];
+            else if (p.default_json && *p.default_json) {
+                val = nlohmann::json::parse(p.default_json, nullptr, false);
+            }
+            if (type == "Float") {
+                v.type = FRAMEDAG_VALUE_FLOAT;
+                v.float_value = val.is_number() ? val.get<double>() : 0.0;
+            } else if (type == "Int") {
+                v.type = FRAMEDAG_VALUE_INT;
+                v.int_value = val.is_number() ? val.get<int64_t>() : 0;
+            } else if (type == "Bool") {
+                v.type = FRAMEDAG_VALUE_BOOL;
+                v.bool_value = val.is_boolean() && val.get<bool>() ? 1 : 0;
+            } else if (type == "String" || type == "Enum") {
+                v.type = FRAMEDAG_VALUE_STRING;
+                strings.push_back(val.is_string() ? val.get<std::string>()
+                                                   : (val.is_null() ? "" : val.dump()));
+                v.string_value = strings.back().c_str();
+            } else if (type == "Json") {
+                v.type = FRAMEDAG_VALUE_JSON;
+                strings.push_back(val.is_null() ? std::string("null") : val.dump());
+                v.string_value = strings.back().c_str();
+            } else {
+                v.type = FRAMEDAG_VALUE_FRAME;
+            }
+        }
+        std::vector<FrameDAGValue> outs(desc_->output_count);
+        const int rc = desc_->process(handle_, ins.data(), ins.size(), outs.data(), outs.size(),
+                                      err, len);
+        if (rc != 0) {
+            if (desc_->release_outputs) desc_->release_outputs(outs.data(), outs.size());
+            return rc;
+        }
+        if (!outs.empty() && outs[0].type == FRAMEDAG_VALUE_FRAME) {
+            if (outs[0].annotations_json) {
+                const size_t n = std::strlen(outs[0].annotations_json);
+                auto* buf = new char[n + 1];
+                std::memcpy(buf, outs[0].annotations_json, n + 1);
+                ctx.out_annotations_json = buf;
+            }
+            if (outs[0].image.data) {
+                const auto& im = outs[0].image;
+                const size_t rowBytes = static_cast<size_t>(im.width) * im.channels;
+                auto* buf = new uint8_t[rowBytes * static_cast<size_t>(im.height)];
+                for (int y = 0; y < im.height; ++y) {
+                    std::memcpy(buf + static_cast<size_t>(y) * rowBytes,
+                                im.data + static_cast<size_t>(y) * im.stride, rowBytes);
+                }
+                ctx.out_image_data = buf;
+                ctx.out_width = im.width;
+                ctx.out_height = im.height;
+                ctx.out_channels = im.channels;
+                ctx.out_stride = static_cast<int32_t>(rowBytes);
+                ctx.out_format = im.format;
+            }
+            ctx.release_output = releaseTestOutput;
+        }
+        if (desc_->release_outputs) desc_->release_outputs(outs.data(), outs.size());
+        return 0;
     }
 
     void* get() const { return handle_; }
@@ -286,6 +406,7 @@ public:
         }
         handle_ = nullptr;
         desc_ = nullptr;
+        configured_.clear();
     }
 
 private:
@@ -293,11 +414,13 @@ private:
         void* h = handle_;
         handle_ = nullptr;
         desc_ = nullptr;
+        configured_.clear();
         return h;
     }
 
-    const FrameDAGOperatorDescriptorV1* desc_ = nullptr;
+    const FrameDAGNodeDescriptor* desc_ = nullptr;
     void* handle_ = nullptr;
+    std::string configured_;
 };
 
 class ApiOutputGuard {

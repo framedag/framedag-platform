@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
 
 namespace framedag_core {
 
@@ -21,7 +21,7 @@ using DlHandle = std::unique_ptr<void, DlHandleDeleter>;
 
 struct LoadedOperator {
     // Non-owning: descriptor memory is owned by the loaded plugin library.
-    const FrameDAGOperatorDescriptorV1* descriptor = nullptr;
+    const FrameDAGNodeDescriptor* descriptor = nullptr;
     std::string sourcePath;
 };
 
@@ -38,7 +38,7 @@ public:
     [[nodiscard]] bool loadPluginFile(const std::string& soPath, std::string& errorOut);
     int loadPluginsFromDir(const std::string& dirPath, std::vector<std::string>& errorsOut);
 
-    const FrameDAGOperatorDescriptorV1* findOperator(std::string_view typeId) const;
+    const FrameDAGNodeDescriptor* findOperator(std::string_view typeId) const;
     std::vector<LoadedOperator> listOperators() const;
 
 private:

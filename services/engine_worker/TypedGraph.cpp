@@ -11,11 +11,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <regex>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -62,6 +66,11 @@ struct Frame {
     int64_t frameId = 0;
     int64_t timestampNs = 0;
     std::string streamId;
+    std::string name = "frame";
+};
+
+struct FrameList {
+    std::vector<Frame> frames;
 };
 
 struct Mask {
@@ -88,7 +97,7 @@ struct Transform2D {
     double ty = 0.0;
 };
 
-using Value = std::variant<Frame, Mask, double, int64_t, bool, std::string, Color, Transform2D>;
+using Value = std::variant<Frame, FrameList, Mask, double, int64_t, bool, std::string, json, Color, Transform2D>;
 
 bool isFinite(double v)
 {
@@ -293,28 +302,6 @@ void transformAnnotations(json& ann, const Transform2D& t)
     }
 }
 
-std::shared_ptr<const framedag_core::ImageBuffer> cloneImageBuffer(
-    const framedag_core::ImageBuffer& src)
-{
-    if (src.empty()) return nullptr;
-    if (src.format() == FRAMEDAG_PIX_FLOAT32_CHW || src.format() == FRAMEDAG_PIX_NV12 ||
-        src.format() == FRAMEDAG_PIX_I420) {
-        auto out = std::make_shared<framedag_core::ImageBuffer>(
-            framedag_core::ImageBuffer::fromCvMatCopy(src.toCvMatBgrClone(), FRAMEDAG_PIX_BGR8));
-        return out->empty() ? nullptr : out;
-    }
-    auto out = framedag_core::ImageBuffer::allocateCpu(src.width(), src.height(), src.format());
-    if (out.empty()) return nullptr;
-    const size_t rowBytes =
-        static_cast<size_t>(src.width()) * static_cast<size_t>(src.channels());
-    for (int y = 0; y < src.height(); ++y) {
-        std::memcpy(out.data() + static_cast<size_t>(y) * static_cast<size_t>(out.stride()),
-                    src.data() + static_cast<size_t>(y) * static_cast<size_t>(src.stride()),
-                    rowBytes);
-    }
-    return std::make_shared<framedag_core::ImageBuffer>(std::move(out));
-}
-
 cv::Mat frameMat(const Frame& f)
 {
     if (!f.image || f.image->empty()) return {};
@@ -504,7 +491,8 @@ PortSpec port(std::string name,
               bool literal = false,
               json defaultValue = json(),
               json valueSchema = json::object(),
-              json ui = json::object())
+              json ui = json::object(),
+              bool variadic = false)
 {
     PortSpec p;
     p.name = std::move(name);
@@ -512,15 +500,17 @@ PortSpec port(std::string name,
     p.type = type;
     p.required = required;
     p.literal = literal;
+    p.variadic = variadic;
     p.defaultValue = std::move(defaultValue);
     p.valueSchema = std::move(valueSchema);
     p.ui = std::move(ui);
     return p;
 }
 
-PortSpec outPort(std::string name, std::string label, ValueType type)
+PortSpec outPort(std::string name, std::string label, ValueType type, bool variadic = false)
 {
-    return port(std::move(name), std::move(label), type, false, false);
+    return port(std::move(name), std::move(label), type, false, false, json(), json::object(),
+                json::object(), variadic);
 }
 
 NodeDescriptor descriptor(std::string typeId,
@@ -827,6 +817,92 @@ std::vector<NodeDescriptor> buildDescriptors()
          port("mode", "模式", ValueType::Enum, false, true, "binary",
               enumSchema({"binary", "binary_inv"}),
               json{{"widget", "select"}})},
+        {outPort("frame", "图像帧", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "image.clahe", "CLAHE 对比度增强", "image.filter",
+        "限制对比度自适应直方图均衡（彩色图在亮度通道处理）", "none",
+        {frameIn(),
+         port("clip_limit", "对比度限制", ValueType::Float, false, true, 2.0,
+              numSchema(0.1, 40.0), sliderUi(0.1)),
+         port("tile_width", "网格宽度", ValueType::Int, false, true, 8, intSchema(1, 64)),
+         port("tile_height", "网格高度", ValueType::Int, false, true, 8, intSchema(1, 64))},
+        {outPort("frame", "图像帧", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "image.morphology", "形态学处理", "image.filter",
+        "腐蚀/膨胀/开运算/闭运算", "none",
+        {frameIn(),
+         port("op", "运算", ValueType::Enum, false, true, "open",
+              enumSchema({"erode", "dilate", "open", "close"}), json{{"widget", "select"}}),
+         port("kernel_size", "核大小", ValueType::Int, false, true, 3, intSchema(1, 31)),
+         port("iterations", "迭代次数", ValueType::Int, false, true, 1, intSchema(1, 10))},
+        {outPort("frame", "图像帧", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "image.lut", "查找表映射", "image.color",
+        "用 256 项查找表逐通道映射像素值（values 为 256 个 0..255 整数）", "none",
+        {frameIn(),
+         port("values", "LUT 数组", ValueType::Json, false, true, json::array(), json::object(),
+              json{{"widget", "textarea"}})},
+        {outPort("frame", "图像帧", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "image.affine", "仿射变换", "image.geometry",
+        "按 2x3 仿射矩阵 [a,b,tx,c,d,ty] 变换图像并同步 annotations/Mask", "transform",
+        {frameIn(),
+         port("matrix", "仿射矩阵 [a,b,tx,c,d,ty]", ValueType::Json, false, true,
+              json::array({1, 0, 0, 0, 1, 0}), json::object(),
+              json{{"widget", "textarea"}}),
+         port("width", "目标宽度 (0=原尺寸)", ValueType::Int, false, true, 0, intSchema(0, 16384)),
+         port("height", "目标高度 (0=原尺寸)", ValueType::Int, false, true, 0, intSchema(0, 16384)),
+         port("interpolation", "插值算法", ValueType::Enum, false, true, "linear",
+              enumSchema({"nearest", "linear", "cubic", "lanczos"}),
+              json{{"widget", "select"}}),
+         port("border", "边界模式", ValueType::Enum, false, true, "constant",
+              enumSchema({"constant", "replicate", "reflect"}),
+              json{{"widget", "select"}}),
+         port("mask", "输入 Mask（可选）", ValueType::Mask, false, false)},
+        {outPort("frame", "图像帧", ValueType::Frame), maskOut(), transformOut()}));
+
+    // ---- source / sink ----------------------------------------------------
+    d.push_back(descriptor(
+        "source.test_pattern", "合成测试流", "source",
+        "内置动态测试图案流", "none",
+        {port("width", "宽度", ValueType::Int, false, true, 640, intSchema(1, 8192)),
+         port("height", "高度", ValueType::Int, false, true, 360, intSchema(1, 8192)),
+         port("target_fps", "目标帧率", ValueType::Int, false, true, 15, intSchema(1, 120))},
+        {outPort("frame", "图像帧", ValueType::Frame),
+         outPort("frames", "多路图像帧", ValueType::Frame, true)}));
+
+    d.push_back(descriptor(
+        "source.video_or_rtsp", "RTSP / 视频文件源", "source",
+        "RTSP 或本地视频文件输入", "none",
+        {port("url", "RTSP / 文件路径", ValueType::String, false, true, ""),
+         port("target_fps", "采样帧率", ValueType::Int, false, true, 15, intSchema(1, 120))},
+        {outPort("frame", "图像帧", ValueType::Frame),
+         outPort("frames", "多路图像帧", ValueType::Frame, true)}));
+
+    d.push_back(descriptor(
+        "source.managed_stream", "托管视频流", "source",
+        "从 StreamHub 订阅一路或多路视频流", "none",
+        {port("stream_id", "视频流 ID", ValueType::String, false, true, ""),
+         port("inputs", "多流绑定 [{name,stream_id}]", ValueType::Json, false, true,
+              json::array(), json::object(), json{{"widget", "textarea"}})},
+        {outPort("frame", "图像帧", ValueType::Frame),
+         outPort("frames", "多路图像帧", ValueType::Frame, true)}));
+
+    d.push_back(descriptor(
+        "sink.whip_preview", "实时预览输出", "sink",
+        "实时画面与标注预览输出", "none",
+        {port("frame", "图像帧", ValueType::Frame, true, false),
+         port("portal_url", "Portal URL（可选）", ValueType::String, false, true, "")},
+        {outPort("frame", "图像帧", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "sink.event", "事件输出", "sink",
+        "事件派发终端", "none",
+        {port("frame", "图像帧", ValueType::Frame, true, false)},
         {outPort("frame", "图像帧", ValueType::Frame)}));
 
     return d;
@@ -1749,6 +1825,178 @@ bool execValueMath(const std::unordered_map<std::string, Value>& in,
     return true;
 }
 
+bool execClahe(const std::unordered_map<std::string, Value>& in,
+               std::unordered_map<std::string, Value>& out,
+               std::string& err)
+{
+    Frame f;
+    cv::Mat src;
+    FrameDAGPixelFormat fmt;
+    if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+    double clip = 2.0;
+    int64_t tw = 8, th = 8;
+    if (!getDouble(in, "clip_limit", clip) || !getInt(in, "tile_width", tw) ||
+        !getInt(in, "tile_height", th)) {
+        err = "image.clahe requires numeric clip_limit and integer tile sizes";
+        return false;
+    }
+    if (tw < 1 || th < 1 || tw > 64 || th > 64) {
+        err = "image.clahe tile size out of range";
+        return false;
+    }
+    cv::Ptr<cv::CLAHE> clahe =
+        cv::createCLAHE(std::clamp(clip, 0.1, 40.0), cv::Size(static_cast<int>(tw), static_cast<int>(th)));
+    cv::Mat dst;
+    if (src.channels() == 1) {
+        clahe->apply(src, dst);
+    } else {
+        cv::Mat ycc;
+        const int toYcc = (fmt == FRAMEDAG_PIX_RGB8) ? cv::COLOR_RGB2YCrCb : cv::COLOR_BGR2YCrCb;
+        const int fromYcc = (fmt == FRAMEDAG_PIX_RGB8) ? cv::COLOR_YCrCb2RGB : cv::COLOR_YCrCb2BGR;
+        cv::cvtColor(src, ycc, toYcc);
+        std::vector<cv::Mat> planes;
+        cv::split(ycc, planes);
+        clahe->apply(planes[0], planes[0]);
+        cv::merge(planes, ycc);
+        cv::cvtColor(ycc, dst, fromYcc);
+    }
+    Frame result = makeFrameFromMat(f, dst, fmt, false, Transform2D{}, f.space);
+    out["frame"] = std::move(result);
+    return true;
+}
+
+bool execMorphology(const std::unordered_map<std::string, Value>& in,
+                    std::unordered_map<std::string, Value>& out,
+                    std::string& err)
+{
+    Frame f;
+    cv::Mat src;
+    FrameDAGPixelFormat fmt;
+    if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+    std::string op = "open";
+    int64_t ksize = 3, iterations = 1;
+    if (!getString(in, "op", op) || !getInt(in, "kernel_size", ksize) ||
+        !getInt(in, "iterations", iterations)) {
+        err = "image.morphology requires enum op, integer kernel_size and iterations";
+        return false;
+    }
+    if (ksize < 1 || ksize > 31 || iterations < 1 || iterations > 10) {
+        err = "image.morphology kernel_size/iterations out of range";
+        return false;
+    }
+    const int k = static_cast<int>(ksize);
+    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k));
+    cv::Mat dst;
+    const int it = static_cast<int>(iterations);
+    if (op == "erode") cv::erode(src, dst, kernel, cv::Point(-1, -1), it);
+    else if (op == "dilate") cv::dilate(src, dst, kernel, cv::Point(-1, -1), it);
+    else if (op == "open") cv::morphologyEx(src, dst, cv::MORPH_OPEN, kernel, cv::Point(-1, -1), it);
+    else if (op == "close") cv::morphologyEx(src, dst, cv::MORPH_CLOSE, kernel, cv::Point(-1, -1), it);
+    else {
+        err = "unknown image.morphology op '" + op + "'";
+        return false;
+    }
+    Frame result = makeFrameFromMat(f, dst, fmt, false, Transform2D{}, f.space);
+    out["frame"] = std::move(result);
+    return true;
+}
+
+bool execLut(const std::unordered_map<std::string, Value>& in,
+             std::unordered_map<std::string, Value>& out,
+             std::string& err)
+{
+    Frame f;
+    cv::Mat src;
+    FrameDAGPixelFormat fmt;
+    if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+    auto it = in.find("values");
+    const json* jv = nullptr;
+    if (it != in.end()) jv = std::get_if<json>(&it->second);
+    if (!jv || !jv->is_array() || jv->empty()) {
+        out["frame"] = f;
+        return true;
+    }
+    if (jv->size() != 256) {
+        err = "image.lut values must contain exactly 256 integers";
+        return false;
+    }
+    cv::Mat lut(1, 256, CV_8UC1);
+    for (size_t i = 0; i < 256; ++i) {
+        if (!(*jv)[i].is_number()) {
+            err = "image.lut values must be integers";
+            return false;
+        }
+        lut.at<uint8_t>(0, static_cast<int>(i)) = static_cast<uint8_t>(
+            std::clamp(std::lround((*jv)[i].get<double>()), 0L, 255L));
+    }
+    cv::Mat dst;
+    cv::LUT(src, lut, dst);
+    Frame result = makeFrameFromMat(f, dst, fmt, false, Transform2D{}, f.space);
+    out["frame"] = std::move(result);
+    return true;
+}
+
+bool execAffine(const std::unordered_map<std::string, Value>& in,
+                std::unordered_map<std::string, Value>& out,
+                std::string& err)
+{
+    Frame f;
+    cv::Mat src;
+    FrameDAGPixelFormat fmt;
+    if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+    auto it = in.find("matrix");
+    const json* jm = (it == in.end()) ? nullptr : std::get_if<json>(&it->second);
+    if (!jm || !jm->is_array() || jm->size() != 6) {
+        err = "image.affine matrix must be [a,b,tx,c,d,ty]";
+        return false;
+    }
+    Transform2D t;
+    double vals[6] = {};
+    for (size_t i = 0; i < 6; ++i) {
+        if (!(*jm)[i].is_number()) {
+            err = "image.affine matrix values must be numbers";
+            return false;
+        }
+        vals[i] = (*jm)[i].get<double>();
+    }
+    t.a = vals[0]; t.b = vals[1]; t.tx = vals[2];
+    t.c = vals[3]; t.d = vals[4]; t.ty = vals[5];
+    int64_t width = 0, height = 0;
+    std::string interpolation = "linear", border = "constant";
+    if (!getInt(in, "width", width) || !getInt(in, "height", height) ||
+        !getString(in, "interpolation", interpolation) || !getString(in, "border", border)) {
+        err = "image.affine invalid output size/interpolation/border";
+        return false;
+    }
+    const int outW = width > 0 ? static_cast<int>(width) : src.cols;
+    const int outH = height > 0 ? static_cast<int>(height) : src.rows;
+    if (outW < 1 || outH < 1 || outW > 16384 || outH > 16384) {
+        err = "image.affine output size out of range";
+        return false;
+    }
+    int borderMode = cv::BORDER_CONSTANT;
+    if (border == "replicate") borderMode = cv::BORDER_REPLICATE;
+    else if (border == "reflect") borderMode = cv::BORDER_REFLECT;
+    cv::Mat dst;
+    cv::warpAffine(src, dst, transformToCv(t), cv::Size(outW, outH),
+                   cvInterpolation(interpolation), borderMode, cv::Scalar(0, 0, 0));
+    SpacePtr newSpace = makeSpace(outW, outH);
+    Frame result = makeFrameFromMat(f, dst, fmt, true, t, newSpace);
+    out["frame"] = std::move(result);
+    out["transform"] = t;
+    Mask maskIn;
+    if (in.contains("mask") && getMask(in, "mask", maskIn)) {
+        if (!sameSpace(maskIn.space, f.space)) {
+            err = "image.affine input mask space does not match frame";
+            return false;
+        }
+        Mask maskOut;
+        if (!transformMask(maskIn, t, outW, outH, newSpace, maskOut, err)) return false;
+        out["mask"] = std::move(maskOut);
+    }
+    return true;
+}
+
 bool executeBuiltin(const std::string& type,
                     const std::unordered_map<std::string, Value>& in,
                     std::unordered_map<std::string, Value>& out,
@@ -1773,6 +2021,10 @@ bool executeBuiltin(const std::string& type,
     if (type == "mask.composite") return execMaskComposite(in, out, err);
     if (type == "image.gaussian_blur") return execGaussianBlur(in, out, err);
     if (type == "image.threshold") return execThreshold(in, out, err);
+    if (type == "image.clahe") return execClahe(in, out, err);
+    if (type == "image.morphology") return execMorphology(in, out, err);
+    if (type == "image.lut") return execLut(in, out, err);
+    if (type == "image.affine") return execAffine(in, out, err);
     if (type == "image.size") {
         Frame f;
         if (!getFrame(in, "frame", f)) {
@@ -1956,6 +2208,10 @@ bool literalToValue(const PortSpec& port, const json& j, Value& out, std::string
             out = c;
             return true;
         }
+        case ValueType::Json: {
+            out = j;
+            return true;
+        }
         case ValueType::Frame:
         case ValueType::Mask:
         case ValueType::Transform2D:
@@ -1966,63 +2222,114 @@ bool literalToValue(const PortSpec& port, const json& j, Value& out, std::string
     return false;
 }
 
+json valueToJson(const Value& v)
+{
+    if (const auto* d = std::get_if<double>(&v)) return *d;
+    if (const auto* i = std::get_if<int64_t>(&v)) return *i;
+    if (const auto* b = std::get_if<bool>(&v)) return *b;
+    if (const auto* s = std::get_if<std::string>(&v)) return *s;
+    if (const auto* j = std::get_if<json>(&v)) return *j;
+    if (const auto* c = std::get_if<Color>(&v)) return colorToJson(*c);
+    if (const auto* t = std::get_if<Transform2D>(&v)) return transformToJson(*t);
+    return nullptr;
+}
+
 bool canWiden(ValueType from, ValueType to)
 {
     if (from == to) return true;
     return from == ValueType::Int && to == ValueType::Float;
 }
 
-NodeDescriptor makeVirtualSourceDescriptor(const std::string& type)
+bool valueTypeFromString(const std::string& name, ValueType& out)
 {
-    NodeDescriptor d;
-    d.typeId = type;
-    d.displayName = type == "source.test_pattern" ? "合成测试流" : "视频流源";
-    d.category = "source";
-    d.runtime = "cpp";
-    d.description = "由引擎绑定的外部视频帧输入";
-    d.outputs.push_back(outPort("frame", "图像帧", ValueType::Frame));
-    return d;
+    if (name == "Frame") { out = ValueType::Frame; return true; }
+    if (name == "Mask") { out = ValueType::Mask; return true; }
+    if (name == "Float") { out = ValueType::Float; return true; }
+    if (name == "Int") { out = ValueType::Int; return true; }
+    if (name == "Bool") { out = ValueType::Bool; return true; }
+    if (name == "String") { out = ValueType::String; return true; }
+    if (name == "Enum") { out = ValueType::Enum; return true; }
+    if (name == "Json") { out = ValueType::Json; return true; }
+    if (name == "Color") { out = ValueType::Color; return true; }
+    if (name == "Transform2D") { out = ValueType::Transform2D; return true; }
+    return false;
 }
 
-NodeDescriptor makeVirtualSinkDescriptor(const std::string& type)
+bool parseOptionalJson(const char* text, json& out, std::string& err)
 {
-    NodeDescriptor d;
-    d.typeId = type;
-    d.displayName = type == "sink.event" ? "事件输出" : "实时预览输出";
-    d.category = "sink";
-    d.runtime = "cpp";
-    d.description = "活动输出终端（图求值根节点）";
-    d.inputs.push_back(port("frame", "图像帧", ValueType::Frame, true, false));
-    d.outputs.push_back(outPort("frame", "图像帧", ValueType::Frame));
-    return d;
+    out = json();
+    if (!text || !*text) return true;
+    auto parsed = json::parse(text, nullptr, false);
+    if (parsed.is_discarded()) {
+        err = std::string("invalid JSON in plugin descriptor: ") + text;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
 }
 
-NodeDescriptor makeLegacyDescriptor(const std::string& type,
-                                    const FrameDAGOperatorDescriptorV1* d)
+bool descriptorFromPlugin(const FrameDAGNodeDescriptor* d, NodeDescriptor& out, std::string& err)
 {
-    NodeDescriptor out;
-    out.typeId = type;
-    out.version = "1.0.0";
-    out.displayName = (d && d->display_name) ? d->display_name : type;
-    out.category = (d && d->category) ? d->category : "cv_classic";
-    out.runtime = (d && d->runtime) ? d->runtime : "cpp";
-    out.description = (d && d->description) ? d->description : "";
-    out.legacy = true;
-    out.spatialEffect = "opaque";
-    out.inputs.push_back(port("frame", "图像帧", ValueType::Frame, true, false));
-    out.outputs.push_back(outPort("frame", "图像帧", ValueType::Frame));
-    return out;
+    if (!d || !d->type_id || !*d->type_id) {
+        err = "plugin descriptor is missing type_id";
+        return false;
+    }
+    out = NodeDescriptor{};
+    out.typeId = d->type_id;
+    out.displayName = d->display_name ? d->display_name : d->type_id;
+    out.category = d->category ? d->category : "plugin";
+    out.runtime = d->runtime ? d->runtime : "cpp";
+    out.description = d->description ? d->description : "";
+    out.spatialEffect = (d->spatial_effect && *d->spatial_effect) ? d->spatial_effect : "none";
+    out.plugin = true;
+    auto convertPorts = [&](const FrameDAGNodePort* ports, size_t count,
+                            std::vector<PortSpec>& dst) -> bool {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& p = ports[i];
+            PortSpec spec;
+            spec.name = p.name ? p.name : "";
+            if (spec.name.empty()) {
+                err = std::string("plugin '") + out.typeId + "' has a port with empty name";
+                return false;
+            }
+            ValueType type = ValueType::Frame;
+            if (!valueTypeFromString(p.type ? p.type : "", type)) {
+                err = std::string("plugin '") + out.typeId + "' port '" + spec.name +
+                      "' has unknown type '" + (p.type ? p.type : "") + "'";
+                return false;
+            }
+            spec.type = type;
+            spec.label = p.label ? p.label : spec.name;
+            spec.required = p.required != 0;
+            spec.literal = p.literal != 0;
+            spec.variadic = p.variadic != 0;
+            if (!parseOptionalJson(p.default_json, spec.defaultValue, err) ||
+                !parseOptionalJson(p.value_schema_json, spec.valueSchema, err) ||
+                !parseOptionalJson(p.ui_json, spec.ui, err)) {
+                return false;
+            }
+            if (spec.valueSchema.is_null()) spec.valueSchema = json::object();
+            if (spec.ui.is_null()) spec.ui = json::object();
+            dst.push_back(std::move(spec));
+        }
+        return true;
+    };
+    if (!convertPorts(d->inputs, d->input_count, out.inputs) ||
+        !convertPorts(d->outputs, d->output_count, out.outputs)) {
+        return false;
+    }
+    return true;
 }
 
-struct LegacyOperator {
-    const FrameDAGOperatorDescriptorV1* desc = nullptr;
+struct PluginOperator {
+    const FrameDAGNodeDescriptor* desc = nullptr;
     void* handle = nullptr;
     std::mutex mutex;
 
-    LegacyOperator() = default;
-    LegacyOperator(const LegacyOperator&) = delete;
-    LegacyOperator& operator=(const LegacyOperator&) = delete;
-    ~LegacyOperator()
+    PluginOperator() = default;
+    PluginOperator(const PluginOperator&) = delete;
+    PluginOperator& operator=(const PluginOperator&) = delete;
+    ~PluginOperator()
     {
         if (desc && handle && desc->destroy) {
             try {
@@ -2046,144 +2353,371 @@ struct CompiledNode {
     std::string id;
     NodeDescriptor desc;
     bool builtin = false;
-    bool legacy = false;
+    bool plugin = false;
     bool source = false;
     bool sink = false;
     bool root = false;
-    json config = json::object();
     json rawInputs = json::object();
-    std::unordered_map<std::string, IncomingEdge> incoming;
+    std::unordered_map<std::string, std::vector<IncomingEdge>> incoming;
     std::unordered_map<std::string, Value> literals;
-    std::unique_ptr<LegacyOperator> legacyOp;
+    std::unique_ptr<PluginOperator> pluginOp;
 };
 
-json resolveModelPathCopy(json cfg,
-                          const std::unordered_map<std::string, std::string>& modelPaths)
+json buildLiteralConfig(const CompiledNode& node)
 {
-    if (cfg.is_object() && cfg.contains("model_id") && cfg["model_id"].is_string()) {
-        const std::string mid = cfg["model_id"].get<std::string>();
-        auto it = modelPaths.find(mid);
-        if (it != modelPaths.end() && !it->second.empty()) {
-            cfg["model_path"] = it->second;
+    json cfg = json::object();
+    for (const auto& p : node.desc.inputs) {
+        if (p.type == ValueType::Frame || p.type == ValueType::Mask ||
+            p.type == ValueType::Transform2D) {
+            continue;
         }
+        auto it = node.literals.find(p.name);
+        if (it == node.literals.end()) continue;
+        json v = valueToJson(it->second);
+        if (!v.is_null()) cfg[p.name] = std::move(v);
     }
     return cfg;
 }
 
-bool executeLegacyNode(CompiledNode& node,
-                       const Frame& in,
-                       Frame& out,
+void resolvePluginModelPath(CompiledNode& node,
+                            const std::unordered_map<std::string, std::string>& modelPaths)
+{
+    if (!node.plugin) return;
+    auto idIt = node.literals.find("model_id");
+    if (idIt == node.literals.end()) return;
+    const auto* mid = std::get_if<std::string>(&idIt->second);
+    if (!mid || mid->empty()) return;
+    bool hasModelPathPort = false;
+    bool modelPathConnected = node.incoming.contains("model_path") &&
+                              !node.incoming["model_path"].empty();
+    for (const auto& p : node.desc.inputs) {
+        if (p.name == "model_path") hasModelPathPort = true;
+    }
+    if (!hasModelPathPort || modelPathConnected) return;
+    auto mp = modelPaths.find(*mid);
+    if (mp == modelPaths.end() || mp->second.empty()) return;
+    auto litIt = node.literals.find("model_path");
+    const auto* curPath =
+        litIt == node.literals.end() ? nullptr : std::get_if<std::string>(&litIt->second);
+    if (!curPath || curPath->empty()) {
+        node.literals["model_path"] = mp->second;
+    }
+}
+
+bool copyPluginImage(const FrameDAGImageView& view,
+                     std::shared_ptr<const framedag_core::ImageBuffer>& out,
+                     std::string& err)
+{
+    if (!view.data || view.width <= 0 || view.height <= 0) {
+        err = "plugin returned invalid output image dimensions";
+        return false;
+    }
+    if (!packedFormat(view.format)) {
+        err = "plugin returned unsupported output pixel format";
+        return false;
+    }
+    const int expectedCh = framedag_core::ImageBuffer::channelsForFormat(view.format);
+    const int64_t rowBytes64 = static_cast<int64_t>(view.width) * expectedCh;
+    if (view.channels != expectedCh || view.stride < rowBytes64 || rowBytes64 <= 0 ||
+        view.stride > (1 << 30) || view.width > 16384 || view.height > 16384) {
+        err = "plugin returned invalid output image layout";
+        return false;
+    }
+    auto copied = framedag_core::ImageBuffer::allocateCpu(view.width, view.height, view.format);
+    if (copied.empty()) {
+        err = "failed to allocate plugin output image";
+        return false;
+    }
+    const size_t rowBytes = static_cast<size_t>(rowBytes64);
+    for (int y = 0; y < view.height; ++y) {
+        std::memcpy(copied.data() + static_cast<size_t>(y) * copied.stride(),
+                    view.data + static_cast<size_t>(y) * view.stride, rowBytes);
+    }
+    out = std::make_shared<framedag_core::ImageBuffer>(std::move(copied));
+    return true;
+}
+
+const Frame* firstFrameInput(const std::unordered_map<std::string, Value>& inputs)
+{
+    for (const auto& [_, v] : inputs) {
+        if (const auto* f = std::get_if<Frame>(&v)) return f;
+        if (const auto* fl = std::get_if<FrameList>(&v)) {
+            if (!fl->frames.empty()) return &fl->frames.front();
+        }
+    }
+    return nullptr;
+}
+
+bool executePluginNode(CompiledNode& node,
+                       const std::unordered_map<std::string, Value>& inputs,
+                       std::unordered_map<std::string, Value>& outputs,
                        std::string& err)
 {
-    if (!node.legacyOp || !node.legacyOp->desc || !node.legacyOp->desc->process) {
-        err = "legacy operator is not initialized";
+    if (!node.pluginOp || !node.pluginOp->desc || !node.pluginOp->desc->process) {
+        err = "plugin operator is not initialized";
         return false;
     }
-    auto* op = node.legacyOp.get();
-    // Clone input so a legacy plugin cannot mutate a shared branch buffer.
-    auto cloned = cloneImageBuffer(*in.image);
-    if (!cloned || cloned->empty()) {
-        err = "failed to clone input frame for legacy operator";
-        return false;
+    PluginOperator* op = node.pluginOp.get();
+    const FrameDAGNodeDescriptor* desc = op->desc;
+
+    std::vector<FrameDAGValue> inVals(node.desc.inputs.size());
+    std::deque<std::string> annStore;
+    std::deque<std::string> strStore;
+    std::vector<std::vector<FrameDAGFrameInput>> frameLists(node.desc.inputs.size());
+    for (size_t i = 0; i < node.desc.inputs.size(); ++i) {
+        const PortSpec& p = node.desc.inputs[i];
+        auto it = inputs.find(p.name);
+        if (it == inputs.end()) {
+            err = "missing input '" + p.name + "'";
+            return false;
+        }
+        const Value& v = it->second;
+        FrameDAGValue& fv = inVals[i];
+        switch (p.type) {
+            case ValueType::Frame: {
+                fv.type = FRAMEDAG_VALUE_FRAME;
+                if (const auto* fl = std::get_if<FrameList>(&v)) {
+                    auto& list = frameLists[i];
+                    list.reserve(fl->frames.size());
+                    for (const auto& f : fl->frames) {
+                        if (!f.image || f.image->empty()) continue;
+                        annStore.push_back(f.annotations.is_object() ? f.annotations.dump() : "{}");
+                        FrameDAGFrameInput fi{};
+                        fi.name = f.name.empty() ? p.name.c_str() : f.name.c_str();
+                        fi.stream_id = f.streamId.c_str();
+                        fi.frame_id = static_cast<uint64_t>(std::max<int64_t>(0, f.frameId));
+                        fi.timestamp_ns = f.timestampNs;
+                        fi.image = f.image->view();
+                        fi.annotations_json = annStore.back().c_str();
+                        list.push_back(fi);
+                    }
+                    fv.frames = list.data();
+                    fv.frame_count = list.size();
+                    if (!list.empty()) {
+                        fv.image = list.front().image;
+                        fv.annotations_json = list.front().annotations_json;
+                        fv.frame_id = list.front().frame_id;
+                        fv.timestamp_ns = list.front().timestamp_ns;
+                        fv.stream_id = list.front().stream_id;
+                    }
+                } else if (const auto* f = std::get_if<Frame>(&v)) {
+                    if (!f->image || f->image->empty()) {
+                        err = "input '" + p.name + "' has an empty Frame";
+                        return false;
+                    }
+                    annStore.push_back(f->annotations.is_object() ? f->annotations.dump() : "{}");
+                    fv.image = f->image->view();
+                    fv.annotations_json = annStore.back().c_str();
+                    fv.frame_id = static_cast<uint64_t>(std::max<int64_t>(0, f->frameId));
+                    fv.timestamp_ns = f->timestampNs;
+                    fv.stream_id = f->streamId.c_str();
+                } else {
+                    err = "input '" + p.name + "' is not a Frame";
+                    return false;
+                }
+                break;
+            }
+            case ValueType::Mask: {
+                const auto* m = std::get_if<Mask>(&v);
+                if (!m || !m->image || m->image->empty()) {
+                    err = "input '" + p.name + "' is not a Mask";
+                    return false;
+                }
+                fv.type = FRAMEDAG_VALUE_MASK;
+                fv.image = m->image->view();
+                break;
+            }
+            case ValueType::Float:
+                fv.type = FRAMEDAG_VALUE_FLOAT;
+                if (const auto* d = std::get_if<double>(&v)) fv.float_value = *d;
+                else if (const auto* iv = std::get_if<int64_t>(&v)) fv.float_value = static_cast<double>(*iv);
+                else { err = "input '" + p.name + "' is not a Float"; return false; }
+                break;
+            case ValueType::Int:
+                fv.type = FRAMEDAG_VALUE_INT;
+                if (const auto* iv = std::get_if<int64_t>(&v)) fv.int_value = *iv;
+                else { err = "input '" + p.name + "' is not an Int"; return false; }
+                break;
+            case ValueType::Bool:
+                fv.type = FRAMEDAG_VALUE_BOOL;
+                if (const auto* b = std::get_if<bool>(&v)) fv.bool_value = *b ? 1 : 0;
+                else { err = "input '" + p.name + "' is not a Bool"; return false; }
+                break;
+            case ValueType::String:
+            case ValueType::Enum:
+                fv.type = FRAMEDAG_VALUE_STRING;
+                if (const auto* sv = std::get_if<std::string>(&v)) {
+                    fv.string_value = sv->c_str();
+                } else {
+                    err = "input '" + p.name + "' is not a String";
+                    return false;
+                }
+                break;
+            case ValueType::Json:
+                fv.type = FRAMEDAG_VALUE_JSON;
+                if (const auto* jv = std::get_if<json>(&v)) {
+                    strStore.push_back(jv->dump());
+                    fv.string_value = strStore.back().c_str();
+                } else {
+                    err = "input '" + p.name + "' is not Json";
+                    return false;
+                }
+                break;
+            case ValueType::Color: {
+                const auto* c = std::get_if<Color>(&v);
+                if (!c) { err = "input '" + p.name + "' is not a Color"; return false; }
+                fv.type = FRAMEDAG_VALUE_COLOR;
+                fv.color[0] = c->r;
+                fv.color[1] = c->g;
+                fv.color[2] = c->b;
+                fv.color[3] = c->a;
+                break;
+            }
+            case ValueType::Transform2D: {
+                const auto* t = std::get_if<Transform2D>(&v);
+                if (!t) { err = "input '" + p.name + "' is not Transform2D"; return false; }
+                fv.type = FRAMEDAG_VALUE_TRANSFORM2D;
+                fv.transform[0] = t->a;
+                fv.transform[1] = t->b;
+                fv.transform[2] = t->tx;
+                fv.transform[3] = t->c;
+                fv.transform[4] = t->d;
+                fv.transform[5] = t->ty;
+                break;
+            }
+        }
     }
-    framedag_core::ImageBuffer img = *cloned;
-    std::string inAnn = in.annotations.is_object() ? in.annotations.dump() : "{}";
-    const std::string streamId = in.streamId;
 
-    FrameDAGImageView view = img.view();
-    FrameDAGInputView inputView{};
-    inputView.name = "frame";
-    inputView.stream_id = streamId.c_str();
-    inputView.frame_id = static_cast<uint64_t>(std::max<int64_t>(0, in.frameId));
-    inputView.timestamp_ns = in.timestampNs;
-    inputView.image = view;
-    inputView.annotations_json = inAnn.c_str();
-
-    FrameDAGFrameContext ctx{};
-    ctx.frame_id = inputView.frame_id;
-    ctx.timestamp_ns = in.timestampNs;
-    ctx.stream_id = streamId.c_str();
-    ctx.image = view;
-    ctx.annotations_json = inAnn.c_str();
-    ctx.inputs = &inputView;
-    ctx.input_count = 1;
-
+    std::vector<FrameDAGValue> outVals(node.desc.outputs.size());
     char errBuf[512] = {};
     int rc = 0;
     {
         std::lock_guard<std::mutex> lock(op->mutex);
         try {
-            rc = op->desc->process(op->handle, &ctx, errBuf, sizeof(errBuf));
+            rc = desc->process(op->handle, inVals.data(), inVals.size(),
+                               outVals.data(), outVals.size(), errBuf, sizeof(errBuf));
         } catch (const std::exception& ex) {
-            err = std::string("legacy operator exception: ") + ex.what();
-            if (ctx.release_output) ctx.release_output(&ctx);
-            return false;
+            rc = -1;
+            std::snprintf(errBuf, sizeof(errBuf), "plugin exception: %s", ex.what());
         } catch (...) {
-            err = "legacy operator exception: unknown";
-            if (ctx.release_output) ctx.release_output(&ctx);
-            return false;
+            rc = -1;
+            std::snprintf(errBuf, sizeof(errBuf), "plugin exception: unknown");
         }
     }
     if (rc != 0) {
-        err = errBuf[0] ? std::string(errBuf) : "legacy operator failed";
-        if (ctx.release_output) ctx.release_output(&ctx);
+        if (desc->release_outputs) desc->release_outputs(outVals.data(), outVals.size());
+        err = errBuf[0] ? std::string(errBuf) : "plugin operator failed";
         return false;
     }
 
-    json annotations = in.annotations;
-    if (ctx.out_annotations_json) {
-        auto parsed = json::parse(ctx.out_annotations_json, nullptr, false);
-        if (!parsed.is_discarded() && parsed.is_object()) annotations = std::move(parsed);
-    }
-
-    std::shared_ptr<const framedag_core::ImageBuffer> outImage = in.image;
-    if (ctx.out_image_data && ctx.out_width > 0 && ctx.out_height > 0) {
-        const bool packed = packedFormat(ctx.out_format);
-        const int expectedCh =
-            packed ? framedag_core::ImageBuffer::channelsForFormat(ctx.out_format) : 0;
-        const int64_t rowBytes64 =
-            packed ? static_cast<int64_t>(ctx.out_width) * expectedCh : 0;
-        const bool valid = packed && ctx.out_channels == expectedCh && rowBytes64 > 0 &&
-                           ctx.out_stride >= rowBytes64 && ctx.out_stride <= (1 << 30) &&
-                           ctx.out_width <= 16384 && ctx.out_height <= 16384;
-        if (!valid) {
-            err = "legacy operator returned invalid output image layout";
-            if (ctx.release_output) ctx.release_output(&ctx);
-            return false;
+    const Frame* primary = firstFrameInput(inputs);
+    bool ok = true;
+    for (size_t i = 0; i < node.desc.outputs.size() && ok; ++i) {
+        const PortSpec& spec = node.desc.outputs[i];
+        const FrameDAGValue& ov = outVals[i];
+        switch (spec.type) {
+            case ValueType::Frame: {
+                if (!primary || !primary->image || primary->image->empty()) {
+                    err = "plugin Frame output '" + spec.name + "' requires a Frame input";
+                    ok = false;
+                    break;
+                }
+                Frame out = *primary;
+                if (ov.image.data) {
+                    std::shared_ptr<const framedag_core::ImageBuffer> img;
+                    if (!copyPluginImage(ov.image, img, err)) {
+                        ok = false;
+                        break;
+                    }
+                    out.image = img;
+                    if (!primary->space || img->width() != primary->space->width ||
+                        img->height() != primary->space->height) {
+                        out.space = makeSpace(img->width(), img->height());
+                    }
+                }
+                if (ov.annotations_json) {
+                    auto parsed = json::parse(ov.annotations_json, nullptr, false);
+                    if (!parsed.is_discarded() && parsed.is_object()) {
+                        out.annotations = std::move(parsed);
+                    }
+                }
+                outputs[spec.name] = std::move(out);
+                break;
+            }
+            case ValueType::Mask: {
+                if (!ov.image.data) {
+                    err = "plugin Mask output '" + spec.name + "' has no image";
+                    ok = false;
+                    break;
+                }
+                std::shared_ptr<const framedag_core::ImageBuffer> img;
+                if (!copyPluginImage(ov.image, img, err)) {
+                    ok = false;
+                    break;
+                }
+                Mask m;
+                m.image = img;
+                if (primary && primary->space && primary->space->width == img->width() &&
+                    primary->space->height == img->height()) {
+                    m.space = primary->space;
+                } else {
+                    m.space = makeSpace(img->width(), img->height());
+                }
+                outputs[spec.name] = std::move(m);
+                break;
+            }
+            case ValueType::Float: outputs[spec.name] = ov.float_value; break;
+            case ValueType::Int: outputs[spec.name] = ov.int_value; break;
+            case ValueType::Bool: outputs[spec.name] = ov.bool_value != 0; break;
+            case ValueType::String:
+            case ValueType::Enum:
+                outputs[spec.name] = ov.string_value ? std::string(ov.string_value) : std::string();
+                break;
+            case ValueType::Json: {
+                auto parsed = ov.string_value
+                                  ? json::parse(ov.string_value, nullptr, false)
+                                  : json();
+                if (parsed.is_discarded()) {
+                    err = "plugin returned invalid JSON on output '" + spec.name + "'";
+                    ok = false;
+                    break;
+                }
+                outputs[spec.name] = std::move(parsed);
+                break;
+            }
+            case ValueType::Color: {
+                Color c;
+                c.r = static_cast<uint8_t>(std::clamp(std::lround(ov.color[0]), 0L, 255L));
+                c.g = static_cast<uint8_t>(std::clamp(std::lround(ov.color[1]), 0L, 255L));
+                c.b = static_cast<uint8_t>(std::clamp(std::lround(ov.color[2]), 0L, 255L));
+                c.a = std::clamp(ov.color[3], 0.0, 1.0);
+                outputs[spec.name] = c;
+                break;
+            }
+            case ValueType::Transform2D: {
+                Transform2D t;
+                t.a = ov.transform[0];
+                t.b = ov.transform[1];
+                t.tx = ov.transform[2];
+                t.c = ov.transform[3];
+                t.d = ov.transform[4];
+                t.ty = ov.transform[5];
+                outputs[spec.name] = t;
+                break;
+            }
         }
-        auto copied = framedag_core::ImageBuffer::allocateCpu(
-            ctx.out_width, ctx.out_height, ctx.out_format);
-        if (copied.empty()) {
-            err = "failed to allocate legacy operator output image";
-            if (ctx.release_output) ctx.release_output(&ctx);
-            return false;
-        }
-        const size_t rowBytes = static_cast<size_t>(rowBytes64);
-        for (int y = 0; y < ctx.out_height; ++y) {
-            std::memcpy(copied.data() + static_cast<size_t>(y) * copied.stride(),
-                        ctx.out_image_data + static_cast<size_t>(y) * ctx.out_stride,
-                        rowBytes);
-        }
-        outImage = std::make_shared<framedag_core::ImageBuffer>(std::move(copied));
     }
-    if (ctx.release_output) ctx.release_output(&ctx);
-
-    out = in;
-    out.image = outImage;
-    out.annotations = std::move(annotations);
-    if (!in.space || outImage->width() != in.space->width ||
-        outImage->height() != in.space->height) {
-        out.space = makeSpace(outImage->width(), outImage->height());
-    }
-    return true;
+    if (desc->release_outputs) desc->release_outputs(outVals.data(), outVals.size());
+    return ok;
 }
-
 
 struct EvalState {
     const Frame* external = nullptr;
+    const std::vector<Frame>* externalFrames = nullptr;
     std::unordered_map<std::string, std::unordered_map<std::string, Value>> values;
     std::unordered_map<std::string, int64_t> timings;
     std::unordered_map<std::string, std::string> errors;
+    std::unordered_map<std::string, PluginNodeTrace> traces;
     std::set<std::string> inProgress;
 };
 
@@ -2194,7 +2728,16 @@ struct GraphRuntime::Impl {
     std::unordered_map<std::string, CompiledNode> nodes;
     std::vector<std::string> topoOrder;
     std::vector<std::string> roots;
+    std::string customOperatorDir;
     mutable std::mutex execMutex;
+
+    ~Impl()
+    {
+        if (!customOperatorDir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(customOperatorDir, ec);
+        }
+    }
 
     bool evalNode(const std::string& id, EvalState& state, std::string& err)
     {
@@ -2225,6 +2768,13 @@ struct GraphRuntime::Impl {
         if (node.source) {
             if (!state.external) return fail("source node has no external frame");
             state.values[id]["frame"] = *state.external;
+            FrameList list;
+            if (state.externalFrames && !state.externalFrames->empty()) {
+                list.frames = *state.externalFrames;
+            } else {
+                list.frames.push_back(*state.external);
+            }
+            state.values[id]["frames"] = std::move(list);
             state.inProgress.erase(id);
             state.timings[id] = std::chrono::duration_cast<std::chrono::microseconds>(
                                     std::chrono::steady_clock::now() - t0)
@@ -2235,40 +2785,79 @@ struct GraphRuntime::Impl {
         std::unordered_map<std::string, Value> inputs;
         for (const auto& portSpec : node.desc.inputs) {
             auto eit = node.incoming.find(portSpec.name);
-            if (eit != node.incoming.end()) {
-                const auto& edge = eit->second;
-                std::string upErr;
-                if (!evalNode(edge.node, state, upErr)) {
-                    return fail("upstream dependency failed: " + upErr);
-                }
-                auto upNodeIt = nodes.find(edge.node);
-                if (upNodeIt == nodes.end()) return fail("missing upstream node");
-                const PortSpec* upPort = nullptr;
-                for (const auto& p : upNodeIt->second.desc.outputs) {
-                    if (p.name == edge.port) {
-                        upPort = &p;
-                        break;
+            const bool hasIncoming = eit != node.incoming.end() && !eit->second.empty();
+            if (hasIncoming) {
+                auto fetchValue = [&](const IncomingEdge& edge, Value& v) -> bool {
+                    std::string upErr;
+                    if (!evalNode(edge.node, state, upErr)) {
+                        fail("upstream dependency failed: " + upErr);
+                        return false;
                     }
-                }
-                if (!upPort) return fail("missing upstream output port '" + edge.port + "'");
-                auto uv = state.values.find(edge.node);
-                if (uv == state.values.end()) return fail("upstream produced no values");
-                auto vIt = uv->second.find(edge.port);
-                if (vIt == uv->second.end()) {
-                    return fail("upstream output '" + edge.node + ":" + edge.port +
-                                "' is unavailable (optional input not connected)");
-                }
-                Value v = vIt->second;
-                if (upPort->type != portSpec.type) {
-                    if (upPort->type == ValueType::Int && portSpec.type == ValueType::Float) {
-                        const auto* iv = std::get_if<int64_t>(&v);
-                        if (!iv) return fail("expected Int upstream value for widening");
-                        v = static_cast<double>(*iv);
-                    } else {
-                        return fail("internal type mismatch on port '" + portSpec.name + "'");
+                    auto upNodeIt = nodes.find(edge.node);
+                    if (upNodeIt == nodes.end()) {
+                        fail("missing upstream node");
+                        return false;
                     }
+                    const PortSpec* upPort = nullptr;
+                    for (const auto& p : upNodeIt->second.desc.outputs) {
+                        if (p.name == edge.port) {
+                            upPort = &p;
+                            break;
+                        }
+                    }
+                    if (!upPort) {
+                        fail("missing upstream output port '" + edge.port + "'");
+                        return false;
+                    }
+                    auto uv = state.values.find(edge.node);
+                    if (uv == state.values.end()) {
+                        fail("upstream produced no values");
+                        return false;
+                    }
+                    auto vIt = uv->second.find(edge.port);
+                    if (vIt == uv->second.end()) {
+                        fail("upstream output '" + edge.node + ":" + edge.port +
+                             "' is unavailable (optional input not connected)");
+                        return false;
+                    }
+                    v = vIt->second;
+                    if (upPort->type != portSpec.type) {
+                        if (upPort->type == ValueType::Int &&
+                            portSpec.type == ValueType::Float) {
+                            const auto* iv = std::get_if<int64_t>(&v);
+                            if (!iv) {
+                                fail("expected Int upstream value for widening");
+                                return false;
+                            }
+                            v = static_cast<double>(*iv);
+                        } else {
+                            fail("internal type mismatch on port '" + portSpec.name + "'");
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                if (portSpec.variadic && portSpec.type == ValueType::Frame) {
+                    FrameList list;
+                    for (const auto& edge : eit->second) {
+                        Value v;
+                        if (!fetchValue(edge, v)) return false;
+                        if (const auto* f = std::get_if<Frame>(&v)) {
+                            list.frames.push_back(*f);
+                        } else if (const auto* fl = std::get_if<FrameList>(&v)) {
+                            list.frames.insert(list.frames.end(), fl->frames.begin(),
+                                               fl->frames.end());
+                        } else {
+                            return fail("variadic Frame input '" + portSpec.name +
+                                        "' received a non-Frame value");
+                        }
+                    }
+                    inputs[portSpec.name] = std::move(list);
+                } else {
+                    Value v;
+                    if (!fetchValue(eit->second.front(), v)) return false;
+                    inputs[portSpec.name] = std::move(v);
                 }
-                inputs[portSpec.name] = std::move(v);
             } else {
                 auto lit = node.literals.find(portSpec.name);
                 if (lit != node.literals.end()) {
@@ -2282,6 +2871,10 @@ struct GraphRuntime::Impl {
         std::unordered_map<std::string, Value> outputs;
         std::string nodeErr;
         bool ok = false;
+        bool wasPlugin = false;
+        Frame pluginBefore;
+        Frame pluginAfter;
+        bool hasPluginFrames = false;
         try {
             if (node.sink) {
                 // Virtual sink: pass through Frame.
@@ -2293,16 +2886,20 @@ struct GraphRuntime::Impl {
                 ok = true;
             } else if (node.builtin) {
                 ok = executeBuiltin(node.desc.typeId, inputs, outputs, nodeErr);
-            } else if (node.legacy) {
-                Frame inFrame;
-                auto fit = inputs.find("frame");
-                if (fit == inputs.end() || !std::holds_alternative<Frame>(fit->second)) {
-                    return fail("legacy operator requires Frame input 'frame'");
+            } else if (node.plugin) {
+                wasPlugin = true;
+                const Frame* before = firstFrameInput(inputs);
+                if (before) {
+                    pluginBefore = *before;
+                    hasPluginFrames = true;
                 }
-                inFrame = std::get<Frame>(fit->second);
-                Frame outFrame;
-                ok = executeLegacyNode(node, inFrame, outFrame, nodeErr);
-                if (ok) outputs["frame"] = std::move(outFrame);
+                ok = executePluginNode(node, inputs, outputs, nodeErr);
+                if (ok && hasPluginFrames) {
+                    auto fit = outputs.find("frame");
+                    if (fit != outputs.end()) {
+                        if (const auto* f = std::get_if<Frame>(&fit->second)) pluginAfter = *f;
+                    }
+                }
             } else {
                 return fail("unsupported node execution kind");
             }
@@ -2314,14 +2911,39 @@ struct GraphRuntime::Impl {
             nodeErr = "unknown exception";
         }
         state.inProgress.erase(id);
-        state.timings[id] = std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now() - t0)
-                                .count();
+        const int64_t durUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        state.timings[id] = durUs;
         if (!ok) {
             if (nodeErr.empty()) nodeErr = "node execution failed";
             state.errors[id] = nodeErr;
             err = "node '" + id + "' (" + node.desc.typeId + "): " + nodeErr;
             return false;
+        }
+        if (wasPlugin && hasPluginFrames) {
+            PluginNodeTrace tr;
+            tr.nodeId = id;
+            tr.nodeType = node.desc.typeId;
+            for (const auto& p : node.desc.inputs) {
+                if (p.type == ValueType::Frame || p.type == ValueType::Mask) continue;
+                auto it = inputs.find(p.name);
+                if (it == inputs.end()) continue;
+                json vj = valueToJson(it->second);
+                if (!vj.is_null()) tr.config[p.name] = std::move(vj);
+            }
+            tr.beforeAnnotations = pluginBefore.annotations;
+            tr.afterAnnotations = pluginAfter.annotations;
+            tr.image = pluginAfter.image ? pluginAfter.image : pluginBefore.image;
+            for (const char* key : {"event_policy", "eventPolicy", "emit_events"}) {
+                if (node.rawInputs.contains(key)) tr.config[key] = node.rawInputs[key];
+            }
+            tr.frameId = pluginAfter.frameId;
+            tr.timestampNs = pluginAfter.timestampNs;
+            tr.streamId = pluginAfter.streamId;
+            tr.durationUs = durUs;
+            state.traces[id] = std::move(tr);
         }
         state.values[id] = std::move(outputs);
         return true;
@@ -2364,6 +2986,23 @@ struct GraphRuntime::Impl {
                             r.previewJpeg = pr.previewJpeg;
                             r.annotationsJson = f->annotations.dump();
                         }
+                    } else if (const auto* fl = std::get_if<FrameList>(&v)) {
+                        if (!fl->frames.empty() && fl->frames[0].image) {
+                            pr.previewJpeg = fl->frames[0].image->encodeJpeg(78);
+                        } else {
+                            pr.previewJpeg = {};
+                        }
+                        json names = json::array();
+                        for (const auto& f : fl->frames) names.push_back(f.name);
+                        pr.summaryJson = json{{"kind", "FrameList"}, {"count", fl->frames.size()},
+                                              {"names", names}}
+                                             .dump();
+                        if (r.previewJpeg.empty() && !pr.previewJpeg.empty()) {
+                            r.previewJpeg = pr.previewJpeg;
+                            if (!fl->frames.empty()) {
+                                r.annotationsJson = fl->frames[0].annotations.dump();
+                            }
+                        }
                     } else if (const auto* m = std::get_if<Mask>(&v)) {
                         pr.previewJpeg = m->image ? m->image->encodeJpeg(78)
                                                   : std::vector<uint8_t>{};
@@ -2383,6 +3022,8 @@ struct GraphRuntime::Impl {
                         pr.summaryJson = json{{"kind", "Bool"}, {"value", *b}}.dump();
                     } else if (const auto* s = std::get_if<std::string>(&v)) {
                         pr.summaryJson = json{{"kind", "String"}, {"value", *s}}.dump();
+                    } else if (const auto* jv = std::get_if<json>(&v)) {
+                        pr.summaryJson = json{{"kind", "Json"}, {"value", *jv}}.dump();
                     } else if (const auto* c = std::get_if<Color>(&v)) {
                         pr.summaryJson = json{{"kind", "Color"}, {"value", colorToJson(*c)}}.dump();
                     } else if (const auto* t = std::get_if<Transform2D>(&v)) {
@@ -2411,6 +3052,7 @@ const char* typeName(ValueType type)
         case ValueType::Enum: return "Enum";
         case ValueType::Color: return "Color";
         case ValueType::Transform2D: return "Transform2D";
+        case ValueType::Json: return "Json";
     }
     return "Unknown";
 }
@@ -2434,6 +3076,341 @@ const NodeDescriptor* findDescriptorForPortLookup(std::string_view typeId)
     return findBuiltInDescriptor(typeId);
 }
 
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Node group expansion
+//
+// A group is a reusable subgraph stored in DAG.top_level.groups:
+//   "groups": {
+//     "crop_gray": {
+//       "name": "裁剪灰度",
+//       "inputs":  [{"name":"frame","type":"Frame","required":true,"target":"crop:frame"}],
+//       "outputs": [{"name":"frame","type":"Frame","source":"gray:frame"}],
+//       "nodes": [...], "edges": [...]
+//     }
+//   }
+// Instances use type "group.<name>". Groups are flattened at compile time;
+// nested groups are supported and recursive definitions are rejected.
+// ---------------------------------------------------------------------------
+
+struct GroupEndpoint {
+    std::string node;
+    std::string port;
+};
+
+struct GroupNodeIface {
+    bool isGroup = false;
+    std::string flatNode;
+    std::unordered_map<std::string, GroupEndpoint> inputs;
+    std::unordered_map<std::string, GroupEndpoint> outputs;
+};
+
+struct FlatGraph {
+    std::vector<json> nodes;
+    std::vector<json> edges;
+    std::unordered_map<std::string, size_t> nodeIndex;
+};
+
+bool splitRef(const std::string& ref, std::string& node, std::string& port)
+{
+    const size_t colon = ref.find(':');
+    if (colon == std::string::npos) {
+        node = ref;
+        port = "frame";
+        return !node.empty();
+    }
+    node = ref.substr(0, colon);
+    port = ref.substr(colon + 1);
+    return !node.empty() && !port.empty();
+}
+
+bool addFlatNode(FlatGraph& g, json node, std::string& err)
+{
+    if (!node.is_object() || !node.contains("id") || !node["id"].is_string()) {
+        err = "flattened node is missing string id";
+        return false;
+    }
+    const std::string id = node["id"].get<std::string>();
+    if (g.nodeIndex.contains(id)) {
+        err = "duplicate flattened node id '" + id + "' (check group/node ids)";
+        return false;
+    }
+    g.nodeIndex[id] = g.nodes.size();
+    g.nodes.push_back(std::move(node));
+    return true;
+}
+
+bool applyGroupLiteral(FlatGraph& g,
+                       const GroupEndpoint& target,
+                       const json& value,
+                       std::string& err)
+{
+    auto it = g.nodeIndex.find(target.node);
+    if (it == g.nodeIndex.end()) {
+        err = "group input target node '" + target.node + "' not found";
+        return false;
+    }
+    json& node = g.nodes[it->second];
+    if (!node.contains("inputs") || !node["inputs"].is_object()) {
+        node["inputs"] = json::object();
+    }
+    node["inputs"][target.port] = value;
+    return true;
+}
+
+bool resolveLocalEndpoint(const std::unordered_map<std::string, GroupNodeIface>& localIfaces,
+                          const std::string& nodeId,
+                          const std::string& port,
+                          bool inputSide,
+                          GroupEndpoint& out,
+                          std::string& err)
+{
+    auto it = localIfaces.find(nodeId);
+    if (it == localIfaces.end()) {
+        err = "group references unknown internal node '" + nodeId + "'";
+        return false;
+    }
+    const GroupNodeIface& iface = it->second;
+    if (!iface.isGroup) {
+        out.node = iface.flatNode;
+        out.port = port;
+        return true;
+    }
+    const auto& map = inputSide ? iface.inputs : iface.outputs;
+    auto pit = map.find(port);
+    if (pit == map.end()) {
+        err = std::string("group ") + (inputSide ? "input" : "output") +
+              " port '" + port + "' is not exposed by nested group";
+        return false;
+    }
+    out = pit->second;
+    return true;
+}
+
+bool expandGraphBody(const json& nodes,
+                     const json& edges,
+                     const std::string& prefix,
+                     const json& groups,
+                     std::vector<std::string> activeGroups,
+                     FlatGraph& out,
+                     std::unordered_map<std::string, GroupNodeIface>& localIfaces,
+                     std::string& err);
+
+bool expandGroupInstance(const std::string& groupName,
+                         const std::string& prefix,
+                         const json& groups,
+                         std::vector<std::string> activeGroups,
+                         FlatGraph& out,
+                         GroupNodeIface& iface,
+                         std::string& err)
+{
+    if (!groups.is_object() || !groups.contains(groupName) || !groups[groupName].is_object()) {
+        err = "node group '" + groupName + "' is not defined";
+        return false;
+    }
+    if (std::find(activeGroups.begin(), activeGroups.end(), groupName) != activeGroups.end()) {
+        err = "recursive node group definition detected: " + groupName;
+        return false;
+    }
+    if (activeGroups.size() > 16) {
+        err = "node group nesting too deep";
+        return false;
+    }
+    activeGroups.push_back(groupName);
+    const json& def = groups[groupName];
+    const json defNodes = def.contains("nodes") && def["nodes"].is_array()
+                              ? def["nodes"]
+                              : json::array();
+    const json defEdges = def.contains("edges") && def["edges"].is_array()
+                              ? def["edges"]
+                              : json::array();
+    std::unordered_map<std::string, GroupNodeIface> innerIfaces;
+    if (!expandGraphBody(defNodes, defEdges, prefix, groups, activeGroups, out,
+                         innerIfaces, err)) {
+        return false;
+    }
+
+    iface.isGroup = true;
+    iface.flatNode.clear();
+    iface.inputs.clear();
+    iface.outputs.clear();
+
+    const json defInputs = def.contains("inputs") && def["inputs"].is_array()
+                               ? def["inputs"]
+                               : json::array();
+    for (const auto& in : defInputs) {
+        if (!in.is_object() || !in.contains("name") || !in["name"].is_string() ||
+            !in.contains("target") || !in["target"].is_string()) {
+            err = "node group '" + groupName + "' input needs string name and target";
+            return false;
+        }
+        const std::string name = in["name"].get<std::string>();
+        std::string targetNode, targetPort;
+        if (!splitRef(in["target"].get<std::string>(), targetNode, targetPort)) {
+            err = "node group '" + groupName + "' input '" + name + "' has invalid target";
+            return false;
+        }
+        GroupEndpoint ep;
+        if (!resolveLocalEndpoint(innerIfaces, targetNode, targetPort, true, ep, err)) {
+            err = "node group '" + groupName + "' input '" + name + "': " + err;
+            return false;
+        }
+        if (iface.inputs.contains(name)) {
+            err = "node group '" + groupName + "' has duplicate input '" + name + "'";
+            return false;
+        }
+        iface.inputs[name] = std::move(ep);
+    }
+
+    const json defOutputs = def.contains("outputs") && def["outputs"].is_array()
+                                ? def["outputs"]
+                                : json::array();
+    for (const auto& outp : defOutputs) {
+        if (!outp.is_object() || !outp.contains("name") || !outp["name"].is_string() ||
+            !outp.contains("source") || !outp["source"].is_string()) {
+            err = "node group '" + groupName + "' output needs string name and source";
+            return false;
+        }
+        const std::string name = outp["name"].get<std::string>();
+        std::string srcNode, srcPort;
+        if (!splitRef(outp["source"].get<std::string>(), srcNode, srcPort)) {
+            err = "node group '" + groupName + "' output '" + name + "' has invalid source";
+            return false;
+        }
+        GroupEndpoint ep;
+        if (!resolveLocalEndpoint(innerIfaces, srcNode, srcPort, false, ep, err)) {
+            err = "node group '" + groupName + "' output '" + name + "': " + err;
+            return false;
+        }
+        if (iface.outputs.contains(name)) {
+            err = "node group '" + groupName + "' has duplicate output '" + name + "'";
+            return false;
+        }
+        iface.outputs[name] = std::move(ep);
+    }
+    return true;
+}
+
+bool expandGraphBody(const json& nodes,
+                     const json& edges,
+                     const std::string& prefix,
+                     const json& groups,
+                     std::vector<std::string> activeGroups,
+                     FlatGraph& out,
+                     std::unordered_map<std::string, GroupNodeIface>& localIfaces,
+                     std::string& err)
+{
+    if (!nodes.is_array()) {
+        err = "graph nodes must be an array";
+        return false;
+    }
+    for (const auto& node : nodes) {
+        if (!node.is_object() || !node.contains("id") || !node["id"].is_string() ||
+            !node.contains("type") || !node["type"].is_string()) {
+            err = "every node needs string id and type";
+            return false;
+        }
+        const std::string localId = node["id"].get<std::string>();
+        const std::string type = node["type"].get<std::string>();
+        if (localIfaces.contains(localId)) {
+            err = "duplicate node id in group: " + localId;
+            return false;
+        }
+        if (type.rfind("group.", 0) == 0) {
+            const std::string groupName = type.substr(6);
+            GroupNodeIface iface;
+            if (!expandGroupInstance(groupName, prefix + localId + "/", groups,
+                                     activeGroups, out, iface, err)) {
+                return false;
+            }
+            if (node.contains("inputs")) {
+                if (!node["inputs"].is_object()) {
+                    err = "group node '" + localId + "' inputs must be an object";
+                    return false;
+                }
+                for (const auto& [key, value] : node["inputs"].items()) {
+                    auto pit = iface.inputs.find(key);
+                    if (pit == iface.inputs.end()) {
+                        err = "group node '" + localId + "' has unknown input '" + key + "'";
+                        return false;
+                    }
+                    if (!applyGroupLiteral(out, pit->second, value, err)) return false;
+                }
+            }
+            localIfaces[localId] = std::move(iface);
+        } else {
+            json flatNode = node;
+            const std::string flatId = prefix + localId;
+            flatNode["id"] = flatId;
+            if (!addFlatNode(out, std::move(flatNode), err)) return false;
+            GroupNodeIface iface;
+            iface.isGroup = false;
+            iface.flatNode = flatId;
+            localIfaces[localId] = std::move(iface);
+        }
+    }
+
+    if (!edges.is_null()) {
+        if (!edges.is_array()) {
+            err = "graph edges must be an array";
+            return false;
+        }
+        for (const auto& edge : edges) {
+            if (!edge.is_object() || !edge.contains("from") || !edge["from"].is_string() ||
+                !edge.contains("to") || !edge["to"].is_string()) {
+                err = "every edge needs string from and to";
+                return false;
+            }
+            std::string fromNode, fromPort, toNode, toPort;
+            if (!splitRef(edge["from"].get<std::string>(), fromNode, fromPort) ||
+                !splitRef(edge["to"].get<std::string>(), toNode, toPort)) {
+                err = "invalid edge endpoint";
+                return false;
+            }
+            GroupEndpoint src, dst;
+            if (!resolveLocalEndpoint(localIfaces, fromNode, fromPort, false, src, err) ||
+                !resolveLocalEndpoint(localIfaces, toNode, toPort, true, dst, err)) {
+                return false;
+            }
+            out.edges.push_back(json{{"from", src.node + ":" + src.port},
+                                     {"to", dst.node + ":" + dst.port}});
+        }
+    }
+    return true;
+}
+
+bool expandGroupsToDag(const json& dag, json& flatDag, std::string& err)
+{
+    if (!dag.is_object()) {
+        err = "DAG must be an object";
+        return false;
+    }
+    if (!dag.contains("groups") || dag["groups"].is_null() ||
+        (dag["groups"].is_object() && dag["groups"].empty())) {
+        flatDag = dag;
+        return true;
+    }
+    if (!dag["groups"].is_object()) {
+        err = "field 'groups' must be an object";
+        return false;
+    }
+    FlatGraph flat;
+    std::unordered_map<std::string, GroupNodeIface> topIfaces;
+    const json topEdges = dag.contains("edges") ? dag["edges"] : json::array();
+    if (!expandGraphBody(dag["nodes"], topEdges, "", dag["groups"], {}, flat, topIfaces, err)) {
+        return false;
+    }
+    flatDag = dag;
+    flatDag["nodes"] = std::move(flat.nodes);
+    flatDag["edges"] = std::move(flat.edges);
+    flatDag.erase("groups");
+    return true;
+}
+
+} // namespace
+
 GraphRuntime::GraphRuntime() : m_impl(std::make_unique<Impl>()) {}
 GraphRuntime::~GraphRuntime() = default;
 
@@ -2449,55 +3426,96 @@ bool GraphRuntime::compile(const json& dag,
 {
     auto nextOwner = std::make_unique<Impl>();
     Impl& next = *nextOwner;
-    framedag_core::DagSpec spec;
-    if (!framedag_core::DagSpec::parseAndValidate(dag, spec, errorOut)) {
+    json flattened;
+    if (!expandGroupsToDag(dag, flattened, errorOut)) {
         return false;
     }
+    framedag_core::DagSpec spec;
+    if (!framedag_core::DagSpec::parseAndValidate(flattened, spec, errorOut)) {
+        return false;
+    }
+
+    // Materialize bundled Python custom operators to a private directory so
+    // python.custom_op nodes can load them without any external file sync.
+    std::unordered_map<std::string, std::string> bundledCustomOps;
+    if (flattened.contains("custom_operators") && flattened["custom_operators"].is_array()) {
+        const auto baseDir = std::filesystem::temp_directory_path();
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto dir = baseDir / ("framedag_custom_ops_" + std::to_string(stamp));
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            errorOut = "failed to create custom operator directory: " + ec.message();
+            return false;
+        }
+        nextOwner->customOperatorDir = dir.string();
+        size_t fileIdx = 0;
+        for (const auto& item : flattened["custom_operators"]) {
+            if (!item.is_object() || !item.contains("name") || !item["name"].is_string() ||
+                !item.contains("source") || !item["source"].is_string()) {
+                errorOut = "custom_operators entries require string name and source";
+                return false;
+            }
+            const std::string name = item["name"].get<std::string>();
+            if (name.empty() || !std::regex_match(name, std::regex("^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"))) {
+                errorOut = "invalid custom operator name '" + name + "'";
+                return false;
+            }
+            const auto file = dir / ("custom_op_" + std::to_string(fileIdx++) + ".py");
+            std::ofstream ofs(file, std::ios::binary);
+            if (!ofs) {
+                errorOut = "failed to write custom operator file";
+                return false;
+            }
+            ofs << item["source"].get<std::string>();
+            ofs.close();
+            if (!ofs) {
+                errorOut = "failed to write custom operator file";
+                return false;
+            }
+            bundledCustomOps[name] = item["source"].get<std::string>();
+        }
+    }
+
     for (const auto& n : spec.nodes) {
         CompiledNode cn;
         cn.id = n.id;
-        cn.config = n.config.is_object() ? n.config : json::object();
         cn.rawInputs = n.inputs.is_object() ? n.inputs : json::object();
+        if (!bundledCustomOps.empty() && n.type.rfind("python.", 0) == 0 &&
+            cn.rawInputs.contains("operator") && cn.rawInputs["operator"].is_string()) {
+            const std::string opName = cn.rawInputs["operator"].get<std::string>();
+            if (bundledCustomOps.contains(opName)) {
+                cn.rawInputs["operator_dir"] = nextOwner->customOperatorDir;
+            }
+        }
 
-        if (n.type.starts_with("source.")) {
-            cn.source = true;
-            cn.desc = makeVirtualSourceDescriptor(n.type);
-            cn.builtin = true;
-        } else if (n.type == "sink.whip_preview" || n.type == "sink.event") {
-            cn.sink = true;
-            cn.root = true;
-            cn.builtin = true;
-            cn.desc = makeVirtualSinkDescriptor(n.type);
-        } else if (const auto* d = findBuiltInDescriptor(n.type)) {
+        if (const auto* d = findBuiltInDescriptor(n.type)) {
             cn.desc = *d;
             cn.builtin = true;
+            if (n.type.starts_with("source.")) cn.source = true;
+            if (n.type == "sink.whip_preview" || n.type == "sink.event") {
+                cn.sink = true;
+                cn.root = true;
+            }
         } else {
-            const FrameDAGOperatorDescriptorV1* pd =
+            const FrameDAGNodeDescriptor* pd =
                 plugins ? plugins->findOperator(n.type) : nullptr;
             if (!pd) {
                 errorOut = "unknown node type '" + n.type + "' (node '" + n.id + "')";
                 return false;
             }
-            cn.legacy = true;
-            cn.desc = makeLegacyDescriptor(n.type, pd);
-            cn.config = resolveModelPathCopy(cn.config, modelPaths);
-            auto op = std::make_unique<LegacyOperator>();
+            if (!descriptorFromPlugin(pd, cn.desc, errorOut)) return false;
+            cn.desc.typeId = n.type;
+            cn.plugin = true;
+            if (n.type.starts_with("sink.")) cn.root = true;
+            auto op = std::make_unique<PluginOperator>();
             op->desc = pd;
-            op->handle = pd->create ? pd->create() : nullptr;
+            op->handle = pd->create ? pd->create(pd) : nullptr;
             if (!op->handle) {
-                errorOut = "failed to instantiate legacy operator '" + n.type + "'";
+                errorOut = "failed to instantiate plugin operator '" + n.type + "'";
                 return false;
             }
-            if (pd->configure) {
-                char errBuf[512] = {};
-                const std::string cfg = cn.config.dump();
-                if (pd->configure(op->handle, cfg.c_str(), errBuf, sizeof(errBuf)) != 0) {
-                    errorOut = "failed to configure node '" + n.id + "' (" + n.type + "): " +
-                               (errBuf[0] ? std::string(errBuf) : "unknown error");
-                    return false;
-                }
-            }
-            cn.legacyOp = std::move(op);
+            cn.pluginOp = std::move(op);
         }
         next.nodes[cn.id] = std::move(cn);
     }
@@ -2558,11 +3576,6 @@ bool GraphRuntime::compile(const json& dag,
     // Resolve incoming edges and type-check.
     for (const auto& [fromNode, fromPort, toNode, toPort] : edgeList) {
         auto& target = next.nodes[toNode];
-        if (target.incoming.contains(toPort)) {
-            errorOut = "input port '" + toNode + ":" + toPort +
-                       "' has more than one incoming edge";
-            return false;
-        }
         const auto& source = next.nodes[fromNode];
         const PortSpec* srcPort = nullptr;
         const PortSpec* dstPort = nullptr;
@@ -2576,24 +3589,41 @@ bool GraphRuntime::compile(const json& dag,
             errorOut = "internal port resolution error";
             return false;
         }
+        const bool hasExisting = target.incoming.contains(toPort) &&
+                                 !target.incoming[toPort].empty();
+        if (hasExisting && !dstPort->variadic) {
+            errorOut = "input port '" + toNode + ":" + toPort +
+                       "' has more than one incoming edge";
+            return false;
+        }
         if (!canWiden(srcPort->type, dstPort->type)) {
             errorOut = "type mismatch: " + fromNode + ":" + fromPort + " (" + typeName(srcPort->type) +
                        ") cannot connect to " + toNode + ":" + toPort + " (" +
                        typeName(dstPort->type) + ")";
             return false;
         }
-        target.incoming[toPort] = IncomingEdge{fromNode, fromPort};
+        if (dstPort->variadic && srcPort->type != ValueType::Frame) {
+            errorOut = "variadic input '" + toNode + ":" + toPort +
+                       "' currently supports Frame values only";
+            return false;
+        }
+        if (srcPort->variadic && !dstPort->variadic) {
+            errorOut = "variadic output " + fromNode + ":" + fromPort +
+                       " requires a variadic Frame input";
+            return false;
+        }
+        target.incoming[toPort].push_back(IncomingEdge{fromNode, fromPort});
     }
 
     // Resolve literals / defaults / required inputs.
     for (auto& [id, node] : next.nodes) {
-        if (node.legacy) {
-            // Legacy v1 operators keep their opaque config object.
-            continue;
-        }
         std::unordered_set<std::string> inputNames;
         for (const auto& p : node.desc.inputs) inputNames.insert(p.name);
         for (const auto& [key, val] : node.rawInputs.items()) {
+            if (node.plugin &&
+                (key == "event_policy" || key == "eventPolicy" || key == "emit_events")) {
+                continue;
+            }
             if (!inputNames.contains(key)) {
                 errorOut = "node '" + id + "' (" + node.desc.typeId + ") has unknown input '" +
                            key + "'";
@@ -2601,7 +3631,7 @@ bool GraphRuntime::compile(const json& dag,
             }
         }
         for (const auto& p : node.desc.inputs) {
-            if (node.incoming.contains(p.name)) {
+            if (node.incoming.contains(p.name) && !node.incoming[p.name].empty()) {
                 if (node.rawInputs.contains(p.name)) {
                     errorOut = "node '" + id + "' input '" + p.name +
                                "' cannot have both an edge and a literal value";
@@ -2635,11 +3665,32 @@ bool GraphRuntime::compile(const json& dag,
     }
     if (!errorOut.empty()) return false;
 
+    // Plugin instances are configured from their literal/default input values.
+    // Dynamic input edges are applied by the adapter when process() sees them.
+    for (auto& [id, node] : next.nodes) {
+        if (!node.plugin) continue;
+        resolvePluginModelPath(node, modelPaths);
+        const json cfg = buildLiteralConfig(node);
+        const std::string cfgStr = cfg.dump();
+        auto* pd = node.pluginOp ? node.pluginOp->desc : nullptr;
+        if (pd && pd->configure) {
+            char errBuf[512] = {};
+            if (pd->configure(node.pluginOp->handle, cfgStr.c_str(), errBuf, sizeof(errBuf)) != 0) {
+                errorOut = "failed to configure node '" + id + "' (" + node.desc.typeId + "): " +
+                           (errBuf[0] ? std::string(errBuf) : "unknown error");
+                return false;
+            }
+        }
+    }
+
     // Roots: explicit sink.* nodes if present, otherwise graph leaves.
     // Keep topological order so primary output selection is deterministic.
     for (const auto& id : spec.topoOrder) {
         auto nit = next.nodes.find(id);
-        if (nit != next.nodes.end() && nit->second.sink) next.roots.push_back(id);
+        if (nit != next.nodes.end() &&
+            (nit->second.sink || nit->second.desc.typeId.starts_with("sink."))) {
+            next.roots.push_back(id);
+        }
     }
     if (next.roots.empty()) {
         std::unordered_set<std::string> hasOutgoing;
@@ -2662,21 +3713,56 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
                            std::vector<DebugNodeResult>* debugOut,
                            std::string& errorOut)
 {
+    return execute(packet, debugOut, nullptr, errorOut);
+}
+
+bool GraphRuntime::execute(framedag_core::FramePacket& packet,
+                           std::vector<DebugNodeResult>* debugOut,
+                           std::vector<PluginNodeTrace>* pluginTracesOut,
+                           std::string& errorOut)
+{
     std::lock_guard<std::mutex> lock(m_impl->execMutex);
     if (m_impl->nodes.empty()) {
         errorOut = "graph runtime is not compiled";
         return false;
     }
-    Frame external;
-    external.image = std::make_shared<framedag_core::ImageBuffer>(packet.image);
-    external.annotations = packet.annotations.is_object() ? packet.annotations : json::object();
-    external.space = makeSpace(external.image->width(), external.image->height());
-    external.frameId = static_cast<int64_t>(packet.frameId);
-    external.timestampNs = packet.timestampNs;
-    external.streamId = packet.streamId;
+    std::vector<Frame> externalFrames;
+    auto addExternal = [&](const framedag_core::ImageBuffer& image,
+                           const json& annotations,
+                           const std::string& name,
+                           const std::string& streamId,
+                           uint64_t frameId,
+                           int64_t timestampNs) {
+        Frame f;
+        f.image = std::make_shared<framedag_core::ImageBuffer>(image);
+        f.annotations = annotations.is_object() ? annotations : json::object();
+        f.space = makeSpace(f.image->width(), f.image->height());
+        f.name = name.empty() ? "frame" : name;
+        f.streamId = streamId;
+        f.frameId = static_cast<int64_t>(frameId);
+        f.timestampNs = timestampNs;
+        externalFrames.push_back(std::move(f));
+    };
+    if (packet.inputs.empty()) {
+        addExternal(packet.image, packet.annotations, "frame", packet.streamId,
+                    packet.frameId, packet.timestampNs);
+    } else {
+        for (const auto& fi : packet.inputs) {
+            addExternal(fi.image, fi.annotations, fi.name,
+                        fi.streamId.empty() ? packet.streamId : fi.streamId,
+                        fi.frameId > 0 ? fi.frameId : packet.frameId,
+                        fi.timestampNs != 0 ? fi.timestampNs : packet.timestampNs);
+        }
+    }
+    if (externalFrames.empty() || !externalFrames.front().image ||
+        externalFrames.front().image->empty()) {
+        errorOut = "graph input frame is empty";
+        return false;
+    }
 
     EvalState state;
-    state.external = &external;
+    state.external = &externalFrames.front();
+    state.externalFrames = &externalFrames;
     for (const auto& root : m_impl->roots) {
         std::string e;
         if (!m_impl->evalNode(root, state, e)) {
@@ -2746,6 +3832,13 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
         debugOut->clear();
         m_impl->fillDebug(state, *debugOut);
     }
+    if (pluginTracesOut) {
+        pluginTracesOut->clear();
+        for (const auto& id : m_impl->topoOrder) {
+            auto it = state.traces.find(id);
+            if (it != state.traces.end()) pluginTracesOut->push_back(it->second);
+        }
+    }
     return true;
 }
 
@@ -2765,59 +3858,62 @@ bool GraphRuntime::updateNodeConfig(const std::string& nodeId,
         return false;
     }
     CompiledNode& node = it->second;
-    if (node.legacy) {
-        if (!node.legacyOp || !node.legacyOp->desc) {
-            errorOut = "Legacy node is not initialized";
+    // Validate all patched inputs first.
+    std::unordered_map<std::string, Value> updates;
+    for (const auto& [key, value] : patch.items()) {
+        const PortSpec* portSpec = nullptr;
+        for (const auto& p : node.desc.inputs) {
+            if (p.name == key) portSpec = &p;
+        }
+        if (!portSpec) {
+            errorOut = "Unknown input '" + key + "' on node '" + nodeId + "'";
             return false;
         }
-        json merged = node.config;
-        for (const auto& [k, v] : patch.items()) merged[k] = v;
+        if (node.incoming.contains(key) && !node.incoming[key].empty()) {
+            errorOut = "Input '" + key + "' is connected by an edge and cannot be hot-updated";
+            return false;
+        }
+        if (!portSpec->literal) {
+            errorOut = "Input '" + key + "' is not a literal input";
+            return false;
+        }
+        Value v;
+        std::string lerr;
+        if (!literalToValue(*portSpec, value, v, lerr)) {
+            errorOut = lerr;
+            return false;
+        }
+        updates[key] = std::move(v);
+    }
+    if (updates.empty()) return true;
+
+    auto oldLiterals = node.literals;
+    for (auto& [k, v] : updates) node.literals[k] = v;
+
+    if (node.plugin) {
+        if (!node.pluginOp || !node.pluginOp->desc) {
+            node.literals = std::move(oldLiterals);
+            errorOut = "Plugin node is not initialized";
+            return false;
+        }
+        const json cfg = buildLiteralConfig(node);
+        const std::string cfgStr = cfg.dump();
         char errBuf[512] = {};
-        const std::string cfg = merged.dump();
-        const auto* desc = node.legacyOp->desc;
+        const auto* desc = node.pluginOp->desc;
         int rc = -1;
         if (desc->hot_update) {
-            rc = desc->hot_update(node.legacyOp->handle, cfg.c_str(), errBuf, sizeof(errBuf));
+            rc = desc->hot_update(node.pluginOp->handle, cfgStr.c_str(), errBuf, sizeof(errBuf));
         } else if (desc->configure) {
-            rc = desc->configure(node.legacyOp->handle, cfg.c_str(), errBuf, sizeof(errBuf));
+            rc = desc->configure(node.pluginOp->handle, cfgStr.c_str(), errBuf, sizeof(errBuf));
         }
         if (rc != 0) {
+            node.literals = std::move(oldLiterals);
             errorOut = errBuf[0] ? std::string(errBuf) : "hot_update failed";
             return false;
         }
-        node.config = std::move(merged);
         return true;
     }
-    if (node.builtin) {
-        for (const auto& [key, value] : patch.items()) {
-            const PortSpec* portSpec = nullptr;
-            for (const auto& p : node.desc.inputs) {
-                if (p.name == key) portSpec = &p;
-            }
-            if (!portSpec) {
-                errorOut = "Unknown input '" + key + "' on node '" + nodeId + "'";
-                return false;
-            }
-            if (node.incoming.contains(key)) {
-                errorOut = "Input '" + key + "' is connected by an edge and cannot be hot-updated";
-                return false;
-            }
-            if (!portSpec->literal) {
-                errorOut = "Input '" + key + "' is not a literal input";
-                return false;
-            }
-            Value v;
-            std::string lerr;
-            if (!literalToValue(*portSpec, value, v, lerr)) {
-                errorOut = lerr;
-                return false;
-            }
-            node.literals[key] = std::move(v);
-        }
-        return true;
-    }
-    errorOut = "Node does not support configuration updates: " + nodeId;
-    return false;
+    return true;
 }
 
 } // namespace framedag_engine::typed_graph

@@ -14,7 +14,8 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
+#include "framedag_operator_cpp.h"
 
 namespace {
 
@@ -621,84 +622,63 @@ int measProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     }
 }
 
-static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
+FRAMEDAG_TYPED_WRAPPER(pre, preCreate, preConfigure, preProcess, preDestroy)
+FRAMEDAG_TYPED_WRAPPER(ctr, ctrCreate, ctrConfigure, ctrProcess, ctrDestroy)
+FRAMEDAG_TYPED_WRAPPER(meas, measCreate, measConfigure, measProcess, measDestroy)
 
-static constexpr char kPreSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "resize_width": { "type": "integer", "title": "缩放宽度", "default": 0, "minimum": 0, "maximum": 4096 },
-    "resize_height": { "type": "integer", "title": "缩放高度", "default": 0, "minimum": 0, "maximum": 4096 },
-    "blur_kernel": { "type": "integer", "title": "高斯模糊核", "default": 0, "minimum": 0, "maximum": 31 },
-    "grayscale": { "type": "boolean", "title": "转灰度图", "default": false }
-  }
-})JSON";
+static const FrameDAGNodePort kPreIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("resize_width", "Int", "缩放宽度", "0", R"({"minimum":0,"maximum":4096})", "{}"),
+    FRAMEDAG_PORT_PARAM("resize_height", "Int", "缩放高度", "0", R"({"minimum":0,"maximum":4096})", "{}"),
+    FRAMEDAG_PORT_PARAM("blur_kernel", "Int", "高斯模糊核", "0", R"({"minimum":0,"maximum":31})", "{}"),
+    FRAMEDAG_PORT_PARAM("grayscale", "Bool", "转灰度图", "false", "{}", "{}"),
+};
+static const FrameDAGNodePort kCtrIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("threshold", "Int", "二值化阈值", "160", R"({"minimum":0,"maximum":255})", R"({"widget":"slider","step":1})"),
+    FRAMEDAG_PORT_PARAM("use_otsu", "Bool", "自动 Otsu 阈值", "true", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("invert", "Bool", "反转前景/背景", "false", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("min_area", "Int", "最小面积(px²)", "150", R"({"minimum":1,"maximum":500000})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_area", "Int", "最大面积(px²)", "500000", R"({"minimum":10,"maximum":5000000})", "{}"),
+    FRAMEDAG_PORT_PARAM("mm_per_pixel", "Float", "像素当量(mm/px)", "0.05", R"({"minimum":0.0001,"maximum":10})", "{}"),
+    FRAMEDAG_PORT_PARAM("label", "String", "检出标签名", "\"blob_defect\"", "{}", "{}"),
+};
+static const FrameDAGNodePort kMeasIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("mm_per_pixel", "Float", "像素当量(mm/px)", "0.05", R"({"minimum":0.0001,"maximum":10})", "{}"),
+    FRAMEDAG_PORT_PARAM("min_width_mm", "Float", "最小宽度公差(mm)", "1.0", R"({"minimum":0,"maximum":500})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_width_mm", "Float", "最大宽度公差(mm)", "20.0", R"({"minimum":0,"maximum":500})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_defects", "Int", "允许最大缺陷数", "0", R"({"minimum":-1,"maximum":100})", "{}"),
+};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
 
-static constexpr char kCtrSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "threshold": { "type": "integer", "title": "二值化阈值", "default": 160, "minimum": 0, "maximum": 255 },
-    "use_otsu": { "type": "boolean", "title": "自动 Otsu 阈值", "default": true },
-    "invert": { "type": "boolean", "title": "反转前景/背景", "default": false },
-    "min_area": { "type": "integer", "title": "最小面积(px²)", "default": 150, "minimum": 1, "maximum": 500000 },
-    "max_area": { "type": "integer", "title": "最大面积(px²)", "default": 500000, "minimum": 10, "maximum": 5000000 },
-    "mm_per_pixel": { "type": "number", "title": "像素当量(mm/px)", "default": 0.05, "minimum": 0.0001, "maximum": 10 },
-    "label": { "type": "string", "title": "检出标签名", "default": "blob_defect" }
-  }
-})JSON";
-
-static constexpr char kMeasSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "mm_per_pixel": { "type": "number", "title": "像素当量(mm/px)", "default": 0.05, "minimum": 0.0001, "maximum": 10 },
-    "min_width_mm": { "type": "number", "title": "最小宽度公差(mm)", "default": 1.0, "minimum": 0, "maximum": 500 },
-    "max_width_mm": { "type": "number", "title": "最大宽度公差(mm)", "default": 20.0, "minimum": 0, "maximum": 500 },
-    "max_defects": { "type": "integer", "title": "允许最大缺陷数", "default": 0, "minimum": -1, "maximum": 100 }
-  }
-})JSON";
-
-static const FrameDAGOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "cv.preprocess",
-        "图像预处理",
-        "preprocess",
-        "cpp",
-        "ROI 裁剪、缩放、高斯滤波与灰度转换（OpenCV）",
-        kPreSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        preCreate, preConfigure, preConfigure, preProcess, preDestroy,
+        "cv.preprocess", "图像预处理", "preprocess", "cpp",
+        "ROI 裁剪、缩放、高斯滤波与灰度转换（OpenCV）", "none",
+        kPreIn, std::size(kPreIn), kFrameOut, std::size(kFrameOut),
+        preTypedCreate, preTypedConfigure, preTypedConfigure, preTypedProcess,
+        preTypedDestroy, preTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "cv.threshold_contour",
-        "阈值与轮廓缺陷检测",
-        "cv_classic",
-        "cpp",
-        "Otsu/固定阈值二值化并提取轮廓目标与像素面积（OpenCV）",
-        kCtrSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        ctrCreate, ctrConfigure, ctrConfigure, ctrProcess, ctrDestroy,
+        "cv.threshold_contour", "阈值与轮廓缺陷检测", "cv_classic", "cpp",
+        "Otsu/固定阈值二值化并提取轮廓目标与像素面积（OpenCV）", "none",
+        kCtrIn, std::size(kCtrIn), kFrameOut, std::size(kFrameOut),
+        ctrTypedCreate, ctrTypedConfigure, ctrTypedConfigure, ctrTypedProcess,
+        ctrTypedDestroy, ctrTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "cv.geometry_measure",
-        "几何测量与公差判定",
-        "logic",
-        "cpp",
-        "将检出框换算为物理毫米尺寸并执行 OK/NG 公差与数量判定",
-        kMeasSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        measCreate, measConfigure, measConfigure, measProcess, measDestroy,
+        "cv.geometry_measure", "几何测量与公差判定", "logic", "cpp",
+        "将检出框换算为物理毫米尺寸并执行 OK/NG 公差与数量判定", "none",
+        kMeasIn, std::size(kMeasIn), kFrameOut, std::size(kFrameOut),
+        measTypedCreate, measTypedConfigure, measTypedConfigure, measTypedProcess,
+        measTypedDestroy, measTypedRelease,
     },
 };
 
 } // namespace
 
-extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

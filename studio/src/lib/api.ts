@@ -18,6 +18,7 @@ import type {
   OperatorDescriptor,
   OverviewStats,
   PipelineInfo,
+  CustomOperatorInfo,
   PolicySimResult,
   StreamInfo,
   StreamProbeResult,
@@ -166,6 +167,27 @@ export async function fetchWorkers(): Promise<WorkerInfo[]> {
 export async function fetchOperators(): Promise<OperatorDescriptor[]> {
   const d = await requestJson<{ operators: OperatorDescriptor[] }>('/v1/operators')
   return d.operators
+}
+
+export async function fetchCustomOperators(): Promise<CustomOperatorInfo[]> {
+  const d = await requestJson<{ customOperators: CustomOperatorInfo[] }>('/v1/custom-operators')
+  return d.customOperators
+}
+
+export async function saveCustomOperator(payload: {
+  id: string
+  name?: string
+  description?: string
+  source: string
+}): Promise<CustomOperatorInfo> {
+  return requestJson('/v1/custom-operators', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteCustomOperator(id: string): Promise<void> {
+  await requestJson(`/v1/custom-operators/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export async function fetchPipelines(): Promise<PipelineInfo[]> {

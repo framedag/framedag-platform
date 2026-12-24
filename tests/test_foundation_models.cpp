@@ -15,7 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include "PluginLoader.h"
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
 #include "test_support.h"
 
 namespace {
@@ -59,7 +59,7 @@ TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
     };
     const std::string cfgStr = cfg.dump();
     std::array<char, 1024> err{};
-    ASSERT_EQ(op->configure(handle.get(), cfgStr.c_str(), err.data(), err.size()), 0)
+    ASSERT_EQ(handle.configure(cfgStr.c_str(), err.data(), err.size()), 0)
         << err.data();
 
     std::vector<uint8_t> pixels;
@@ -68,7 +68,7 @@ TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
         makeImageView(pixels.data(), 640, 480, 3, 640 * 3),
         11, 11LL * 33333333LL, "foundation-test", "{}");
     ApiOutputGuard outGuard(ctx);
-    ASSERT_EQ(op->process(handle.get(), &ctx, err.data(), err.size()), 0) << err.data();
+    ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
     ASSERT_NE(ctx.out_annotations_json, nullptr);
     auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
     ASSERT_FALSE(ann.is_discarded()) << ctx.out_annotations_json;
@@ -144,7 +144,7 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
     };
     const std::string cfgStr = cfg.dump();
     std::array<char, 1024> err{};
-    ASSERT_EQ(op->configure(handle.get(), cfgStr.c_str(), err.data(), err.size()), 0)
+    ASSERT_EQ(handle.configure(cfgStr.c_str(), err.data(), err.size()), 0)
         << err.data();
 
     nlohmann::json finalAnn;
@@ -157,7 +157,7 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
             static_cast<int64_t>(100 + i) * 33333333LL,
             "foundation-test", "{}");
         ApiOutputGuard outGuard(ctx);
-        ASSERT_EQ(op->process(handle.get(), &ctx, err.data(), err.size()), 0) << err.data();
+        ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
         ASSERT_NE(ctx.out_annotations_json, nullptr);
         auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
         ASSERT_FALSE(ann.is_discarded()) << ctx.out_annotations_json;
@@ -275,7 +275,7 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
         mctx.input_count = views.size();
         ApiOutputGuard outGuard(mctx);
         std::array<char, 1024> merr{};
-        ASSERT_EQ(op->process(handle.get(), &mctx, merr.data(), merr.size()), 0)
+        ASSERT_EQ(handle.process(mctx, merr.data(), merr.size()), 0)
             << merr.data();
         ASSERT_NE(mctx.out_annotations_json, nullptr);
         auto mann = nlohmann::json::parse(mctx.out_annotations_json, nullptr, false);

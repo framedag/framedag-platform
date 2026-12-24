@@ -377,12 +377,13 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
             {"execution_mode", "strict_deterministic"},
             {"nodes",
              nlohmann::json::array({
+                 {{"id", "src"}, {"type", "source.test_pattern"}, {"inputs", nlohmann::json::object()}},
                  {{"id", "yolo"},
                   {"type", "ort.yolo_detect"},
-                  {"config",
+                  {"inputs",
                    {{"model_id", modelId}, {"input_width", 64}, {"input_height", 64}, {"conf", 0.25}}}},
              })},
-            {"edges", nlohmann::json::array()},
+            {"edges", nlohmann::json::array({{{"from", "src:frame"}, {"to", "yolo:frame"}}})},
         };
         auto dbgModelRes = httpCall(
             httpPort, http::verb::post, "/v1/pipelines/custom-model-debug/debug-frame",
@@ -761,23 +762,22 @@ TEST(ControlPlaneIntegrationTest, MultiStreamInputDeployment) {
 
     // Multi-stream / multi-input deployment (barrier-synced StreamHub inputs)
     nlohmann::json multiDag = {
-        {"schema_version", "1.0"},
         {"id", "multi-input-e2e"},
         {"execution_mode", "realtime_stream"},
         {"nodes",
          nlohmann::json::array({
              {{"id", "src"},
               {"type", "source.test_pattern"},
-              {"config", {{"width", 640}, {"height", 360}}}},
+              {"inputs", {{"width", 640}, {"height", 360}}}},
              {{"id", "probe"},
               {"type", "python.sandbox_op"},
-              {"config",
+              {"inputs",
                {{"operator", "multi_input_probe_py"},
                 {"timeout_ms", 5000},
                 {"max_inputs", 2},
-                {"label", "two_stream_probe"}}}},
+                {"params", {{"label", "two_stream_probe"}}}}}},
          })},
-        {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "probe"}}})},
+        {"edges", nlohmann::json::array({{{"from", "src:frames"}, {"to", "probe:frame"}}})},
     };
     auto multiDepRes = httpCall(
         httpPort, http::verb::post, "/v1/deployments",
@@ -807,7 +807,7 @@ TEST(ControlPlaneIntegrationTest, MultiStreamInputDeployment) {
     for (const auto& n : multiDep["dag"]["nodes"]) {
         if (n.value("type", "") == "source.managed_stream") {
             foundManagedSource = true;
-            const auto& cfgNode = n["config"];
+            const auto& cfgNode = n["inputs"];
             EXPECT_EQ(cfgNode.value("stream_id", ""), "stream-conveyor-demo");
             ASSERT_TRUE(cfgNode.contains("inputs"));
             ASSERT_EQ(cfgNode["inputs"].size(), 2u);

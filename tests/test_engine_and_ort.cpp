@@ -44,14 +44,14 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
         {"execution_mode", "strict_deterministic"},
         {"nodes",
          nlohmann::json::array({
-             {{"id", "src"}, {"type", "source.test_pattern"}, {"config", {}}},
-             {{"id", "prep"}, {"type", "cv.preprocess"}, {"config", {{"blur_kernel", 3}}}},
+             {{"id", "src"}, {"type", "source.test_pattern"}, {"inputs", {}}},
+             {{"id", "prep"}, {"type", "cv.preprocess"}, {"inputs", {{"blur_kernel", 3}}}},
              {{"id", "contour"},
               {"type", "cv.threshold_contour"},
-              {"config", {{"threshold", 150}, {"min_area", 400}, {"label", "block"}}}},
+              {"inputs", {{"threshold", 150}, {"min_area", 400}, {"label", "block"}}}},
              {{"id", "yolo"},
               {"type", "ort.yolo_detect"},
-              {"config",
+              {"inputs",
                {{"model_path", yoloPath},
                 {"input_width", 64},
                 {"input_height", 64},
@@ -59,15 +59,15 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
                 {"labels", nlohmann::json::array({"ok_part", "defect"})}}}},
              {{"id", "cls"},
               {"type", "ort.classifier"},
-              {"config",
+              {"inputs",
                {{"model_path", clsPath},
                 {"labels", nlohmann::json::array({"normal", "scratch", "stain"})}}}},
              {{"id", "track"},
               {"type", "track.bytetrack"},
-              {"config", {{"track_thresh", 0.4}, {"match_iou", 0.25}, {"max_lost", 10}}}},
+              {"inputs", {{"track_thresh", 0.4}, {"match_iou", 0.25}, {"max_lost", 10}}}},
              {{"id", "zone"},
               {"type", "rule.polygon_zone"},
-              {"config",
+              {"inputs",
                {{"debounce_ms", 0},
                 {"zones",
                  nlohmann::json::array(
@@ -76,10 +76,10 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
                         nlohmann::json::array({{0, 0}, {640, 0}, {640, 360}, {0, 360}})}}})}}}},
              {{"id", "measure"},
               {"type", "cv.geometry_measure"},
-              {"config", {{"mm_per_pixel", 0.25}, {"min_width_mm", 5.0}, {"max_width_mm", 80.0}}}},
+              {"inputs", {{"mm_per_pixel", 0.25}, {"min_width_mm", 5.0}, {"max_width_mm", 80.0}}}},
              {{"id", "hard"},
               {"type", "sink.hard_example"},
-              {"config", {{"min_conf", 0.25}, {"max_conf", 0.65}, {"max_per_min", 60}}}},
+              {"inputs", {{"min_conf", 0.25}, {"max_conf", 0.65}, {"max_per_min", 60}}}},
          })},
         {"edges",
          nlohmann::json::array({
@@ -465,8 +465,14 @@ TEST(InferenceBackendConfigTest, PluginInvalidBackendAndOptionalBackends) {
 
     const auto* yolo = loader.findOperator("ort.yolo_detect");
     ASSERT_NE(yolo, nullptr);
-    EXPECT_NE(yolo->config_json_schema, nullptr);
-    EXPECT_NE(std::string(yolo->config_json_schema).find("backend_options"), std::string::npos);
+    bool sawBackendOptions = false;
+    for (size_t i = 0; i < yolo->input_count; ++i) {
+        if (yolo->inputs[i].name && std::string(yolo->inputs[i].name) == "backend_options") {
+            sawBackendOptions = true;
+            EXPECT_EQ(std::string(yolo->inputs[i].type ? yolo->inputs[i].type : ""), "Json");
+        }
+    }
+    EXPECT_TRUE(sawBackendOptions);
     PluginHandle handle = PluginHandle::create(yolo);
     ASSERT_NE(handle.get(), nullptr);
     std::array<char, 512> errBuf{};
@@ -474,7 +480,7 @@ TEST(InferenceBackendConfigTest, PluginInvalidBackendAndOptionalBackends) {
         nlohmann::json({{"model_path", std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx"},
                         {"backend", "bogus_backend"}})
             .dump();
-    EXPECT_NE(yolo->configure(handle.get(), badCfg.c_str(), errBuf.data(), errBuf.size()), 0);
+    EXPECT_NE(handle.configure(badCfg.c_str(), errBuf.data(), errBuf.size()), 0);
     EXPECT_NE(std::string(errBuf.data()).find("Unsupported inference backend"),
               std::string::npos);
 
@@ -525,12 +531,12 @@ void runNativeBackendInference(const char* prefix,
         if (!cacheDir.empty()) cfg["cache_dir"] = cacheDir;
         const std::string cfgStr = cfg.dump();
         std::array<char, 512> err{};
-        ASSERT_EQ(yolo->configure(handle.get(), cfgStr.c_str(), err.data(), err.size()), 0)
+        ASSERT_EQ(handle.configure(cfgStr.c_str(), err.data(), err.size()), 0)
             << err.data();
         FrameDAGFrameContext ctx =
             makeFrameContext(imageView, 7, 123456789, "native-test", "{}");
         ApiOutputGuard outGuard(ctx);
-        ASSERT_EQ(yolo->process(handle.get(), &ctx, err.data(), err.size()), 0) << err.data();
+        ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
         ASSERT_NE(ctx.out_annotations_json, nullptr);
         auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
         ASSERT_FALSE(ann.is_discarded());
@@ -550,12 +556,12 @@ void runNativeBackendInference(const char* prefix,
         if (!cacheDir.empty()) cfg["cache_dir"] = cacheDir;
         const std::string cfgStr = cfg.dump();
         std::array<char, 512> err{};
-        ASSERT_EQ(cls->configure(handle.get(), cfgStr.c_str(), err.data(), err.size()), 0)
+        ASSERT_EQ(handle.configure(cfgStr.c_str(), err.data(), err.size()), 0)
             << err.data();
         FrameDAGFrameContext ctx =
             makeFrameContext(imageView, 7, 123456789, "native-test", "{}");
         ApiOutputGuard outGuard(ctx);
-        ASSERT_EQ(cls->process(handle.get(), &ctx, err.data(), err.size()), 0) << err.data();
+        ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
         ASSERT_NE(ctx.out_annotations_json, nullptr);
         auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
         ASSERT_FALSE(ann.is_discarded());
@@ -592,11 +598,12 @@ TEST(EngineAndOrtTest, EventPolicyControlsDerivedOutputEvents) {
             {"execution_mode", "strict_deterministic"},
             {"nodes",
              nlohmann::json::array({
+                 {{"id", "src"}, {"type", "source.test_pattern"}, {"inputs", nlohmann::json::object()}},
                  {{"id", "contour"},
                   {"type", "cv.threshold_contour"},
-                  {"config", {{"threshold", 150}, {"min_area", 400}, {"label", "block"}}}},
+                  {"inputs", {{"threshold", 150}, {"min_area", 400}, {"label", "block"}}}},
              })},
-            {"edges", nlohmann::json::array()},
+            {"edges", nlohmann::json::array({{{"from", "src:frame"}, {"to", "contour:frame"}}})},
         };
         dag["event_policy"] = policy;
         return dag;
@@ -638,7 +645,7 @@ TEST(EngineAndOrtTest, EventPolicyControlsDerivedOutputEvents) {
         // Node-level emit_events=false overrides pipeline auto emission.
         framedag::worker::DebugFrameReply reply;
         auto dag = makeDag({{"min_interval_ms", 0}});
-        dag["nodes"][0]["config"]["emit_events"] = false;
+        dag["nodes"][1]["inputs"]["emit_events"] = false;
         ASSERT_TRUE(framedag_engine::DagExecutor::debugSingleFrame(
             dag.dump(), jpeg.data(), jpeg.size(), {}, &loader, reply))
             << reply.error();
@@ -670,14 +677,13 @@ TEST(EngineAndOrtTest, MultiStreamSyncMultiInputDagExecutor) {
 
     nlohmann::json dag = {
         {"id", "multi-input-test"},
-        {"schema_version", "1.0"},
         {"execution_mode", "realtime_stream"},
         {"queue_capacity", 4},
         {"nodes",
          nlohmann::json::array({
              {{"id", "src"},
               {"type", "source.managed_stream"},
-              {"config",
+              {"inputs",
                {{"stream_id", "ms-left"},
                 {"inputs", nlohmann::json::array({
                                {{"name", "cam_left"}, {"stream_id", "ms-left"}},
@@ -685,13 +691,13 @@ TEST(EngineAndOrtTest, MultiStreamSyncMultiInputDagExecutor) {
                            })}}}},
              {{"id", "probe"},
               {"type", "python.sandbox_op"},
-              {"config",
+              {"inputs",
                {{"operator", "multi_input_probe_py"},
                 {"timeout_ms", 5000},
                 {"max_inputs", 2},
-                {"label", "dual_camera_probe"}}}},
+                {"params", {{"label", "dual_camera_probe"}}}}}},
          })},
-        {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "probe"}}})},
+        {"edges", nlohmann::json::array({{{"from", "src:frames"}, {"to", "probe:frame"}}})},
     };
 
     std::mutex mutex;

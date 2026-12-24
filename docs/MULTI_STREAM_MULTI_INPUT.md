@@ -80,7 +80,7 @@ StreamHub
       {
         "id": "src",
         "type": "source.managed_stream",
-        "config": {
+        "inputs": {
           "stream_id": "stream-conveyor-demo",
           "inputs": [
             { "name": "cam_front", "stream_id": "stream-conveyor-demo" },
@@ -115,7 +115,7 @@ message DeployRequest {
 ```
 
 Worker 优先使用 `inputs`；若 `inputs` 为空则回退旧版 `stream_id`。若两者都为空但 DAG
-源节点的 `config.inputs` 已声明流，也会绑定到 StreamHub 中已存在的流。
+源节点的 `inputs.inputs` 已声明多流绑定，也会绑定到 StreamHub 中已存在的流。
 
 ## 3. DAG 中的多流输入
 
@@ -125,7 +125,7 @@ Worker 优先使用 `inputs`；若 `inputs` 为空则回退旧版 `stream_id`。
 {
   "id": "src",
   "type": "source.managed_stream",
-  "config": {
+  "inputs": {
     "stream_id": "stream-a",
     "inputs": [
       { "name": "cam_left",  "stream_id": "stream-a" },
@@ -205,7 +205,7 @@ def my_multi_input_op(frame: FrameView, config):
 {
   "id": "vggt",
   "type": "python.sandbox_op",
-  "config": {
+  "inputs": {
     "operator": "vggt_reconstruct_py",
     "timeout_ms": 240000,
     "model_path": "/opt/framedag-models/vggt-1b/model.safetensors",

@@ -224,6 +224,12 @@ public:
     bool insertModelBenchmark(const nlohmann::json& b);
     nlohmann::json listModelBenchmarks(const std::string& modelId);
 
+    // Custom Python operator definitions
+    bool upsertCustomOperator(const nlohmann::json& op);
+    std::optional<nlohmann::json> findCustomOperator(const std::string& id);
+    nlohmann::json listCustomOperators();
+    bool deleteCustomOperator(const std::string& id);
+
     // Pipelines & Versions
     bool insertPipeline(const nlohmann::json& p, const std::string& note = "initial");
     bool updatePipeline(const std::string& id,

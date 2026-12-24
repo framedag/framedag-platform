@@ -22,7 +22,8 @@
 #include <openvino/openvino.hpp>
 
 #include "InferenceCommon.h"
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
+#include "framedag_operator_cpp.h"
 
 namespace {
 
@@ -1005,65 +1006,59 @@ int clsProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     }
 }
 
-static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
+FRAMEDAG_TYPED_WRAPPER(yolo, yoloCreate, yoloConfigure, yoloProcess, yoloDestroy)
+FRAMEDAG_TYPED_WRAPPER(cls, clsCreate, clsConfigure, clsProcess, clsDestroy)
 
-static constexpr char kYoloSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "model_id": { "type": "string", "title": "模型 ID", "default": "" },
-    "model_path": { "type": "string", "title": "ONNX 模型路径", "default": "" },
-    "device": { "type": "string", "title": "OpenVINO 设备", "enum": ["cpu", "gpu", "npu", "auto"], "default": "cpu" },
-    "precision": { "type": "string", "title": "推理精度", "enum": ["fp32", "fp16"], "default": "fp32" },
-    "backend_options": { "type": "object", "title": "OpenVINO 属性", "default": {} },
-    "cache_dir": { "type": "string", "title": "模型缓存目录", "default": "" },
-    "conf": { "type": "number", "title": "置信度阈值", "default": 0.35 },
-    "iou": { "type": "number", "title": "NMS IoU 阈值", "default": 0.5 }
-  }
-})JSON";
+static constexpr const char* kOvDevices = R"({"enum":["cpu","gpu","npu","auto"]})";
+static constexpr const char* kOvPrecisions = R"({"enum":["fp32","fp16"]})";
+static const FrameDAGNodePort kOvYoloIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "ONNX 模型路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("device", "Enum", "OpenVINO 设备", "\"cpu\"", kOvDevices, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("precision", "Enum", "推理精度", "\"fp32\"", kOvPrecisions, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("backend_options", "Json", "OpenVINO 属性", "{}", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("cache_dir", "String", "模型缓存目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_width", "Int", "输入宽度", "640", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("input_height", "Int", "输入高度", "640", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", R"(["object","defect","person"])", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("conf", "Float", "置信度阈值", "0.35", R"({"minimum":0.01,"maximum":0.99})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("iou", "Float", "NMS IoU 阈值", "0.5", R"({"minimum":0.05,"maximum":0.95})", R"({"widget":"slider","step":0.01})"),
+};
+static const FrameDAGNodePort kOvClsIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "ONNX 模型路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("device", "Enum", "OpenVINO 设备", "\"cpu\"", kOvDevices, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("precision", "Enum", "推理精度", "\"fp32\"", kOvPrecisions, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("backend_options", "Json", "OpenVINO 属性", "{}", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("cache_dir", "String", "模型缓存目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_width", "Int", "输入宽度", "224", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("input_height", "Int", "输入高度", "224", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", R"(["ok","ng"])", "{}", R"({"widget":"textarea"})"),
+};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
 
-static constexpr char kClsSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "model_id": { "type": "string", "title": "模型 ID", "default": "" },
-    "model_path": { "type": "string", "title": "ONNX 模型路径", "default": "" },
-    "device": { "type": "string", "title": "OpenVINO 设备", "enum": ["cpu", "gpu", "npu", "auto"], "default": "cpu" },
-    "precision": { "type": "string", "title": "推理精度", "enum": ["fp32", "fp16"], "default": "fp32" },
-    "backend_options": { "type": "object", "title": "OpenVINO 属性", "default": {} },
-    "cache_dir": { "type": "string", "title": "模型缓存目录", "default": "" }
-  }
-})JSON";
-
-static const FrameDAGOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "ov.yolo_detect",
-        "OpenVINO 目标检测 (YOLO)",
-        "ai_infer",
-        "cpp",
-        "Intel OpenVINO 通用目标检测（CPU/iGPU/NPU，支持 ONNX 直接加载 + Letterbox + NMS）",
-        kYoloSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        yoloCreate, yoloConfigure, yoloConfigure, yoloProcess, yoloDestroy,
+        "ov.yolo_detect", "OpenVINO 目标检测 (YOLO)", "ai_infer", "cpp",
+        "Intel OpenVINO 通用目标检测（CPU/iGPU/NPU，支持 ONNX 直接加载 + Letterbox + NMS）", "none",
+        kOvYoloIn, std::size(kOvYoloIn), kFrameOut, std::size(kFrameOut),
+        yoloTypedCreate, yoloTypedConfigure, yoloTypedConfigure, yoloTypedProcess,
+        yoloTypedDestroy, yoloTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "ov.classifier",
-        "OpenVINO 图像分类",
-        "ai_infer",
-        "cpp",
-        "Intel OpenVINO 图像分类与 OK/NG 质量判别",
-        kClsSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        clsCreate, clsConfigure, clsConfigure, clsProcess, clsDestroy,
+        "ov.classifier", "OpenVINO 图像分类", "ai_infer", "cpp",
+        "Intel OpenVINO 图像分类与 OK/NG 质量判别", "none",
+        kOvClsIn, std::size(kOvClsIn), kFrameOut, std::size(kFrameOut),
+        clsTypedCreate, clsTypedConfigure, clsTypedConfigure, clsTypedProcess,
+        clsTypedDestroy, clsTypedRelease,
     },
 };
 
 } // namespace
 
-extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

@@ -29,6 +29,7 @@ enum class ValueType {
     Enum,
     Color,
     Transform2D,
+    Json,
 };
 
 const char* typeName(ValueType type);
@@ -39,6 +40,7 @@ struct PortSpec {
     ValueType type = ValueType::Frame;
     bool required = false;
     bool literal = false;       // literal value accepted when unconnected
+    bool variadic = false;      // multiple incoming edges / Frame list
     nlohmann::json defaultValue; // null => no default
     nlohmann::json valueSchema = nlohmann::json::object();
     nlohmann::json ui = nlohmann::json::object();
@@ -46,13 +48,12 @@ struct PortSpec {
 
 struct NodeDescriptor {
     std::string typeId;
-    std::string version = "1.0.0";
     std::string displayName;
     std::string category;
     std::string runtime = "cpp";
     std::string description;
     std::string spatialEffect = "none"; // none | transform | opaque
-    bool legacy = false;
+    bool plugin = false;
     std::vector<PortSpec> inputs;
     std::vector<PortSpec> outputs;
 };
@@ -80,8 +81,21 @@ struct DebugNodeResult {
     std::vector<DebugPortResult> ports;
 };
 
-// Pull-based typed graph runtime used for pipeline schema_version "2.0".
-// Existing v1 operators are bridged as Frame -> Frame legacy nodes.
+struct PluginNodeTrace {
+    std::string nodeId;
+    std::string nodeType;
+    nlohmann::json config;
+    nlohmann::json beforeAnnotations;
+    nlohmann::json afterAnnotations;
+    std::shared_ptr<const framedag_core::ImageBuffer> image;
+    int64_t frameId = 0;
+    int64_t timestampNs = 0;
+    std::string streamId;
+    int64_t durationUs = 0;
+};
+
+// Pull-based typed graph runtime. Existing C++/Python plugin operators are
+// bridged as Frame -> Frame plugin nodes.
 class GraphRuntime {
 public:
     GraphRuntime();
@@ -98,6 +112,10 @@ public:
     // writes node timings. On failure leaves the packet untouched.
     bool execute(framedag_core::FramePacket& packet,
                  std::vector<DebugNodeResult>* debugOut,
+                 std::string& errorOut);
+    bool execute(framedag_core::FramePacket& packet,
+                 std::vector<DebugNodeResult>* debugOut,
+                 std::vector<PluginNodeTrace>* pluginTracesOut,
                  std::string& errorOut);
 
     bool updateNodeConfig(const std::string& nodeId,

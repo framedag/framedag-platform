@@ -48,12 +48,12 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
     nlohmann::json cfg = {
         {"operator", "edge_defect_py"},
         {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
-        {"edge_threshold", 40},
-        {"min_area", 200},
+        {"threshold", 40},
+        {"min_region", 200},
         {"timeout_ms", 3000},
     };
     std::array<char, 512> err{};
-    ASSERT_EQ(op->configure(handle.get(), cfg.dump().c_str(), err.data(), err.size()), 0)
+    ASSERT_EQ(handle.configure(cfg.dump().c_str(), err.data(), err.size()), 0)
         << err.data();
 
     // 1080p BGR8 test frame with bright defect rectangle
@@ -67,7 +67,7 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
             makeFrameContext(makeImageView(frame), 1, 0, nullptr, initAnn.c_str());
         ApiOutputGuard outGuard(ctx);
         std::array<char, 512> perr{};
-        const int rc = op->process(handle.get(), &ctx, perr.data(), perr.size());
+        const int rc = handle.process(ctx, perr.data(), perr.size());
         if (rc != 0) {
             lastError = perr.data();
             return std::nullopt;
@@ -107,9 +107,9 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
     nlohmann::json cfg2 = {
         {"operator", "color_anomaly_py"},
         {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
-        {"min_area", 200},
+        {"min_region", 200},
     };
-    ASSERT_EQ(op->configure(handle.get(), cfg2.dump().c_str(), err.data(), err.size()), 0)
+    ASSERT_EQ(handle.configure(cfg2.dump().c_str(), err.data(), err.size()), 0)
         << err.data();
     auto ann3 = runOnce();
     ASSERT_TRUE(ann3.has_value()) << lastError;
@@ -132,7 +132,7 @@ TEST(PythonSandboxTest, MultiInputViewsTransferAndProbeOperator) {
         {"timeout_ms", 5000},
     };
     std::array<char, 512> err{};
-    ASSERT_EQ(op->configure(handle.get(), cfg.dump().c_str(), err.data(), err.size()), 0)
+    ASSERT_EQ(handle.configure(cfg.dump().c_str(), err.data(), err.size()), 0)
         << err.data();
 
     cv::Mat left(120, 160, CV_8UC3, cv::Scalar(20, 40, 60));
@@ -156,7 +156,7 @@ TEST(PythonSandboxTest, MultiInputViewsTransferAndProbeOperator) {
     nlohmann::json ann;
     {
         ApiOutputGuard outGuard(ctx);
-        ASSERT_EQ(op->process(handle.get(), &ctx, err.data(), err.size()), 0) << err.data();
+        ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
         ASSERT_NE(ctx.out_annotations_json, nullptr);
         ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
     }
@@ -189,7 +189,7 @@ TEST(PythonSandboxTest, MultiInputViewsTransferAndProbeOperator) {
 
     // Exceeding max_inputs must fail with a clear error instead of corrupting SHM.
     cfg["max_inputs"] = 1;
-    ASSERT_EQ(op->configure(handle.get(), cfg.dump().c_str(), err.data(), err.size()), 0)
+    ASSERT_EQ(handle.configure(cfg.dump().c_str(), err.data(), err.size()), 0)
         << err.data();
     FrameDAGFrameContext tooManyCtx =
         makeFrameContext(inputs[0].image, 7, 0, "stream-left", inAnn.c_str());
@@ -197,6 +197,6 @@ TEST(PythonSandboxTest, MultiInputViewsTransferAndProbeOperator) {
     tooManyCtx.input_count = inputSpan.size();
     ApiOutputGuard tooManyGuard(tooManyCtx);
     std::array<char, 512> perr{};
-    EXPECT_NE(op->process(handle.get(), &tooManyCtx, perr.data(), perr.size()), 0);
+    EXPECT_NE(handle.process(tooManyCtx, perr.data(), perr.size()), 0);
     EXPECT_NE(std::string(perr.data()).find("max_inputs"), std::string::npos) << perr.data();
 }

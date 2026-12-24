@@ -15,6 +15,7 @@ pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 add_library(framedag_engine_lib STATIC
   MediaSource.cpp
   TypedGraph.cpp
+  NodeEventProcessor.cpp
   DagExecutor.cpp
   WorkerService.cpp
   stream/FFmpegVideoDecoder.cpp

@@ -23,7 +23,8 @@
 
 #include "InferenceCommon.h"
 #include "OrtBackend.h"
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
+#include "framedag_operator_cpp.h"
 
 namespace {
 
@@ -1055,65 +1056,60 @@ int clsProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     }
 }
 
-static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
+FRAMEDAG_TYPED_WRAPPER(yolo, yoloCreate, yoloConfigure, yoloProcess, yoloDestroy)
+FRAMEDAG_TYPED_WRAPPER(cls, clsCreate, clsConfigure, clsProcess, clsDestroy)
 
-static constexpr char kYoloSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "model_id": { "type": "string", "title": "模型 ID", "default": "" },
-    "model_path": { "type": "string", "title": "ONNX 模型路径", "default": "" },
-    "backend": { "type": "string", "title": "推理后端", "enum": ["cpu", "cuda", "tensorrt", "openvino", "directml", "rocm", "onnxruntime_cpu", "onnxruntime_cuda", "onnxruntime_tensorrt", "onnxruntime_openvino"], "default": "cpu" },
-    "precision": { "type": "string", "title": "推理精度", "enum": ["fp32", "fp16", "int8", "auto"], "default": "fp32" },
-    "backend_options": { "type": "object", "title": "后端选项", "default": {} },
-    "cache_dir": { "type": "string", "title": "引擎缓存目录", "default": "" },
-    "conf": { "type": "number", "title": "置信度阈值", "default": 0.35, "minimum": 0.01, "maximum": 0.99 },
-    "iou": { "type": "number", "title": "NMS IoU 阈值", "default": 0.5, "minimum": 0.05, "maximum": 0.95 }
-  }
-})JSON";
+static constexpr const char* kOrtYoloBackends =
+    R"({"enum":["cpu","cuda","tensorrt","openvino","directml","rocm","onnxruntime_cpu","onnxruntime_cuda","onnxruntime_tensorrt","onnxruntime_openvino"]})";
+static constexpr const char* kOrtPrecisions = R"({"enum":["fp32","fp16","int8","auto"]})";
+static const FrameDAGNodePort kOrtYoloIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "ONNX 模型路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("backend", "Enum", "推理后端", "\"cpu\"", kOrtYoloBackends, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("precision", "Enum", "推理精度", "\"fp32\"", kOrtPrecisions, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("backend_options", "Json", "后端选项", "{}", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("cache_dir", "String", "引擎缓存目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_width", "Int", "输入宽度", "640", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("input_height", "Int", "输入高度", "640", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", R"(["object","defect","person"])", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("conf", "Float", "置信度阈值", "0.35", R"({"minimum":0.01,"maximum":0.99})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("iou", "Float", "NMS IoU 阈值", "0.5", R"({"minimum":0.05,"maximum":0.95})", R"({"widget":"slider","step":0.01})"),
+};
+static const FrameDAGNodePort kOrtClsIn[] = {
+    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "ONNX 模型路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("backend", "Enum", "推理后端", "\"cpu\"", kOrtYoloBackends, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("precision", "Enum", "推理精度", "\"fp32\"", kOrtPrecisions, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("backend_options", "Json", "后端选项", "{}", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("cache_dir", "String", "引擎缓存目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_width", "Int", "输入宽度", "224", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("input_height", "Int", "输入高度", "224", R"({"minimum":1,"maximum":16384})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", R"(["ok","ng"])", "{}", R"({"widget":"textarea"})"),
+};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
 
-static constexpr char kClsSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "model_id": { "type": "string", "title": "模型 ID", "default": "" },
-    "model_path": { "type": "string", "title": "ONNX 模型路径", "default": "" },
-    "backend": { "type": "string", "title": "推理后端", "enum": ["cpu", "cuda", "tensorrt", "openvino", "directml", "rocm", "onnxruntime_cpu", "onnxruntime_cuda", "onnxruntime_tensorrt", "onnxruntime_openvino"], "default": "cpu" },
-    "precision": { "type": "string", "title": "推理精度", "enum": ["fp32", "fp16", "int8", "auto"], "default": "fp32" },
-    "backend_options": { "type": "object", "title": "后端选项", "default": {} },
-    "cache_dir": { "type": "string", "title": "引擎缓存目录", "default": "" }
-  }
-})JSON";
-
-static const FrameDAGOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "ort.yolo_detect",
-        "ONNX 目标检测 (YOLO)",
-        "ai_infer",
-        "cpp",
-        "ONNX Runtime 通用目标检测（支持 YOLOv8/11 [1,4+C,N] 与 [1,N,6] + Letterbox + NMS）",
-        kYoloSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        yoloCreate, yoloConfigure, yoloConfigure, yoloProcess, yoloDestroy,
+        "ort.yolo_detect", "ONNX 目标检测 (YOLO)", "ai_infer", "cpp",
+        "ONNX Runtime 通用目标检测（支持 YOLOv8/11 [1,4+C,N] 与 [1,N,6] + Letterbox + NMS）", "none",
+        kOrtYoloIn, std::size(kOrtYoloIn), kFrameOut, std::size(kFrameOut),
+        yoloTypedCreate, yoloTypedConfigure, yoloTypedConfigure, yoloTypedProcess,
+        yoloTypedDestroy, yoloTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "ort.classifier",
-        "ONNX 图像分类",
-        "ai_infer",
-        "cpp",
-        "ONNX Runtime 图像分类与 OK/NG 质量判别",
-        kClsSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        clsCreate, clsConfigure, clsConfigure, clsProcess, clsDestroy,
+        "ort.classifier", "ONNX 图像分类", "ai_infer", "cpp",
+        "ONNX Runtime 图像分类与 OK/NG 质量判别", "none",
+        kOrtClsIn, std::size(kOrtClsIn), kFrameOut, std::size(kFrameOut),
+        clsTypedCreate, clsTypedConfigure, clsTypedConfigure, clsTypedProcess,
+        clsTypedDestroy, clsTypedRelease,
     },
 };
 
 } // namespace
 
-extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

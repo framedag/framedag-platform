@@ -27,12 +27,9 @@ message OperatorDescriptor {
   string category = 3; // source | image.* | value | cv_classic | ai_infer | logic | sink
   string runtime = 4;  // cpp | python
   string description = 5;
-  string config_json_schema = 6;
-  repeated OperatorPort input_ports = 7;
-  repeated OperatorPort output_ports = 8;
-  string node_version = 9;
-  string spatial_effect = 10; // none | transform | opaque
-  string node_kind = 11;      // typed | legacy
+  repeated OperatorPort input_ports = 6;
+  repeated OperatorPort output_ports = 7;
+  string spatial_effect = 8; // none | transform | opaque
 }
 
 message Detection {

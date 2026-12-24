@@ -42,7 +42,7 @@ bool PluginLoader::loadPluginFile(const std::string& soPath, std::string& errorO
     static_assert(sizeof(registerFn) == sizeof(sym));
     std::memcpy(&registerFn, &sym, sizeof(registerFn));
     size_t count = 0;
-    const FrameDAGOperatorDescriptorV1* descs = registerFn(&count);
+    const FrameDAGNodeDescriptor* descs = registerFn(&count);
     if (!descs || count == 0) {
         errorOut = std::string("Plugin returned no operators: ") + soPath;
         return false;
@@ -52,8 +52,7 @@ bool PluginLoader::loadPluginFile(const std::string& soPath, std::string& errorO
     entries.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const auto& d = descs[i];
-        if (d.abi_version != FRAMEDAG_OPERATOR_ABI_VERSION || !d.type_id || !d.create ||
-            !d.process || !d.destroy) {
+        if (!d.type_id || !d.create || !d.process || !d.destroy) {
             continue;
         }
         entries.emplace_back(d.type_id, LoadedOperator{&d, soPath});
@@ -102,7 +101,7 @@ int PluginLoader::loadPluginsFromDir(const std::string& dirPath,
     return loaded;
 }
 
-const FrameDAGOperatorDescriptorV1* PluginLoader::findOperator(std::string_view typeId) const
+const FrameDAGNodeDescriptor* PluginLoader::findOperator(std::string_view typeId) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_operators.find(std::string(typeId));

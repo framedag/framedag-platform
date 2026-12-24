@@ -13,7 +13,7 @@
 
 #include <opencv2/core.hpp>
 
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
 
 namespace framedag_core {
 

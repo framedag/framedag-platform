@@ -2,7 +2,7 @@
 
 FrameDAG supports multiple inference runtimes as peer operator plugins. The DAG
 executor is runtime-agnostic: operator plugins expose the stable C ABI from
-`libs/framedag_sdk/framedag_operator_v1.h`, while shared pre/post-processing
+`libs/framedag_sdk/framedag_operator.h`, while shared pre/post-processing
 lives in `libs/framedag_infer`.
 
 ## Components

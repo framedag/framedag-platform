@@ -35,7 +35,8 @@
 
 #include <nlohmann/json.hpp>
 
-#include "framedag_operator_v1.h"
+#include "framedag_operator.h"
+#include "framedag_operator_cpp.h"
 
 extern char** environ;
 
@@ -592,10 +593,15 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
             copyErr(err, errLen, "null operator state");
             return -1;
         }
-        const json j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
+        json j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
         if (j.is_discarded() || !j.is_object()) {
             copyErr(err, errLen, "invalid python.sandbox_op config JSON");
             return -1;
+        }
+        if (j.contains("params") && j["params"].is_object()) {
+            for (const auto& [k, v] : j["params"].items()) {
+                if (!j.contains(k)) j[k] = v;
+            }
         }
 
         std::string opName = "edge_defect_py";
@@ -605,6 +611,7 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
             copyErr(err, errLen, "operator and sandbox_dir must be strings");
             return -1;
         }
+        if (sandboxDir.empty()) sandboxDir = FRAMEDAG_SANDBOX_DIR;
         if (opName.empty()) {
             copyErr(err, errLen, "operator must not be empty");
             return -1;
@@ -630,21 +637,21 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
                 copyErr(err, errLen, "max_inputs must be an integer");
                 return -1;
             }
-            hasMaxInputs = true;
+            hasMaxInputs = maxInputsRaw > 0;
         }
         if (j.contains("num_frames")) {
             if (!readIntegerValue(j, "num_frames", numFramesRaw)) {
                 copyErr(err, errLen, "num_frames must be an integer");
                 return -1;
             }
-            hasNumFrames = true;
+            hasNumFrames = numFramesRaw > 0;
         }
         if (hasMaxInputs && hasNumFrames && maxInputsRaw != numFramesRaw) {
             copyErr(err, errLen, "conflicting max_inputs and num_frames values");
             return -1;
         }
         const int64_t requested =
-            hasMaxInputs ? maxInputsRaw : (hasNumFrames ? numFramesRaw : maxInputsRaw);
+            hasMaxInputs ? maxInputsRaw : (hasNumFrames ? numFramesRaw : 4);
         const size_t newMaxInputs = static_cast<size_t>(
             std::clamp<int64_t>(requested, 1, static_cast<int64_t>(kMaxInputsLimit)));
 
@@ -937,78 +944,75 @@ int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
     }
 }
 
-static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
-static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
+FRAMEDAG_TYPED_WRAPPER(py, pyCreate, pyConfigure, pyProcess, pyDestroy)
 
-static constexpr char kPySchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "operator": {
-      "type": "string",
-      "title": "Python 算子名",
-      "enum": ["edge_defect_py", "color_anomaly_py", "sam_segment_py", "vggt_reconstruct_py", "multi_input_probe_py"],
-      "default": "edge_defect_py"
-    },
-    "timeout_ms": { "type": "integer", "title": "超时熔断(ms)", "default": 1500, "minimum": 50, "maximum": 300000 },
-    "threshold": { "type": "number", "title": "检测阈值", "default": 45.0, "minimum": 1, "maximum": 255 },
-    "min_region": { "type": "integer", "title": "最小响应像素数", "default": 120, "minimum": 1, "maximum": 50000 },
-    "model_dir": { "type": "string", "title": "模型目录", "default": "" },
-    "encoder_path": { "type": "string", "title": "编码器 ONNX", "default": "" },
-    "decoder_path": { "type": "string", "title": "解码器 ONNX", "default": "" },
-    "box": { "type": "array", "title": "提示框 [x1,y1,x2,y2]", "items": { "type": "number" } },
-    "points": { "type": "array", "title": "提示点 [[x,y,label],...]", "items": { "type": "array" } },
-    "prompts_from_detections": { "type": "boolean", "title": "从检测框生成 SAM 提示", "default": false },
-    "mask_output_dir": { "type": "string", "title": "分割掩码输出目录", "default": "" },
-    "model_path": { "type": "string", "title": "VGGT 权重路径", "default": "" },
-    "code_dir": { "type": "string", "title": "VGGT 源码目录", "default": "" },
-    "num_frames": { "type": "integer", "title": "VGGT 多帧窗口", "default": 2, "minimum": 1, "maximum": 16 },
-    "output_dir": { "type": "string", "title": "3D 结果输出目录", "default": "" },
-    "device": { "type": "string", "title": "推理设备", "enum": ["auto", "cpu", "cuda", "gpu"], "default": "auto" },
-    "max_inputs": { "type": "integer", "title": "最大多输入数量 (SHM slots)", "default": 4, "minimum": 1, "maximum": 16 },
-    "operator_dir": { "type": "string", "title": "自定义算子目录", "default": "" }
-  }
-})JSON";
+static constexpr const char* kPyDeviceEnum = R"({"enum":["auto","cpu","cuda","gpu"]})";
+static const FrameDAGNodePort kPyIn[] = {
+    FRAMEDAG_PORT_FRAME_VARIADIC_IN("frame", "图像帧（可多输入）"),
+    FRAMEDAG_PORT_PARAM("sandbox_dir", "String", "沙箱目录（可选）", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("operator", "Enum", "Python 算子名", "\"edge_defect_py\"",
+        R"({"enum":["edge_defect_py","color_anomaly_py","sam_segment_py","vggt_reconstruct_py","multi_input_probe_py"]})",
+        R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("timeout_ms", "Int", "超时熔断(ms)", "1500", R"({"minimum":50,"maximum":300000})", "{}"),
+    FRAMEDAG_PORT_PARAM("threshold", "Float", "检测阈值", "45.0", R"({"minimum":1,"maximum":255})", "{}"),
+    FRAMEDAG_PORT_PARAM("min_region", "Int", "最小响应像素数", "120", R"({"minimum":1,"maximum":50000})", "{}"),
+    FRAMEDAG_PORT_PARAM("model_dir", "String", "模型目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("encoder_path", "String", "编码器 ONNX", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("decoder_path", "String", "解码器 ONNX", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("box", "Json", "提示框 [x1,y1,x2,y2]", "[]", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("points", "Json", "提示点 [[x,y,label],...]", "[]", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("prompts_from_detections", "Bool", "从检测框生成 SAM 提示", "false", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("mask_output_dir", "String", "分割掩码输出目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "VGGT 权重路径", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("code_dir", "String", "VGGT 源码目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("num_frames", "Int", "VGGT 多帧窗口", "0", R"({"minimum":0,"maximum":16})", "{}"),
+    FRAMEDAG_PORT_PARAM("output_dir", "String", "3D 结果目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("device", "Enum", "推理设备", "\"auto\"", kPyDeviceEnum, R"({"widget":"select"})"),
+    FRAMEDAG_PORT_PARAM("max_inputs", "Int", "最大多输入数量 (0=自动)", "0", R"({"minimum":0,"maximum":16})", "{}"),
+    FRAMEDAG_PORT_PARAM("operator_dir", "String", "自定义算子目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("label", "String", "结果标签", "\"object\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("dtype", "String", "模型精度/dtype", "\"auto\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("preprocess_mode", "String", "预处理模式", "\"pad\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("max_points", "Int", "最大点数", "12000", R"({"minimum":1})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_prompts", "Int", "最大提示数", "0", R"({"minimum":0})", "{}"),
+    FRAMEDAG_PORT_PARAM("add_detection", "Bool", "输出检测框", "false", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("auto_center_box", "Bool", "自动中心框", "true", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("providers", "Json", "ONNX Providers", "[]", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("keep_preprocess_images", "Bool", "保留预处理图", "false", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("export_glb", "Bool", "导出 GLB", "true", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("state_key", "String", "状态键", "\"default\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("params", "Json", "算子参数", "{}", "{}", R"({"widget":"textarea"})"),
+};
+static const FrameDAGNodePort kPyCustomIn[] = {
+    FRAMEDAG_PORT_FRAME_VARIADIC_IN("frame", "图像帧（可多输入）"),
+    FRAMEDAG_PORT_PARAM("operator", "String", "Python 自定义算子名", "\"custom_example_py\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("operator_dir", "String", "自定义算子目录", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("timeout_ms", "Int", "超时熔断(ms)", "1500", R"({"minimum":50,"maximum":300000})", "{}"),
+    FRAMEDAG_PORT_PARAM("sandbox_dir", "String", "沙箱目录（可选）", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("params", "Json", "算子参数", "{}", "{}", R"({"widget":"textarea"})"),
+};
+static const FrameDAGNodePort kPyOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
 
-static constexpr char kPyCustomSchema[] = R"JSON({
-  "type": "object",
-  "properties": {
-    "operator": { "type": "string", "title": "Python 自定义算子名", "default": "custom_example_py" },
-    "operator_dir": { "type": "string", "title": "自定义算子目录", "default": "" },
-    "timeout_ms": { "type": "integer", "title": "超时熔断(ms)", "default": 1500, "minimum": 50, "maximum": 300000 },
-    "sandbox_dir": { "type": "string", "title": "沙箱目录（可选）", "default": "" }
-  }
-})JSON";
-
-static const FrameDAGOperatorDescriptorV1 kOperators[] = {
+static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "python.sandbox_op",
-        "Python 沙箱算子 (SHM)",
-        "ai_infer",
-        "python",
-        "独立进程 Python 算子沙箱（UDS 控制 + POSIX /dev/shm 零拷贝，支持 SAM/VGGT 等基础模型算子与崩溃自恢复）",
-        kPySchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        pyCreate, pyConfigure, pyConfigure, pyProcess, pyDestroy,
+        "python.sandbox_op", "Python 沙箱算子 (SHM)", "ai_infer", "python",
+        "独立进程 Python 算子沙箱（UDS 控制 + POSIX /dev/shm 零拷贝，支持 SAM/VGGT 与自定义图像算子）", "none",
+        kPyIn, std::size(kPyIn), kPyOut, std::size(kPyOut),
+        pyTypedCreate, pyTypedConfigure, pyTypedConfigure, pyTypedProcess,
+        pyTypedDestroy, pyTypedRelease,
     },
     {
-        FRAMEDAG_OPERATOR_ABI_VERSION,
-        "python.custom_op",
-        "自定义 Python 算法节点",
-        "image.custom",
-        "python",
-        "从 operator_dir 动态加载用户 Python 算子；算子可通过 with_image 输出处理后的 BGR8/RGB8/GRAY8 图像，适合用户自定义图像算法节点",
-        kPyCustomSchema,
-        kFrameIn, 1,
-        kFrameOut, 1,
-        pyCreate, pyConfigure, pyConfigure, pyProcess, pyDestroy,
+        "python.custom_op", "自定义 Python 算法节点", "image.custom", "python",
+        "从 operator_dir 动态加载用户 Python 算子；可通过 with_image 输出 BGR8/RGB8/GRAY8 图像", "none",
+        kPyCustomIn, std::size(kPyCustomIn), kPyOut, std::size(kPyOut),
+        pyTypedCreate, pyTypedConfigure, pyTypedConfigure, pyTypedProcess,
+        pyTypedDestroy, pyTypedRelease,
     },
 };
 
 } // namespace
 
-extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_register_operators(
+extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_register_operators(
     size_t* out_count)
 {
     if (out_count) {

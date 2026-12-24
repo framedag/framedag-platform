@@ -67,34 +67,32 @@ export interface OperatorDescriptor {
   category: string
   runtime: string
   description: string
-  configJsonSchema: {
-    type?: string
-    properties?: Record<
-      string,
-      {
-        type?: string
-        title?: string
-        default?: unknown
-        minimum?: number
-        maximum?: number
-        enum?: string[]
-        description?: string
-      }
-    >
-  }
   inputPorts: OperatorPort[]
   outputPorts: OperatorPort[]
-  nodeVersion?: string
   spatialEffect?: string
-  nodeKind?: 'typed' | 'legacy'
 }
 
 export interface DagNodeSpec {
   id: string
   type: string
-  version?: string
-  config?: Record<string, unknown>
   inputs?: Record<string, unknown>
+}
+
+export interface GroupInputSpec extends OperatorPort {
+  target: string
+}
+
+export interface GroupOutputSpec extends OperatorPort {
+  source: string
+}
+
+export interface NodeGroupDef {
+  name?: string
+  description?: string
+  inputs: GroupInputSpec[]
+  outputs: GroupOutputSpec[]
+  nodes: DagNodeSpec[]
+  edges: DagEdgeSpec[]
 }
 
 export interface DagEdgeSpec {
@@ -105,16 +103,24 @@ export interface DagEdgeSpec {
 }
 
 export interface DagSpec {
-  schema_version?: string
   id?: string
   name?: string
   execution_mode?: 'realtime_stream' | 'strict_deterministic'
   queue_capacity?: number
   nodes: DagNodeSpec[]
   edges: DagEdgeSpec[]
+  groups?: Record<string, NodeGroupDef>
   ui?: {
     positions?: Record<string, { x: number; y: number }>
   }
+}
+
+export interface CustomOperatorInfo {
+  id: string
+  name: string
+  description: string
+  source: string
+  updatedAt: number
 }
 
 export interface PipelineInfo {
