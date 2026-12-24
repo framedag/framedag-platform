@@ -8,6 +8,24 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-std=c++20")
+check_cxx_source_compiles([=[
+#include <format>
+#include <string>
+int main() {
+    std::string s = std::format("{}-{:02d}", "ok", 1);
+    return s.empty() ? 1 : 0;
+}
+]=] FRAMEDAG_HAS_STD_FORMAT)
+unset(CMAKE_REQUIRED_FLAGS)
+if(NOT FRAMEDAG_HAS_STD_FORMAT)
+  message(FATAL_ERROR
+    "FrameDAG requires C++20 <format> support. Use GCC >= 13 (validated with GCC 14.3) "
+    "or Clang with libstdc++ >= 13. On Ubuntu 22.04 install g++-14 from "
+    "ppa:ubuntu-toolchain-r/test and select it with update-alternatives.")
+endif()
+
 option(FRAMEDAG_BUILD_TESTS "Build FrameDAG GTest unit and integration tests" ON)
 option(FRAMEDAG_ENABLE_WARNINGS "Enable compiler warning flags" ON)
 set(FRAMEDAG_ORT_DIR "${CMAKE_SOURCE_DIR}/third_party/onnxruntime" CACHE PATH "Path to unpacked ONNX Runtime C++ SDK")

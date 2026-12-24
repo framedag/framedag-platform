@@ -5,10 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
+#include <format>
 #include <limits>
-#include <locale>
-#include <sstream>
 
 namespace framedag_core {
 
@@ -75,9 +73,8 @@ std::string FramePacket::toYoloTxt(const json& annotations, int imgW, int imgH)
         !annotations["detections"].is_array()) {
         return "";
     }
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::fixed << std::setprecision(6);
+    std::string out;
+    out.reserve(annotations["detections"].size() * 48);
     for (const auto& det : annotations["detections"]) {
         if (!det.is_object() || !det.contains("bbox") || !det["bbox"].is_array() ||
             det["bbox"].size() != 4) {
@@ -99,9 +96,9 @@ std::string FramePacket::toYoloTxt(const json& annotations, int imgW, int imgH)
         const double cy = (y1 + bh * 0.5) / imgH;
         const double nw = bw / imgW;
         const double nh = bh / imgH;
-        oss << clsId << " " << cx << " " << cy << " " << nw << " " << nh << "\n";
+        out += std::format("{} {:.6f} {:.6f} {:.6f} {:.6f}\n", clsId, cx, cy, nw, nh);
     }
-    return oss.str();
+    return out;
 }
 
 json FramePacket::toCocoAnnotations(int imageId,

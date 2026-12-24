@@ -41,6 +41,21 @@ framedag-platform/
 
 ## 快速构建与测试
 
+### 0. 编译器要求
+
+- 需要支持 C++20 `std::format` 的编译器：**最低 GCC 13+**（推荐并已验证 **GCC 14.3**）。
+- GCC 12 及更早版本没有 `<format>`，配置阶段会直接报错。
+- Ubuntu 22.04 如默认仍为 GCC 12，可安装新工具链并切换默认编译器：
+
+```bash
+sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+sudo apt-get update && sudo apt-get install -y gcc-14 g++-14
+sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 140
+sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 140
+sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-14 140
+g++ --version   # 应显示 14.x
+```
+
 ### 1. 准备依赖
 
 ```bash

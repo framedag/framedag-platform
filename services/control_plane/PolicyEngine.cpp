@@ -4,13 +4,12 @@
 #include "PolicyEngine.h"
 
 #include <algorithm>
+#include <format>
 #include <charconv>
 #include <chrono>
 #include <cctype>
 #include <functional>
-#include <iomanip>
 #include <optional>
-#include <sstream>
 #include <string_view>
 
 namespace framedag_cp {
@@ -246,11 +245,10 @@ int localOffsetMinutesAt(std::string_view tz, int64_t epochSeconds) {
 }
 
 std::string formatDate(year_month_day ymd) {
-    std::ostringstream oss;
-    oss << std::setfill('0') << std::setw(4) << static_cast<int>(ymd.year()) << '-'
-        << std::setw(2) << static_cast<unsigned>(ymd.month()) << '-' << std::setw(2)
-        << static_cast<unsigned>(ymd.day());
-    return oss.str();
+    return std::format("{:04d}-{:02d}-{:02d}",
+                       static_cast<int>(ymd.year()),
+                       static_cast<unsigned>(ymd.month()),
+                       static_cast<unsigned>(ymd.day()));
 }
 
 void applyActionMode(ActionMode mode,
