@@ -1648,3 +1648,143 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
               200);
     EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/events/ev_test_2", "", token).status, 404);
 }
+
+TEST(ControlPlaneIntegrationTest, MediaAssetsCatalogApi) {
+    TempDir tmpDir("framedag_media_assets_test");
+    ASSERT_TRUE(tmpDir.valid());
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+    EXPECT_FALSE(cfg.mediaStorageDir.empty());
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto recRes = httpCall(
+        port, http::verb::post, "/v1/recordings",
+        nlohmann::json({{"name", "front-door"},
+                        {"sessionId", "sess_1"},
+                        {"streamId", "str_cam"},
+                        {"mode", "always_on"},
+                        {"status", "recording"},
+                        {"segmentDurationSec", 2},
+                        {"startedAtMs", 1000}})
+            .dump(),
+        token);
+    ASSERT_EQ(recRes.status, 201) << recRes.body;
+    const auto recJson = nlohmann::json::parse(recRes.body);
+    const std::string recId = recJson.value("id", "");
+    ASSERT_FALSE(recId.empty());
+    EXPECT_EQ(recJson.value("segmentDurationSec", 0), 2);
+
+    auto segRes = httpCall(
+        port, http::verb::post, "/v1/recordings/" + recId + "/segments",
+        nlohmann::json({{"segments",
+                         nlohmann::json::array({
+                             {{"seq", 0}, {"filePath", "/media/seg0.m4s"}, {"startMs", 0},
+                              {"durationMs", 2000}, {"sizeBytes", 100}},
+                             {{"seq", 1}, {"filePath", "/media/seg1.m4s"}, {"startMs", 2000},
+                              {"durationMs", 2000}, {"sizeBytes", 120}},
+                         })}})
+            .dump(),
+        token);
+    ASSERT_EQ(segRes.status, 200) << segRes.body;
+    EXPECT_EQ(nlohmann::json::parse(segRes.body).value("count", 0), 2);
+
+    auto stopRes = httpCall(port, http::verb::post,
+                            "/v1/recordings/" + recId + "/stop", "{}", token);
+    ASSERT_EQ(stopRes.status, 200) << stopRes.body;
+    EXPECT_EQ(nlohmann::json::parse(stopRes.body).value("status", ""), "stopped");
+
+    auto assetRes = httpCall(
+        port, http::verb::post, "/v1/assets",
+        nlohmann::json({{"kind", "recording"},
+                        {"recordingId", recId},
+                        {"name", "front-door-archive"},
+                        {"durationMs", 4000},
+                        {"playlistPath", "/media/index.m3u8"},
+                        {"width", 1920},
+                        {"height", 1080}})
+            .dump(),
+        token);
+    ASSERT_EQ(assetRes.status, 201) << assetRes.body;
+    const std::string assetId =
+        nlohmann::json::parse(assetRes.body).value("id", "");
+    ASSERT_FALSE(assetId.empty());
+
+    auto mkRes = httpCall(
+        port, http::verb::post, "/v1/assets/" + assetId + "/events",
+        nlohmann::json({{"eventType", "person.detected"}, {"severity", "warning"},
+                        {"assetTimeMs", 1500}, {"wallclockMs", 2500},
+                        {"label", "person"}, {"payload", {{"confidence", 0.92}}}})
+            .dump(),
+        token);
+    ASSERT_EQ(mkRes.status, 200) << mkRes.body;
+    const std::string markerId = nlohmann::json::parse(mkRes.body).value("id", "");
+    ASSERT_FALSE(markerId.empty());
+
+    auto assetGet = httpCall(port, http::verb::get, "/v1/assets/" + assetId, "", token);
+    ASSERT_EQ(assetGet.status, 200) << assetGet.body;
+    const auto assetJson = nlohmann::json::parse(assetGet.body);
+    EXPECT_EQ(assetJson["segments"].size(), 2u);
+    EXPECT_EQ(assetJson["events"].size(), 1u);
+
+    auto evGet = httpCall(port, http::verb::get,
+                          "/v1/assets/" + assetId + "/events", "", token);
+    ASSERT_EQ(evGet.status, 200) << evGet.body;
+    EXPECT_EQ(nlohmann::json::parse(evGet.body)["events"][0].value("eventType", ""),
+              "person.detected");
+
+    auto playGet = httpCall(port, http::verb::get,
+                            "/v1/assets/" + assetId + "/playback", "", token);
+    ASSERT_EQ(playGet.status, 200) << playGet.body;
+    EXPECT_TRUE(nlohmann::json::parse(playGet.body)["playback"].value("ready", false));
+
+    auto clipRes = httpCall(
+        port, http::verb::post, "/v1/assets/" + assetId + "/clips",
+        nlohmann::json({{"startMs", 1000}, {"endMs", 3000}, {"preRollMs", 500},
+                        {"reason", "person.detected"}})
+            .dump(),
+        token);
+    ASSERT_EQ(clipRes.status, 201) << clipRes.body;
+    const std::string clipId = nlohmann::json::parse(clipRes.body).value("id", "");
+    ASSERT_FALSE(clipId.empty());
+    auto clipGet = httpCall(port, http::verb::get, "/v1/clips/" + clipId, "", token);
+    ASSERT_EQ(clipGet.status, 200) << clipGet.body;
+    EXPECT_EQ(nlohmann::json::parse(clipGet.body).value("status", ""), "pending");
+
+    auto listRes = httpCall(port, http::verb::get,
+                            "/v1/assets?search=front-door", "", token);
+    ASSERT_EQ(listRes.status, 200) << listRes.body;
+    EXPECT_EQ(nlohmann::json::parse(listRes.body)["assets"].size(), 1u);
+
+    auto keyRes = httpCall(
+        port, http::verb::post, "/v1/api-keys",
+        nlohmann::json({{"name", "media-ro"},
+                        {"scopes", nlohmann::json::array({"media:read"})}})
+            .dump(),
+        token);
+    ASSERT_EQ(keyRes.status, 201) << keyRes.body;
+    const std::string roKey = nlohmann::json::parse(keyRes.body).value("key", "");
+    EXPECT_EQ(httpCall(port, http::verb::get, "/v1/assets", "", roKey).status, 200);
+    EXPECT_EQ(httpCall(port, http::verb::post, "/v1/assets", "{}", roKey).status, 403);
+
+    EXPECT_EQ(httpCall(port, http::verb::delete_, "/v1/assets/" + assetId, "", token).status, 200);
+    EXPECT_EQ(httpCall(port, http::verb::get, "/v1/assets/" + assetId, "", token).status, 404);
+    EXPECT_EQ(httpCall(port, http::verb::delete_, "/v1/recordings/" + recId, "", token).status, 200);
+    EXPECT_EQ(httpCall(port, http::verb::get, "/v1/recordings/" + recId, "", token).status, 404);
+}

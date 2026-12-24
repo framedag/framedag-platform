@@ -20,6 +20,7 @@ struct ControlPlaneConfig {
     std::string dbPath;            // defaults to <dataDir>/framedag.db
     std::string jwtKeyPath;        // defaults to <dataDir>/jwt_ed25519.pem
     std::string credentialKeyPath; // defaults to <dataDir>/device_master.key
+    std::string mediaStorageDir;   // defaults to <dataDir>/media
 
     // GB/T 28181 native SIP server (opt-in; requires explicit password when enabled)
     bool gb28181Enabled = false;

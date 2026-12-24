@@ -36,6 +36,7 @@ enum CliOverride : uint32_t {
     kCliFramedagManagementUrl = 1u << 19,
     kCliFramedagApiKey = 1u << 20,
     kCliMediaInputPolicy = 1u << 21,
+    kCliMediaStorageDir = 1u << 22,
 };
 
 std::optional<std::string_view> getEnv(std::string_view name) {
@@ -79,6 +80,7 @@ void ControlPlaneConfig::finalizeDefaults() {
     applyEnv(kCliFramedagManagementUrl, "FRAMEDAG_MGMT_URL", framedagManagementUrl);
     applyEnv(kCliFramedagApiKey, "FRAMEDAG_MGMT_API_KEY", framedagApiKey);
     applyEnv(kCliMediaInputPolicy, "FRAMEDAG_MEDIA_INPUT_POLICY", mediaInputPolicy);
+    applyEnv(kCliMediaStorageDir, "FRAMEDAG_MEDIA_STORAGE_DIR", mediaStorageDir);
 
     if (dbPath.empty()) {
         dbPath = derivePath(dataDir, "framedag.db");
@@ -88,6 +90,9 @@ void ControlPlaneConfig::finalizeDefaults() {
     }
     if (credentialKeyPath.empty()) {
         credentialKeyPath = derivePath(dataDir, "device_master.key");
+    }
+    if (mediaStorageDir.empty()) {
+        mediaStorageDir = derivePath(dataDir, "media");
     }
     if (oidcAudience.empty()) {
         oidcAudience = oidcClientId;
@@ -165,6 +170,7 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             if ((m_cliOverrides & kCliDbPath) == 0) dbPath.clear();
             if ((m_cliOverrides & kCliJwtKeyPath) == 0) jwtKeyPath.clear();
             if ((m_cliOverrides & kCliCredentialKeyPath) == 0) credentialKeyPath.clear();
+            if ((m_cliOverrides & kCliMediaStorageDir) == 0) mediaStorageDir.clear();
         } else if (arg == "--db") {
             const auto v = needVal(arg);
             if (!v) return false;
@@ -265,6 +271,11 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             if (!v) return false;
             mediaInputPolicy.assign(*v);
             m_cliOverrides |= kCliMediaInputPolicy;
+        } else if (arg == "--media-storage-dir") {
+            const auto v = needVal(arg);
+            if (!v) return false;
+            mediaStorageDir.assign(*v);
+            m_cliOverrides |= kCliMediaStorageDir;
         } else {
             errorOut = "Unknown argument: " + std::string(arg);
             return false;

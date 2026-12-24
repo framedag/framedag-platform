@@ -355,6 +355,38 @@ public:
                                 const std::string& newHost);
     nlohmann::json getEffectiveStreamAuth(const nlohmann::json& streamDocWithSecrets);
 
+    // Media assets, recordings, segments, event markers & clip jobs
+    bool upsertMediaRecording(const nlohmann::json& r);
+    std::optional<nlohmann::json> findMediaRecording(const std::string& id);
+    nlohmann::json listMediaRecordings(const std::string& status = "",
+                                       const std::string& sessionId = "",
+                                       int limit = 100);
+    bool deleteMediaRecording(const std::string& id);
+
+    bool upsertMediaAsset(const nlohmann::json& a);
+    std::optional<nlohmann::json> findMediaAsset(const std::string& id);
+    nlohmann::json listMediaAssets(const std::string& kind = "",
+                                   const std::string& recordingId = "",
+                                   const std::string& search = "",
+                                   int limit = 200);
+    bool deleteMediaAsset(const std::string& id);
+
+    bool upsertMediaSegment(const nlohmann::json& seg);
+    nlohmann::json listMediaSegments(const std::string& recordingId);
+    bool deleteMediaSegmentsForRecording(const std::string& recordingId);
+
+    bool upsertMediaEventMarker(const nlohmann::json& m);
+    nlohmann::json listMediaEventMarkers(const std::string& assetId,
+                                         const std::string& recordingId = "");
+    bool deleteMediaEventMarkersForAsset(const std::string& assetId);
+    bool deleteMediaEventMarkersForRecording(const std::string& recordingId);
+
+    bool upsertMediaClipJob(const nlohmann::json& j);
+    std::optional<nlohmann::json> findMediaClipJob(const std::string& id);
+    nlohmann::json listMediaClipJobs(const std::string& status = "",
+                                     const std::string& recordingId = "",
+                                     int limit = 100);
+
     // Summary counters
     nlohmann::json getStats();
 

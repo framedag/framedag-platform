@@ -129,6 +129,7 @@ private:
     bool handleEventRoutes(RequestContext& rc);
     bool handleHardExampleExportRoutes(RequestContext& rc);
     bool handleStreamRoutes(RequestContext& rc);
+    bool handleMediaAssetRoutes(RequestContext& rc);
     bool handlePolicyTriggerRoutes(RequestContext& rc);
     bool handleDeviceRoutes(RequestContext& rc);
 

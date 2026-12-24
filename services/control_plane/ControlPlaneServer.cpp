@@ -59,7 +59,7 @@ const std::vector<std::string> kAllAdminScopes = {
     "streams:read",     "streams:write",    "policies:read",     "policies:write",
     "triggers:fire",    "deployments:read", "deployments:write", "events:read",
     "events:write",     "datasets:export",  "workers:read",      "keys:manage",
-    "audit:read",
+    "audit:read",       "media:read",       "media:write",
 };
 
 int64_t nowSec() {
@@ -2869,6 +2869,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (handleEventRoutes(ctx)) return;
         if (handleHardExampleExportRoutes(ctx)) return;
         if (handleStreamRoutes(ctx)) return;
+        if (handleMediaAssetRoutes(ctx)) return;
         if (handlePolicyTriggerRoutes(ctx)) return;
         if (handleDeviceRoutes(ctx)) return;
 
@@ -5421,6 +5422,302 @@ bool ControlPlaneServer::handlePolicyTriggerRoutes(RequestContext& rc) {
     }
     return false;
 }
+
+bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
+    const int64_t ts = nowMs();
+    auto audit = [&](const char* action, const std::string& resource, const char* result) {
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, action,
+                                    resource, result)) {
+            spdlog::warn("Persistence operation failed: appendAuditLog");
+        }
+    };
+
+    if (rc.path == "/v1/recordings") {
+        if (rc.req.method() == http::verb::get) {
+            if (!rc.requireScope("media:read")) return true;
+            int64_t limit = 100;
+            if (!rc.queryInt("limit", 100, 1, 500, limit)) return true;
+            const std::string status = queryValue(rc.query, "status");
+            const std::string sessionId = queryValue(rc.query, "sessionId");
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"recordings",
+                                   m_store.listMediaRecordings(status, sessionId,
+                                                               static_cast<int>(limit))}},
+                                 rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post) {
+            if (!rc.requireScope("media:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string id = body.value("id", "rec_" + framedag_auth::randomHex(6));
+            body["id"] = id;
+            body["createdAtMs"] = body.value<int64_t>("createdAtMs", ts);
+            body["updatedAtMs"] = ts;
+            if (!body.contains("mode")) body["mode"] = "on_demand";
+            if (!body.contains("status")) body["status"] = "pending";
+            if (!body.contains("container")) body["container"] = "hls";
+            if (!m_store.upsertMediaRecording(body)) {
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "store_failed"}}, rc.cors));
+                return true;
+            }
+            audit("recording.create", id, "ok");
+            rc.send(makeJsonResp(http::status::created, *m_store.findMediaRecording(id), rc.cors));
+            return true;
+        }
+    }
+
+    static const std::regex recRe("^/v1/recordings/([^/]+)$");
+    static const std::regex recStopRe("^/v1/recordings/([^/]+)/stop$");
+    static const std::regex recSegRe("^/v1/recordings/([^/]+)/segments$");
+    std::smatch rm;
+    if (std::regex_match(rc.path, rm, recRe)) {
+        const std::string id = rm[1].str();
+        auto rec = m_store.findMediaRecording(id);
+        if (!rec) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "recording_not_found"}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get) {
+            if (!rc.requireScope("media:read")) return true;
+            (*rec)["segments"] = m_store.listMediaSegments(id);
+            rc.send(makeJsonResp(http::status::ok, *rec, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_) {
+            if (!rc.requireScope("media:write")) return true;
+            m_store.deleteMediaRecording(id);
+            audit("recording.delete", id, "ok");
+            rc.send(makeJsonResp(http::status::ok, {{"ok", true}, {"id", id}}, rc.cors));
+            return true;
+        }
+    }
+    if (std::regex_match(rc.path, rm, recStopRe) && rc.req.method() == http::verb::post) {
+        if (!rc.requireScope("media:write")) return true;
+        const std::string id = rm[1].str();
+        auto rec = m_store.findMediaRecording(id);
+        if (!rec) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "recording_not_found"}}, rc.cors));
+            return true;
+        }
+        (*rec)["status"] = "stopped";
+        (*rec)["stoppedAtMs"] = ts;
+        (*rec)["updatedAtMs"] = ts;
+        const int64_t started = (*rec).value("startedAtMs", int64_t{0});
+        if (started > 0 && ts > started) (*rec)["durationMs"] = ts - started;
+        m_store.upsertMediaRecording(*rec);
+        audit("recording.stop", id, "ok");
+        rc.send(makeJsonResp(http::status::ok, *rec, rc.cors));
+        return true;
+    }
+
+    if (std::regex_match(rc.path, rm, recSegRe)) {
+        const std::string id = rm[1].str();
+        if (!m_store.findMediaRecording(id)) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "recording_not_found"}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get) {
+            if (!rc.requireScope("media:read")) return true;
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"segments", m_store.listMediaSegments(id)}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post) {
+            if (!rc.requireScope("media:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            nlohmann::json list = body.contains("segments") && body["segments"].is_array()
+                                      ? body["segments"]
+                                      : nlohmann::json::array({body});
+            int count = 0;
+            for (auto seg : list) {
+                if (!seg.is_object()) continue;
+                seg["recordingId"] = id;
+                if (!seg.contains("seq")) seg["seq"] = count;
+                if (m_store.upsertMediaSegment(seg)) ++count;
+            }
+            rc.send(makeJsonResp(http::status::ok, {{"ok", true}, {"count", count}}, rc.cors));
+            return true;
+        }
+    }
+
+    if (rc.path == "/v1/assets") {
+        if (rc.req.method() == http::verb::get) {
+            if (!rc.requireScope("media:read")) return true;
+            int64_t limit = 200;
+            if (!rc.queryInt("limit", 200, 1, 1000, limit)) return true;
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"assets", m_store.listMediaAssets(
+                                                  queryValue(rc.query, "kind"),
+                                                  queryValue(rc.query, "recordingId"),
+                                                  queryValue(rc.query, "search"),
+                                                  static_cast<int>(limit))}},
+                                 rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post) {
+            if (!rc.requireScope("media:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string id = body.value("id", "asset_" + framedag_auth::randomHex(6));
+            body["id"] = id;
+            body["createdAtMs"] = body.value<int64_t>("createdAtMs", ts);
+            body["updatedAtMs"] = ts;
+            if (!body.contains("kind")) body["kind"] = "recording";
+            if (!body.contains("status")) body["status"] = "ready";
+            if (!m_store.upsertMediaAsset(body)) {
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "store_failed"}}, rc.cors));
+                return true;
+            }
+            audit("asset.create", id, "ok");
+            rc.send(makeJsonResp(http::status::created, *m_store.findMediaAsset(id), rc.cors));
+            return true;
+        }
+    }
+
+    static const std::regex assetRe("^/v1/assets/([^/]+)$");
+    static const std::regex assetEvRe("^/v1/assets/([^/]+)/events$");
+    static const std::regex assetPlayRe("^/v1/assets/([^/]+)/playback$");
+    static const std::regex assetClipRe("^/v1/assets/([^/]+)/clips$");
+    if (std::regex_match(rc.path, rm, assetRe)) {
+        const std::string id = rm[1].str();
+        auto asset = m_store.findMediaAsset(id);
+        if (!asset) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "asset_not_found"}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get) {
+            if (!rc.requireScope("media:read")) return true;
+            const std::string recId = asset->value("recordingId", "");
+            (*asset)["events"] = m_store.listMediaEventMarkers(id, recId);
+            (*asset)["segments"] = recId.empty() ? nlohmann::json::array()
+                                                 : m_store.listMediaSegments(recId);
+            rc.send(makeJsonResp(http::status::ok, *asset, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_) {
+            if (!rc.requireScope("media:write")) return true;
+            m_store.deleteMediaAsset(id);
+            audit("asset.delete", id, "ok");
+            rc.send(makeJsonResp(http::status::ok, {{"ok", true}, {"id", id}}, rc.cors));
+            return true;
+        }
+    }
+
+    if (std::regex_match(rc.path, rm, assetEvRe)) {
+        const std::string aid = rm[1].str();
+        auto asset = m_store.findMediaAsset(aid);
+        if (!asset) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "asset_not_found"}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get) {
+            if (!rc.requireScope("media:read")) return true;
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"events", m_store.listMediaEventMarkers(
+                                                 aid, asset->value("recordingId", ""))}},
+                                 rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post) {
+            if (!rc.requireScope("media:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string id = body.value("id", "mk_" + framedag_auth::randomHex(6));
+            body["id"] = id;
+            body["assetId"] = aid;
+            if (!body.contains("recordingId")) body["recordingId"] = asset->value("recordingId", "");
+            body["createdAtMs"] = ts;
+            if (!m_store.upsertMediaEventMarker(body)) {
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "store_failed"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, body, rc.cors));
+            return true;
+        }
+    }
+
+    if (std::regex_match(rc.path, rm, assetPlayRe) && rc.req.method() == http::verb::get) {
+        if (!rc.requireScope("media:read")) return true;
+        const std::string aid = rm[1].str();
+        auto asset = m_store.findMediaAsset(aid);
+        if (!asset) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "asset_not_found"}}, rc.cors));
+            return true;
+        }
+        const std::string recId = asset->value("recordingId", "");
+        const bool ready = asset->value("status", "") == "ready" &&
+                           !asset->value("playlistPath", "").empty();
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"asset", *asset},
+                              {"events", m_store.listMediaEventMarkers(aid, recId)},
+                              {"playback", {{"mode", "vod"}, {"ready", ready}}}},
+                             rc.cors));
+        return true;
+    }
+
+    if (std::regex_match(rc.path, rm, assetClipRe) && rc.req.method() == http::verb::post) {
+        if (!rc.requireScope("media:write")) return true;
+        const std::string aid = rm[1].str();
+        auto asset = m_store.findMediaAsset(aid);
+        if (!asset) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "asset_not_found"}}, rc.cors));
+            return true;
+        }
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string cid = body.value("id", "clip_" + framedag_auth::randomHex(6));
+        body["id"] = cid;
+        body["assetId"] = aid;
+        if (!body.contains("recordingId")) body["recordingId"] = asset->value("recordingId", "");
+        if (body.value("recordingId", "").empty()) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "missing_recording_id"}}, rc.cors));
+            return true;
+        }
+        body["createdAtMs"] = body.value<int64_t>("createdAtMs", ts);
+        body["updatedAtMs"] = ts;
+        if (!body.contains("status")) body["status"] = "pending";
+        if (!m_store.upsertMediaClipJob(body)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "store_failed"}}, rc.cors));
+            return true;
+        }
+        audit("clip.create", cid, "ok");
+        rc.send(makeJsonResp(http::status::created, *m_store.findMediaClipJob(cid), rc.cors));
+        return true;
+    }
+
+    if (rc.path == "/v1/clips" && rc.req.method() == http::verb::get) {
+        if (!rc.requireScope("media:read")) return true;
+        int64_t limit = 100;
+        if (!rc.queryInt("limit", 100, 1, 500, limit)) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"clips", m_store.listMediaClipJobs(
+                                            queryValue(rc.query, "status"),
+                                            queryValue(rc.query, "recordingId"),
+                                            static_cast<int>(limit))}},
+                             rc.cors));
+        return true;
+    }
+    static const std::regex clipRe("^/v1/clips/([^/]+)$");
+    if (std::regex_match(rc.path, rm, clipRe) && rc.req.method() == http::verb::get) {
+        if (!rc.requireScope("media:read")) return true;
+        auto job = m_store.findMediaClipJob(rm[1].str());
+        if (!job) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "clip_not_found"}}, rc.cors));
+            return true;
+        }
+        rc.send(makeJsonResp(http::status::ok, *job, rc.cors));
+        return true;
+    }
+    return false;
+}
+
 
 bool ControlPlaneServer::handleDeviceRoutes(RequestContext& rc) {
     // Device Management APIs
