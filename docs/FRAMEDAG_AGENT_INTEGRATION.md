@@ -474,7 +474,7 @@ PlatformAgentService::StartMediaSession(req)
   - `media_hub.proto` 扩展：`MediaSubscription.PlatformSubInfo`、`ServerMediaSubscriptionRequest.SubscribeInfo.platform_stream_id/agent_id/generation/options_json`。
   - `MediaHubService`：`AddServerSideMediaSubscription("platform")` 解析音视频 InternalSource、通过 Cluster Manager/直连地址定位 PlatformAgent 并下发媒体会话；`DeleteMediaSubscription` 回收；`MediaAgentBridge` 新增 `resolvePlatformAgent/startPlatformMediaSession/stopPlatformMediaSession`；支持 `--platform <addr>`/`[media].platform_address` 直连测试。
   - `ManagementApiServer`：新增 `/v1/sessions/:session/platform-sources`（POST/GET/GET :id/DELETE），透传 `platformMediaStreamId/targetAgentId/generation/options`。
-  - `scripts/start_framedag.sh`：支持 `FRAMEDAG_BOOTSTRAP_API_KEY` 和可选 `FRAMEDAG_PLATFORM_AGENT_BIN` 启动/停止 Agent。
+  - `scripts/start_framedag.sh`（framedag 媒体核心）+ `framedag-edge/scripts/start_edge.sh`（Portal + Management API + Console）：支持 `FRAMEDAG_BOOTSTRAP_API_KEY` 和可选 `FRAMEDAG_PLATFORM_AGENT_BIN` 启动/停止 Agent。
 - **framedag-platform 侧**
   - `services/platform_agent/framedag_platform_agent`：单进程同时注册 `FrameDAGWorkerService` + `PlatformAgent`，通过 `ClusterWorkerClient(purpose="platform")` 注册集群，复用平台插件/MediaStreamHub/DagExecutor。
   - `FramedagInternalMediaStreamIn`：使用 `framedag_base::InternalClient` 接收音视频压缩帧，复用 `FFmpegFrameDecoder`（I420→BGR8 ImageBuffer）与 `framedag_audio::AudioDecoder`（48k stereo S16 PCM），支持同源共享 InternalClient。

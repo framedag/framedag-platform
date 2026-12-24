@@ -6,8 +6,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FRAMEDAG_ROOT="${FRAMEDAG_ROOT:-/home/laplaceliu/Source/laplaceliu/framedag}"
+FRAMEDAG_EDGE_ROOT="${FRAMEDAG_EDGE_ROOT:-/home/laplaceliu/Source/laplaceliu/framedag-edge}"
 PLATFORM_BUILD="${PLATFORM_BUILD:-${ROOT_DIR}/build}"
 FRAMEDAG_BUILD="${FRAMEDAG_BUILD_DIR:-${FRAMEDAG_ROOT}/build}"
+FRAMEDAG_EDGE_BUILD="${FRAMEDAG_EDGE_BUILD_DIR:-${FRAMEDAG_EDGE_ROOT}/build}"
 
 AGENT_BIN="${PLATFORM_BUILD}/services/platform_agent/framedag_platform_agent"
 CP_BIN="${PLATFORM_BUILD}/services/control_plane/framedag_control_plane"
@@ -55,6 +57,8 @@ cleanup() {
     kill "${CP_PID}" 2>/dev/null || true
     wait "${CP_PID}" 2>/dev/null || true
   fi
+  FRAMEDAG_EDGE_BUILD_DIR="${FRAMEDAG_EDGE_BUILD}" FRAMEDAG_PID_DIR="${FRAMEDAG_PID_DIR}" \
+    bash "${FRAMEDAG_EDGE_ROOT}/scripts/start_edge.sh" stop >/dev/null 2>&1 || true
   FRAMEDAG_PID_DIR="${FRAMEDAG_PID_DIR}" FRAMEDAG_PLATFORM_AGENT_BIN="${AGENT_BIN}" \
     FRAMEDAG_PLATFORM_AGENT_ID="platform-1" bash "${FRAMEDAG_ROOT}/scripts/start_framedag.sh" stop >/dev/null 2>&1 || true
   rm -rf "${CP_DATA_DIR}"
@@ -68,8 +72,9 @@ ffmpeg -y -hide_banner -loglevel error \
   -t 75 -c:v libvpx -b:v 300k -deadline realtime -cpu-used 8 -g 15 \
   -c:a libopus -ac 2 "${MEDIA_FILE}"
 
-echo "[2/8] Starting framedag stack + framedag_platform_agent"
+echo "[2/8] Starting framedag media core + framedag-edge + framedag_platform_agent"
 bash "${FRAMEDAG_ROOT}/scripts/start_framedag.sh" start >/dev/null
+FRAMEDAG_EDGE_BUILD_DIR="${FRAMEDAG_EDGE_BUILD}" bash "${FRAMEDAG_EDGE_ROOT}/scripts/start_edge.sh" start >/dev/null
 for i in $(seq 1 40); do
   if curl -fsS -m 1 "http://127.0.0.1:${FRAMEDAG_MGMT_PORT}/health" >/dev/null 2>&1; then break; fi
   sleep 0.25
