@@ -850,6 +850,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     m_running.store(true);
     m_notifyThread = std::jthread([this](std::stop_token st) { notifyLoop(st); });
     m_clipThread = std::jthread([this](std::stop_token st) { clipLoop(st); });
+    m_mediaCleanupThread = std::jthread([this](std::stop_token st) { mediaCleanupLoop(st); });
     m_acceptThread = std::jthread([this](std::stop_token st) { acceptLoop(st); });
     m_policyThread = std::jthread([this](std::stop_token st) { policyLoop(st); });
     m_framedagReconcileThread =
@@ -892,6 +893,7 @@ void ControlPlaneServer::stop() {
     if (m_framedagReconcileThread.joinable()) m_framedagReconcileThread.request_stop();
     if (m_notifyThread.joinable()) m_notifyThread.request_stop();
     if (m_clipThread.joinable()) m_clipThread.request_stop();
+    if (m_mediaCleanupThread.joinable()) m_mediaCleanupThread.request_stop();
     if (m_trainThread.joinable()) m_trainThread.request_stop();
     m_trainCv.notify_all();
 
@@ -929,6 +931,9 @@ void ControlPlaneServer::stop() {
     }
     if (m_clipThread.joinable()) {
         m_clipThread.join();
+    }
+    if (m_mediaCleanupThread.joinable()) {
+        m_mediaCleanupThread.join();
     }
     if (m_trainThread.joinable()) {
         m_trainThread.join();
@@ -2999,7 +3004,13 @@ bool ControlPlaneServer::handlePublicRoutes(RequestContext& rc) {
             << "# TYPE framedag_workers_total gauge\n"
             << "framedag_workers_total " << stats.value("workers", 0) << "\n"
             << "# TYPE framedag_hard_examples_total gauge\n"
-            << "framedag_hard_examples_total " << stats.value("hardExamples", 0) << "\n";
+            << "framedag_hard_examples_total " << stats.value("hardExamples", 0) << "\n"
+            << "# TYPE framedag_media_recordings_total gauge\n"
+            << "framedag_media_recordings_total " << stats.value("mediaRecordings", 0) << "\n"
+            << "# TYPE framedag_media_assets_total gauge\n"
+            << "framedag_media_assets_total " << stats.value("mediaAssets", 0) << "\n"
+            << "# TYPE framedag_media_clips_total gauge\n"
+            << "framedag_media_clips_total " << stats.value("mediaClips", 0) << "\n";
         for (const auto& w : m_store.listWorkers()) {
             oss << "framedag_worker_fps{worker_id=\"" << w.id << "\"} " << w.totalFps << "\n";
         }
@@ -5920,6 +5931,62 @@ bool ControlPlaneServer::processClipJob(const nlohmann::json& job) {
 }
 
 
+int ControlPlaneServer::cleanupExpiredMedia() {
+    int removed = 0;
+    const int64_t now = nowMs();
+    auto recs = m_store.listMediaRecordings("", "", 1000);
+    if (!recs.is_array()) return 0;
+    auto removeIfUnderStorage = [&](const std::filesystem::path& dir) {
+        if (dir.empty()) return;
+        std::error_code ec;
+        const auto root = std::filesystem::weakly_canonical(m_cfg.mediaStorageDir, ec);
+        const auto target = std::filesystem::weakly_canonical(dir, ec);
+        const std::string rootStr = root.string();
+        if (target.string().rfind(rootStr + "/", 0) == 0) {
+            std::filesystem::remove_all(target, ec);
+        }
+    };
+    for (const auto& rec : recs) {
+        if (!rec.is_object()) continue;
+        const int64_t retention = rec.value("retentionSec", int64_t{0});
+        if (retention <= 0) continue;
+        const int64_t stopped = rec.value("stoppedAtMs", int64_t{0});
+        const int64_t ref = stopped > 0 ? stopped : rec.value("createdAtMs", int64_t{0});
+        if (ref <= 0 || ref + retention * 1000 > now) continue;
+        const std::string recId = rec.value("id", "");
+        auto assets = m_store.listMediaAssets("", recId, "", 1000);
+        if (assets.is_array()) {
+            for (const auto& a : assets) {
+                if (!a.is_object()) continue;
+                const std::string playlist = a.value("playlistPath", "");
+                if (!playlist.empty()) {
+                    removeIfUnderStorage(std::filesystem::path(playlist).parent_path());
+                }
+                m_store.deleteMediaAsset(a.value("id", ""));
+            }
+        }
+        const std::string recPlaylist = rec.value("playlistPath", "");
+        if (!recPlaylist.empty()) {
+            removeIfUnderStorage(std::filesystem::path(recPlaylist).parent_path());
+        }
+        m_store.deleteMediaRecording(recId);
+        ++removed;
+    }
+    return removed;
+}
+
+void ControlPlaneServer::mediaCleanupLoop(std::stop_token st) {
+    int ticks = 0;
+    while (!st.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (++ticks >= 120) {
+            ticks = 0;
+            const int removed = cleanupExpiredMedia();
+            if (removed > 0) spdlog::info("Media retention cleanup removed {} recordings", removed);
+        }
+    }
+}
+
 bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
     const int64_t ts = nowMs();
     auto audit = [&](const char* action, const std::string& resource, const char* result) {
@@ -6295,8 +6362,13 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
         if (ready) {
             const std::string filename =
                 std::filesystem::path(playlistPath).filename().string();
-            const std::string base = "/v1/media/" + urlEncodePath(aid) + "/" +
-                                     urlEncodePath(token) + "/";
+            std::string base = "/v1/media/" + urlEncodePath(aid) + "/" +
+                               urlEncodePath(token) + "/";
+            if (!m_cfg.mediaPublicBaseUrl.empty()) {
+                std::string prefix = m_cfg.mediaPublicBaseUrl;
+                while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+                base = prefix + base;
+            }
             playback["baseUrl"] = base;
             playback["playlistUrl"] = base + urlEncodePath(filename);
         }
@@ -6340,6 +6412,13 @@ bool ControlPlaneServer::handleMediaAssetRoutes(RequestContext& rc) {
         return true;
     }
 
+    if (rc.path == "/v1/media/cleanup" && rc.req.method() == http::verb::post) {
+        if (!rc.requireScope("media:write")) return true;
+        const int removed = cleanupExpiredMedia();
+        audit("media.cleanup", "media", "ok");
+        rc.send(makeJsonResp(http::status::ok, {{"ok", true}, {"removed", removed}}, rc.cors));
+        return true;
+    }
     if (rc.path == "/v1/clips" && rc.req.method() == http::verb::get) {
         if (!rc.requireScope("media:read")) return true;
         int64_t limit = 100;

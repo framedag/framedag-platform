@@ -189,6 +189,8 @@ private:
     void processEventLinkage(const nlohmann::json& eventJson);
     void clipLoop(std::stop_token stopToken);
     bool processClipJob(const nlohmann::json& job);
+    int cleanupExpiredMedia();
+    void mediaCleanupLoop(std::stop_token stopToken);
     void notifyLoop(std::stop_token stopToken);
     void broadcastEvent(const nlohmann::json& event);
     void enqueueNotification(const nlohmann::json& event);
@@ -252,6 +254,7 @@ private:
     std::deque<nlohmann::json> m_notifyQueue;
     std::jthread m_notifyThread;
     std::jthread m_clipThread;
+    std::jthread m_mediaCleanupThread;
 
     // Training job process manager (dedicated trainer subprocesses)
     std::mutex m_trainMutex;

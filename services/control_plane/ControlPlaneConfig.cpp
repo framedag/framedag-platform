@@ -37,6 +37,7 @@ enum CliOverride : uint32_t {
     kCliFramedagApiKey = 1u << 20,
     kCliMediaInputPolicy = 1u << 21,
     kCliMediaStorageDir = 1u << 22,
+    kCliMediaPublicBaseUrl = 1u << 23,
 };
 
 std::optional<std::string_view> getEnv(std::string_view name) {
@@ -81,6 +82,7 @@ void ControlPlaneConfig::finalizeDefaults() {
     applyEnv(kCliFramedagApiKey, "FRAMEDAG_MGMT_API_KEY", framedagApiKey);
     applyEnv(kCliMediaInputPolicy, "FRAMEDAG_MEDIA_INPUT_POLICY", mediaInputPolicy);
     applyEnv(kCliMediaStorageDir, "FRAMEDAG_MEDIA_STORAGE_DIR", mediaStorageDir);
+    applyEnv(kCliMediaPublicBaseUrl, "FRAMEDAG_MEDIA_PUBLIC_BASE_URL", mediaPublicBaseUrl);
 
     if (dbPath.empty()) {
         dbPath = derivePath(dataDir, "framedag.db");
@@ -276,6 +278,11 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             if (!v) return false;
             mediaStorageDir.assign(*v);
             m_cliOverrides |= kCliMediaStorageDir;
+        } else if (arg == "--media-public-base-url") {
+            const auto v = needVal(arg);
+            if (!v) return false;
+            mediaPublicBaseUrl.assign(*v);
+            m_cliOverrides |= kCliMediaPublicBaseUrl;
         } else {
             errorOut = "Unknown argument: " + std::string(arg);
             return false;

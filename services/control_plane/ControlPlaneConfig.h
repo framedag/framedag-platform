@@ -21,6 +21,7 @@ struct ControlPlaneConfig {
     std::string jwtKeyPath;        // defaults to <dataDir>/jwt_ed25519.pem
     std::string credentialKeyPath; // defaults to <dataDir>/device_master.key
     std::string mediaStorageDir;   // defaults to <dataDir>/media
+    std::string mediaPublicBaseUrl; // optional external/CDN base for signed playback URLs
 
     // GB/T 28181 native SIP server (opt-in; requires explicit password when enabled)
     bool gb28181Enabled = false;

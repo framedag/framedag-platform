@@ -3972,6 +3972,9 @@ nlohmann::json MetadataStore::getStats() {
         {"eventDeliveries", count("SELECT COUNT(*) FROM event_deliveries;")},
         {"hardExamples", count("SELECT COUNT(*) FROM hard_examples;")},
         {"apiKeys", count("SELECT COUNT(*) FROM api_keys WHERE revoked=0;")},
+        {"mediaRecordings", count("SELECT COUNT(*) FROM media_recordings;")},
+        {"mediaAssets", count("SELECT COUNT(*) FROM media_assets;")},
+        {"mediaClips", count("SELECT COUNT(*) FROM media_clip_jobs;")},
     };
 }
 

@@ -1997,3 +1997,53 @@ TEST(ControlPlaneIntegrationTest, MediaEventLinkageAndClipWorker) {
     ASSERT_EQ(clipFile.status, 200) << clipFile.body;
     EXPECT_NE(clipFile.body.find("#EXT-X-MAP"), std::string::npos);
 }
+
+TEST(ControlPlaneIntegrationTest, MediaRetentionCleanup) {
+    TempDir tmpDir("framedag_media_retention_test");
+    ASSERT_TRUE(tmpDir.valid());
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+    const std::filesystem::path recDir =
+        std::filesystem::path(cfg.mediaStorageDir) / "recordings" / "rec_exp";
+    std::filesystem::create_directories(recDir);
+    const std::string playlist = (recDir / "index.m3u8").string();
+    std::ofstream(playlist) << "#EXTM3U\n";
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+    auto recRes = httpCall(
+        port, http::verb::post, "/v1/recordings",
+        nlohmann::json({{"id", "rec_exp"}, {"name", "expired"}, {"status", "stopped"},
+                        {"playlistPath", playlist}, {"retentionSec", 1},
+                        {"createdAtMs", 1000}, {"stoppedAtMs", 2000}})
+            .dump(),
+        token);
+    ASSERT_EQ(recRes.status, 201) << recRes.body;
+    auto assetRes = httpCall(
+        port, http::verb::post, "/v1/assets",
+        nlohmann::json({{"id", "asset_exp"}, {"recordingId", "rec_exp"},
+                        {"playlistPath", playlist}})
+            .dump(),
+        token);
+    ASSERT_EQ(assetRes.status, 201) << assetRes.body;
+    auto cleanup = httpCall(port, http::verb::post, "/v1/media/cleanup", "{}", token);
+    ASSERT_EQ(cleanup.status, 200) << cleanup.body;
+    EXPECT_GE(nlohmann::json::parse(cleanup.body).value("removed", 0), 1);
+    EXPECT_EQ(httpCall(port, http::verb::get, "/v1/recordings/rec_exp", "", token).status, 404);
+    EXPECT_EQ(httpCall(port, http::verb::get, "/v1/assets/asset_exp", "", token).status, 404);
+    EXPECT_FALSE(std::filesystem::exists(recDir));
+}

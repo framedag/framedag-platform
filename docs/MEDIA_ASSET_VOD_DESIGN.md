@@ -394,3 +394,19 @@ updated_at_ms     INTEGER NOT NULL
 4. **预录窗口**：`event_triggered` 的 pre-roll 依赖滚动热缓存，需要明确缓存容量与内存/磁盘预算；
 5. **安全**：录像与回放 URL 需要短期签名与权限校验，防止越权访问；
 6. **多租户/多实例**：生产部署需明确 framedag 实例、会话、平台资产之间的映射关系。
+
+## 10. 实施状态（2026-12-24）
+
+- **Batch 1（已完成）**：`framedag` `MediaRecorder` / `RecordingAgent` 支持 fMP4/HLS 分段录制、`index.m3u8`、`init.mp4`、`segment_*.m4s` 与 `metadata.json` 时间轴侧车。
+- **Batch 2（已完成）**：platform 新增 `media_recordings / media_assets / media_segments / media_event_markers / media_clip_jobs` 表、MetadataStore CRUD、`media:read`/`media:write` Scope 与 `/v1/recordings`、`/v1/assets`、`/v1/clips` REST API。
+- **Batch 3（已完成）**：平台通过 framedag Management API 启动/停止录制订阅；`/v1/recordings/:id/complete` 摄取 `metadata.json` 注册 segment 并自动生成资产；`/v1/assets/:id/playback` 返回带 HMAC 短期 token 的签名 HLS 地址；`/v1/media/<assetId>/<token>/<file>` 静态分发本地 HLS 文件。
+- **Batch 4（已完成）**：Studio 新增 **Media Library** 页面：录制任务管理、资产目录、HLS 播放（hls.js）、事件时间轴跳转、剪辑任务创建。
+- **Batch 5（已完成）**：Event v1 自动写入 `media_event_markers`；PolicyEngine 支持 `media_action` 规则（`clip`、`pre_roll_sec`、`post_roll_sec`）自动创建剪辑任务；后台 clip worker 按 fMP4 segment 复制生成 VOD clip 资产；Studio 事件中心支持跳转 Media Library 回放并定位事件时间。
+- **Batch 6（已完成）**：保留策略后台清理（`POST /v1/media/cleanup` 可手动触发）、媒体计数 Prometheus 指标、`FRAMEDAG_MEDIA_PUBLIC_BASE_URL` / `--media-public-base-url`（可选 CDN/反向代理播放前缀）、媒体存储目录配置。
+
+### 后续可扩展
+
+- 多码率异步转码（VP8/VP9/Opus -> H.264/AAC HLS）与缩略图雪碧图；
+- 对象存储（MinIO/S3）适配器替换本地共享目录；
+- LL-HLS / WHEP 实时监看与 DVR 滑动窗口；
+- 多租户配额、DRM 与更细粒度资产权限。
