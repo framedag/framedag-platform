@@ -534,6 +534,35 @@ CREATE TABLE IF NOT EXISTS model_benchmarks (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS datasets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  task TEXT NOT NULL DEFAULT 'classification',
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  samples_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS training_jobs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  dataset_id TEXT NOT NULL DEFAULT '',
+  workflow_json TEXT NOT NULL DEFAULT '{}',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  progress_json TEXT NOT NULL DEFAULT '{}',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  error TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  output_dir TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  started_at INTEGER NOT NULL DEFAULT 0,
+  finished_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS custom_operators (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -1563,6 +1592,164 @@ nlohmann::json MetadataStore::listModelBenchmarks(const std::string& modelId) {
         });
     }
     rowsFinished(rc, stmt, "listModelBenchmarks");
+    return arr;
+}
+
+bool MetadataStore::upsertDataset(const nlohmann::json& d) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string id = d.value("id", "");
+    if (id.empty()) return false;
+    const int64_t now = nowMs();
+    auto stmt = prepareSql(
+        "INSERT INTO datasets (id, name, description, task, labels_json, samples_json, "
+        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, "
+        "task=excluded.task, labels_json=excluded.labels_json, "
+        "samples_json=excluded.samples_json, updated_at=excluded.updated_at;");
+    if (!stmt ||
+        !bindParams(stmt, "upsertDataset", id, d.value("name", id),
+                    d.value("description", ""), d.value("task", "classification"),
+                    d.value("labels", nlohmann::json::array()).dump(),
+                    d.value("samples", nlohmann::json::array()).dump(),
+                    d.value<int64_t>("createdAt", now), now) ||
+        !stepDone(stmt, "upsertDataset")) {
+        return false;
+    }
+    return true;
+}
+
+std::optional<nlohmann::json> MetadataStore::findDataset(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql(
+        "SELECT id, name, description, task, labels_json, samples_json, created_at, updated_at "
+        "FROM datasets WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "findDataset", id) || !stepRow(stmt, "findDataset")) {
+        return std::nullopt;
+    }
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"description", colText(stmt, 2)},
+        {"task", colText(stmt, 3)},
+        {"labels", parseJsonOr(colText(stmt, 4), nlohmann::json::array())},
+        {"samples", parseJsonOr(colText(stmt, 5), nlohmann::json::array())},
+        {"createdAt", sqlite3_column_int64(stmt, 6)},
+        {"updatedAt", sqlite3_column_int64(stmt, 7)},
+    };
+}
+
+nlohmann::json MetadataStore::listDatasets() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    auto stmt = prepareSql(
+        "SELECT id, name, description, task, labels_json, samples_json, created_at, updated_at "
+        "FROM datasets ORDER BY updated_at DESC;");
+    if (!stmt) return arr;
+    int rc = SQLITE_OK;
+    while ((rc = stmt.step()) == SQLITE_ROW) {
+        auto samples = parseJsonOr(colText(stmt, 5), nlohmann::json::array());
+        arr.push_back({
+            {"id", colText(stmt, 0)},
+            {"name", colText(stmt, 1)},
+            {"description", colText(stmt, 2)},
+            {"task", colText(stmt, 3)},
+            {"labels", parseJsonOr(colText(stmt, 4), nlohmann::json::array())},
+            {"sampleCount", samples.is_array() ? samples.size() : 0},
+            {"createdAt", sqlite3_column_int64(stmt, 6)},
+            {"updatedAt", sqlite3_column_int64(stmt, 7)},
+        });
+    }
+    rowsFinished(rc, stmt, "listDatasets");
+    return arr;
+}
+
+bool MetadataStore::deleteDataset(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql("DELETE FROM datasets WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "deleteDataset", id) ||
+        !stepDone(stmt, "deleteDataset")) {
+        return false;
+    }
+    return sqlite3_changes(m_db) > 0;
+}
+
+bool MetadataStore::upsertTrainingJob(const nlohmann::json& j) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string id = j.value("id", "");
+    if (id.empty()) return false;
+    const int64_t now = nowMs();
+    auto stmt = prepareSql(
+        "INSERT INTO training_jobs (id, name, status, dataset_id, workflow_json, config_json, "
+        "progress_json, metrics_json, error, model_id, output_dir, created_at, updated_at, "
+        "started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, "
+        "dataset_id=excluded.dataset_id, workflow_json=excluded.workflow_json, "
+        "config_json=excluded.config_json, progress_json=excluded.progress_json, "
+        "metrics_json=excluded.metrics_json, error=excluded.error, model_id=excluded.model_id, "
+        "output_dir=excluded.output_dir, updated_at=excluded.updated_at, "
+        "started_at=excluded.started_at, finished_at=excluded.finished_at;");
+    if (!stmt ||
+        !bindParams(stmt, "upsertTrainingJob", id, j.value("name", id), j.value("status", "queued"),
+                    j.value("datasetId", ""),
+                    j.value("workflow", nlohmann::json::object()).dump(),
+                    j.value("config", nlohmann::json::object()).dump(),
+                    j.value("progress", nlohmann::json::object()).dump(),
+                    j.value("metrics", nlohmann::json::object()).dump(),
+                    j.value("error", ""), j.value("modelId", ""), j.value("outputDir", ""),
+                    j.value<int64_t>("createdAt", now), now,
+                    j.value<int64_t>("startedAt", 0), j.value<int64_t>("finishedAt", 0)) ||
+        !stepDone(stmt, "upsertTrainingJob")) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+nlohmann::json trainingJobFromStmt(SqliteStmt& stmt) {
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"status", colText(stmt, 2)},
+        {"datasetId", colText(stmt, 3)},
+        {"workflow", parseJsonOr(colText(stmt, 4), nlohmann::json::object())},
+        {"config", parseJsonOr(colText(stmt, 5), nlohmann::json::object())},
+        {"progress", parseJsonOr(colText(stmt, 6), nlohmann::json::object())},
+        {"metrics", parseJsonOr(colText(stmt, 7), nlohmann::json::object())},
+        {"error", colText(stmt, 8)},
+        {"modelId", colText(stmt, 9)},
+        {"outputDir", colText(stmt, 10)},
+        {"createdAt", sqlite3_column_int64(stmt, 11)},
+        {"updatedAt", sqlite3_column_int64(stmt, 12)},
+        {"startedAt", sqlite3_column_int64(stmt, 13)},
+        {"finishedAt", sqlite3_column_int64(stmt, 14)},
+    };
+}
+} // namespace
+
+std::optional<nlohmann::json> MetadataStore::findTrainingJob(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql(
+        "SELECT id, name, status, dataset_id, workflow_json, config_json, progress_json, "
+        "metrics_json, error, model_id, output_dir, created_at, updated_at, started_at, "
+        "finished_at FROM training_jobs WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "findTrainingJob", id) ||
+        !stepRow(stmt, "findTrainingJob")) {
+        return std::nullopt;
+    }
+    return trainingJobFromStmt(stmt);
+}
+
+nlohmann::json MetadataStore::listTrainingJobs() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    auto stmt = prepareSql(
+        "SELECT id, name, status, dataset_id, workflow_json, config_json, progress_json, "
+        "metrics_json, error, model_id, output_dir, created_at, updated_at, started_at, "
+        "finished_at FROM training_jobs ORDER BY created_at DESC;");
+    if (!stmt) return arr;
+    int rc = SQLITE_OK;
+    while ((rc = stmt.step()) == SQLITE_ROW) arr.push_back(trainingJobFromStmt(stmt));
+    rowsFinished(rc, stmt, "listTrainingJobs");
     return arr;
 }
 

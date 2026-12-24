@@ -5,6 +5,7 @@ import type {
   AuthConfig,
   AuthUser,
   DagSpec,
+  DatasetInfo,
   DebugFrameResponse,
   DeploymentInfo,
   DeviceChannelInfo,
@@ -24,6 +25,7 @@ import type {
   StreamProbeResult,
   TriggerLogEntry,
   FrameDAGEventInfo,
+  TrainingJobInfo,
   EventFilters,
   EventStats,
   EventSubscriptionInfo,
@@ -167,6 +169,61 @@ export async function fetchWorkers(): Promise<WorkerInfo[]> {
 export async function fetchOperators(): Promise<OperatorDescriptor[]> {
   const d = await requestJson<{ operators: OperatorDescriptor[] }>('/v1/operators')
   return d.operators
+}
+
+export async function fetchDatasets(): Promise<DatasetInfo[]> {
+  const d = await requestJson<{ datasets: DatasetInfo[] }>('/v1/datasets')
+  return d.datasets
+}
+
+export async function fetchDataset(id: string): Promise<DatasetInfo> {
+  return requestJson(`/v1/datasets/${encodeURIComponent(id)}`)
+}
+
+export async function createDataset(payload: {
+  name: string
+  description?: string
+  task?: string
+  labels: string[]
+  samples: Array<{ label: string; imageBase64: string }>
+}): Promise<DatasetInfo> {
+  return requestJson('/v1/datasets', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteDataset(id: string): Promise<void> {
+  await requestJson(`/v1/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function fetchTrainingJobs(): Promise<TrainingJobInfo[]> {
+  const d = await requestJson<{ jobs: TrainingJobInfo[] }>('/v1/training-jobs')
+  return d.jobs
+}
+
+export async function fetchTrainingJob(id: string): Promise<TrainingJobInfo> {
+  return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}`)
+}
+
+export async function createTrainingJob(payload: {
+  name: string
+  datasetId: string
+  config: Record<string, unknown>
+  workflow?: Record<string, unknown>
+  modelName?: string
+}): Promise<TrainingJobInfo> {
+  return requestJson('/v1/training-jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function cancelTrainingJob(id: string): Promise<TrainingJobInfo> {
+  return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
 }
 
 export async function fetchCustomOperators(): Promise<CustomOperatorInfo[]> {

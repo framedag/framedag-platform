@@ -112,7 +112,26 @@ cmake -S . -B build -G Ninja \
 - Studio 新增「训练」页面：数据集创建/浏览、训练任务提交与状态/指标展示、取消任务；
   训练完成后的模型自动进入模型库，可被 `torch.classifier` 推理节点使用。
 
-## 7. 分期
+## 7. 当前实现状态
+
+已实现并真实跑通：
+
+- LibTorch 构建接入（`FRAMEDAG_ENABLE_LIBTORCH`、`FRAMEDAG_LIBTORCH_DIR`），
+  `framedag_torch` 封装原生 `small_cnn_classifier` 训练、保存/加载、推理与 TorchScript 推理入口。
+- 独立 `framedag_trainer` 进程：读取作业目录 `job.json`，调用 LibTorch 训练，
+  写入 `progress.json` / `metrics.json` / `model.pt` / `model-manifest.json` / `result.json`。
+- 数据集 API（分类图像 + 标签，上传 base64 图像落盘到数据目录）；
+- 训练任务 API：创建、查询、日志、取消，控制面按单任务进程调度并在成功后自动注册模型；
+- `torch.classifier` 推理节点（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
+- 控制面模型元数据自动注入 `torch.*` 节点（模型路径、架构、输入尺寸、标签、类别数、设备）；
+- Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务；
+- `libtorch_workflow` 单元/集成测试和 `training_workflow_e2e` 全天候端到端测试
+  （数据集 → 训练 → 模型注册 → torch.classifier 推理 → 分类事件）。
+
+后续增量（规划中）：完整训练节点编辑模式、检测/分割训练、事件/难例自动构建数据集、
+数据增强节点、检查点暂停/恢复、远程 Trainer Worker 调度、ONNX 导出与多 GPU 训练。
+
+## 8. 分期
 
 1. LibTorch 构建接入、`framedag_torch`、分类训练/推理库、单元与集成验证。
 2. 数据集/训练任务存储与 API、`framedag_trainer` 训练进程、模型自动注册。

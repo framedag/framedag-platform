@@ -11,13 +11,19 @@
 #include <fstream>
 #include <regex>
 #include <set>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string_view>
 #include <sstream>
 #include <stop_token>
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
@@ -36,6 +42,8 @@ namespace http = beast::http;
 namespace websocket = beast::websocket;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
+
+extern char** environ;
 
 namespace framedag_cp {
 
@@ -60,6 +68,101 @@ int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+nlohmann::json readJsonObjectFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path);
+    if (!ifs) return nlohmann::json::object();
+    auto j = nlohmann::json::parse(ifs, nullptr, false);
+    return (j.is_discarded() || !j.is_object()) ? nlohmann::json::object() : j;
+}
+
+bool writeJsonObjectFile(const std::filesystem::path& path, const nlohmann::json& j) {
+    std::error_code ec;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp = path.string() + ".tmp";
+    {
+        std::ofstream ofs(tmp);
+        if (!ofs) return false;
+        ofs << j.dump(2);
+        if (!ofs) return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+nlohmann::json buildDefaultTrainingWorkflow(const nlohmann::json& cfg) {
+    const nlohmann::json c = cfg.is_object() ? cfg : nlohmann::json::object();
+    const nlohmann::json empty = nlohmann::json::object();
+    return nlohmann::json{
+        {"kind", "training"},
+        {"nodes",
+         nlohmann::json::array({
+             {{"id", "dataset"}, {"type", "dataset.version"}, {"inputs", {{"dataset_id", ""}}}},
+             {{"id", "split"}, {"type", "dataset.split"},
+              {"inputs", {{"val_ratio", c.value("valRatio", c.value("val_ratio", 0.2))},
+                          {"seed", c.value("seed", 42)}}}},
+             {{"id", "model"}, {"type", "torch.classifier"},
+              {"inputs", {{"architecture", c.value("architecture", std::string("small_cnn_classifier"))},
+                          {"input_size", c.value("inputSize", c.value("input_size", 32))}}}},
+             {{"id", "loss"}, {"type", "torch.cross_entropy"}, {"inputs", empty}},
+             {{"id", "optimizer"}, {"type", "torch.adamw"},
+              {"inputs", {{"lr", c.value("learningRate", c.value("learning_rate", 0.001))},
+                          {"weight_decay", c.value("weightDecay", c.value("weight_decay", 0.0001))}}}},
+             {{"id", "train"}, {"type", "train.fit"},
+              {"inputs", {{"epochs", c.value("epochs", 8)},
+                          {"batch_size", c.value("batchSize", c.value("batch_size", 16))},
+                          {"seed", c.value("seed", 42)},
+                          {"device", c.value("device", std::string("cpu"))}}}},
+             {{"id", "evaluate"}, {"type", "torch.evaluate"}, {"inputs", empty}},
+             {{"id", "publish"}, {"type", "model.register"},
+              {"inputs", {{"name", c.value("modelName", std::string("trained-classifier"))}}}},
+         })},
+        {"edges",
+         nlohmann::json::array({
+             {{"from", "dataset:dataset"}, {"to", "split:dataset"}},
+             {{"from", "split:train"}, {"to", "train:train_dataset"}},
+             {{"from", "split:val"}, {"to", "train:val_dataset"}},
+             {{"from", "model:model"}, {"to", "train:model"}},
+             {{"from", "loss:loss"}, {"to", "train:loss"}},
+             {{"from", "optimizer:optimizer"}, {"to", "train:optimizer"}},
+             {{"from", "train:trained_model"}, {"to", "evaluate:model"}},
+             {{"from", "split:val"}, {"to", "evaluate:dataset"}},
+             {{"from", "evaluate:trained_model"}, {"to", "publish:model"}},
+         })},
+    };
+}
+
+nlohmann::json enrichTrainingJob(nlohmann::json job) {
+    if (!job.is_object()) return job;
+    const std::filesystem::path dir = job.value("outputDir", "");
+    if (!dir.empty()) {
+        const auto progress = readJsonObjectFile(dir / "progress.json");
+        if (!progress.empty()) job["progress"] = progress;
+        const auto metrics = readJsonObjectFile(dir / "metrics.json");
+        if (!metrics.empty()) job["metrics"] = metrics;
+        const auto result = readJsonObjectFile(dir / "result.json");
+        if (!result.empty()) {
+            if (result.contains("metrics")) job["metrics"] = result["metrics"];
+            if (result.contains("error") && job.value("error", "").empty()) {
+                job["error"] = result["error"];
+            }
+            if (result.contains("model")) job["resultModel"] = result["model"];
+        }
+        std::ifstream lf(dir / "log.txt");
+        if (lf) {
+            std::string line;
+            std::vector<std::string> lines;
+            while (std::getline(lf, line)) {
+                lines.push_back(line);
+                if (lines.size() > 200) lines.erase(lines.begin());
+            }
+            std::string joined;
+            for (const auto& l : lines) joined += l + "\n";
+            job["logs"] = std::move(joined);
+        }
+    }
+    return job;
 }
 
 int hexNibble(char c) {
@@ -366,6 +469,20 @@ nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
             if (!cfg.contains("backend_options") && options.is_object() && !options.empty()) {
                 cfg["backend_options"] = options;
             }
+        } else if (type.rfind("torch.", 0) == 0) {
+            const auto labels = mdl->value("labels", nlohmann::json::array());
+            if (!cfg.contains("labels")) cfg["labels"] = labels;
+            if (!cfg.contains("num_classes") && labels.is_array() && !labels.empty()) {
+                cfg["num_classes"] = labels.size();
+            }
+            if (!cfg.contains("architecture") && options.is_object()) {
+                cfg["architecture"] = options.value("architecture", std::string("small_cnn_classifier"));
+            }
+            if (!cfg.contains("input_size") && options.is_object()) {
+                cfg["input_size"] = options.value("inputSize", 32);
+            }
+            if (!cfg.contains("model_path")) cfg["model_path"] = mdl->value("filePath", "");
+            if (!cfg.contains("device")) cfg["device"] = device;
         } else if (type.rfind("trt.", 0) == 0) {
             if (!cfg.contains("precision")) cfg["precision"] = precision;
             if (options.is_object()) {
@@ -492,7 +609,9 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     for (const auto& dir : {m_cfg.dataDir,
                             (std::filesystem::path(m_cfg.dataDir) / "models").string(),
                             (std::filesystem::path(m_cfg.dataDir) / "snapshots").string(),
-                            (std::filesystem::path(m_cfg.dataDir) / "hard_examples").string()}) {
+                            (std::filesystem::path(m_cfg.dataDir) / "hard_examples").string(),
+                            (std::filesystem::path(m_cfg.dataDir) / "datasets").string(),
+                            (std::filesystem::path(m_cfg.dataDir) / "training_jobs").string()}) {
         std::filesystem::create_directories(dir, dirEc);
         if (dirEc) {
             errorOut = "Failed to create data directory " + dir + ": " + dirEc.message();
@@ -654,6 +773,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     m_notifyThread = std::jthread([this](std::stop_token st) { notifyLoop(st); });
     m_acceptThread = std::jthread([this](std::stop_token st) { acceptLoop(st); });
     m_policyThread = std::jthread([this](std::stop_token st) { policyLoop(st); });
+    m_trainThread = std::jthread([this](std::stop_token st) { trainingMonitorLoop(st); });
 
     spdlog::info("FrameDAGControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
                  m_boundHttpPort);
@@ -689,6 +809,8 @@ void ControlPlaneServer::stop() {
     if (m_acceptThread.joinable()) m_acceptThread.request_stop();
     if (m_policyThread.joinable()) m_policyThread.request_stop();
     if (m_notifyThread.joinable()) m_notifyThread.request_stop();
+    if (m_trainThread.joinable()) m_trainThread.request_stop();
+    m_trainCv.notify_all();
 
     // Unblock the synchronous accept() call by connecting to ourselves.
     if (m_acceptor && m_boundHttpPort > 0) {
@@ -718,6 +840,9 @@ void ControlPlaneServer::stop() {
     }
     if (m_notifyThread.joinable()) {
         m_notifyThread.join();
+    }
+    if (m_trainThread.joinable()) {
+        m_trainThread.join();
     }
 
     // Cancel any gRPC server-streaming calls held by WebSocket workers.
@@ -755,6 +880,239 @@ void ControlPlaneServer::stop() {
     m_grpcImpl.reset();
     m_acceptor.reset();
     m_ioc.reset();
+}
+
+std::string ControlPlaneServer::trainerBinaryPath() const {
+    const char* env = std::getenv("FRAMEDAG_TRAINER_BIN");
+    if (env && *env) return env;
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return {};
+    const auto candidate = exe.parent_path().parent_path() / "trainer" / "framedag_trainer";
+    if (std::filesystem::exists(candidate, ec)) return candidate.string();
+    return {};
+}
+
+bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
+                                              pid_t& pidOut,
+                                              std::string& errorOut) {
+    const std::string trainer = trainerBinaryPath();
+    if (trainer.empty() || !std::filesystem::exists(trainer)) {
+        errorOut = "framedag_trainer binary not found (configure with LibTorch)";
+        return false;
+    }
+    const std::filesystem::path dir = job.value("outputDir", "");
+    if (dir.empty()) {
+        errorOut = "job outputDir is missing";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path jobFile = dir / "job.json";
+    if (!std::filesystem::exists(jobFile, ec)) {
+        errorOut = "job.json is missing";
+        return false;
+    }
+    const std::string logFile = (dir / "trainer_stdout.log").string();
+    const int logFd = ::open(logFile.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+    if (logFd < 0) {
+        errorOut = "cannot open trainer log file";
+        return false;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, logFd, STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, logFd, STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, logFd);
+    std::string jobArg = jobFile.string();
+    char* argv[] = {const_cast<char*>(trainer.c_str()), const_cast<char*>("--job-file"),
+                    const_cast<char*>(jobArg.c_str()), nullptr};
+    pid_t pid = -1;
+    const int rc = ::posix_spawn(&pid, trainer.c_str(), &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(logFd);
+    if (rc != 0) {
+        errorOut = std::string("failed to spawn trainer: ") + std::strerror(rc);
+        return false;
+    }
+    pidOut = pid;
+    return true;
+}
+
+void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
+    while (!st.stop_requested()) {
+        // Reap finished trainer processes.
+        std::vector<std::pair<std::string, int>> finished;
+        bool cancelRequested = false;
+        {
+            std::lock_guard<std::mutex> lock(m_trainMutex);
+            for (auto it = m_trainPids.begin(); it != m_trainPids.end();) {
+                int status = 0;
+                const pid_t r = ::waitpid(it->second, &status, WNOHANG);
+                if (r == it->second || (r < 0 && errno == ECHILD)) {
+                    finished.emplace_back(it->first, status);
+                    it = m_trainPids.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto& [jobId, waitStatus] : finished) {
+            {
+                std::lock_guard<std::mutex> lock(m_trainMutex);
+                cancelRequested = m_trainCancelRequested.erase(jobId) > 0;
+            }
+            auto jobOpt = m_store.findTrainingJob(jobId);
+            if (!jobOpt) continue;
+            auto job = *jobOpt;
+            const std::filesystem::path dir = job.value("outputDir", "");
+            const auto result = readJsonObjectFile(dir / "result.json");
+            const auto progress = readJsonObjectFile(dir / "progress.json");
+            if (!progress.empty()) job["progress"] = progress;
+            const bool ok = result.value("ok", false);
+            bool cancelled = cancelRequested || result.value("cancelled", false);
+            if (WIFEXITED(waitStatus) && WEXITSTATUS(waitStatus) == 3) cancelled = true;
+            int64_t finishedAt = nowMs();
+            if (ok) {
+                const auto model = result.value("model", nlohmann::json::object());
+                std::string modelId = job.value("modelId", "");
+                if (modelId.empty()) {
+                    modelId = "mdl_" + framedag_auth::randomHex(6);
+                    const std::string modelPath = model.value("modelPath", "");
+                    std::filesystem::path mp(modelPath);
+                    std::string bytes;
+                    std::error_code ec;
+                    if (!modelPath.empty() && std::filesystem::exists(mp, ec)) {
+                        std::ifstream ifs(mp, std::ios::binary);
+                        bytes.assign(std::istreambuf_iterator<char>(ifs),
+                                     std::istreambuf_iterator<char>());
+                    }
+                    nlohmann::json modelDoc = {
+                        {"id", modelId},
+                        {"name", model.value("name", job.value("name", "trained-model"))},
+                        {"version", "trained"},
+                        {"task", model.value("task", "classification")},
+                        {"framework", "libtorch"},
+                        {"filePath", modelPath},
+                        {"sha256", framedag_auth::sha256Hex(bytes)},
+                        {"sizeBytes", bytes.size()},
+                        {"inputShapes", nlohmann::json::array({nlohmann::json::array(
+                             {1, 3, model.value("inputSize", 32), model.value("inputSize", 32)})})},
+                        {"outputShapes", nlohmann::json::array({nlohmann::json::array(
+                             {1, model.value("numClasses", 2)})})},
+                        {"labels", model.value("labels", nlohmann::json::array())},
+                        {"runtime", "libtorch"},
+                        {"device", model.value("device", "cpu")},
+                        {"precision", model.value("precision", "fp32")},
+                        {"backendOptions", {
+                            {"architecture", model.value("architecture", "small_cnn_classifier")},
+                            {"inputSize", model.value("inputSize", 32)},
+                            {"numClasses", model.value("numClasses", 2)},
+                            {"manifestPath", model.value("manifestPath", "")},
+                            {"trainingJobId", jobId},
+                            {"datasetId", job.value("datasetId", "")},
+                        }},
+                        {"cacheKey", "libtorch:" + framedag_auth::sha256Hex(bytes).substr(0, 16)},
+                        {"createdAt", finishedAt},
+                    };
+                    if (!m_store.insertModel(modelDoc)) {
+                        job["status"] = "failed";
+                        job["error"] = "model registration failed";
+                        job["finishedAt"] = finishedAt;
+                        job["updatedAt"] = finishedAt;
+                        m_store.upsertTrainingJob(job);
+                        continue;
+                    }
+                }
+                job["status"] = "succeeded";
+                job["modelId"] = modelId;
+                job["metrics"] = result.value("metrics", job.value("metrics", nlohmann::json::object()));
+                job["progress"] = progress.empty()
+                                      ? nlohmann::json{{"status", "succeeded"}}
+                                      : progress;
+                job["error"] = "";
+                job["finishedAt"] = finishedAt;
+                job["updatedAt"] = finishedAt;
+            } else {
+                std::string error = result.value("error", "");
+                if (error.empty() && WIFEXITED(waitStatus)) {
+                    error = "trainer exited with code " + std::to_string(WEXITSTATUS(waitStatus));
+                }
+                if (error.empty() && WIFSIGNALED(waitStatus)) {
+                    error = "trainer terminated by signal " + std::to_string(WTERMSIG(waitStatus));
+                }
+                if (error.empty()) error = "training failed";
+                job["status"] = cancelled ? "cancelled" : "failed";
+                job["error"] = error;
+                job["progress"] = progress.empty()
+                                      ? nlohmann::json{{"status", cancelled ? "cancelled" : "failed"}}
+                                      : progress;
+                job["finishedAt"] = finishedAt;
+                job["updatedAt"] = finishedAt;
+            }
+            m_store.upsertTrainingJob(job);
+        }
+
+        // Start queued jobs (one active training process at a time).
+        size_t activeCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_trainMutex);
+            activeCount = m_trainPids.size();
+        }
+        if (activeCount == 0) {
+            auto jobs = m_store.listTrainingJobs();
+            for (const auto& j : jobs) {
+                if (j.value("status", "") != "queued") continue;
+                auto job = j;
+                pid_t pid = -1;
+                std::string spawnErr;
+                if (!startTrainingProcess(job, pid, spawnErr)) {
+                    const int64_t ts = nowMs();
+                    job["status"] = "failed";
+                    job["error"] = spawnErr;
+                    job["finishedAt"] = ts;
+                    job["updatedAt"] = ts;
+                    m_store.upsertTrainingJob(job);
+                    continue;
+                }
+                const int64_t ts = nowMs();
+                job["status"] = "running";
+                job["startedAt"] = ts;
+                job["updatedAt"] = ts;
+                job["error"] = "";
+                job["progress"] = {{"status", "running"}};
+                m_store.upsertTrainingJob(job);
+                {
+                    std::lock_guard<std::mutex> lock(m_trainMutex);
+                    m_trainPids[job.value("id", "")] = pid;
+                }
+                break;
+            }
+        }
+
+        std::unique_lock<std::mutex> lock(m_trainMutex);
+        m_trainCv.wait_for(lock, std::chrono::milliseconds(200),
+                           [&] { return st.stop_requested(); });
+    }
+
+    // Stop any remaining trainer children on server shutdown.
+    std::lock_guard<std::mutex> lock(m_trainMutex);
+    for (auto& [jobId, pid] : m_trainPids) {
+        ::kill(pid, SIGTERM);
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        auto jobOpt = m_store.findTrainingJob(jobId);
+        if (jobOpt) {
+            auto job = *jobOpt;
+            const int64_t ts = nowMs();
+            job["status"] = "failed";
+            job["error"] = "control plane stopped";
+            job["finishedAt"] = ts;
+            job["updatedAt"] = ts;
+            m_store.upsertTrainingJob(job);
+        }
+    }
+    m_trainPids.clear();
 }
 
 void ControlPlaneServer::fillStreamConfigProto(const nlohmann::json& s,
@@ -2016,6 +2374,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (handleAccountAdminRoutes(ctx)) return;
         if (handleModelRoutes(ctx)) return;
         if (handlePipelineRoutes(ctx)) return;
+        if (handleDatasetRoutes(ctx)) return;
+        if (handleTrainingRoutes(ctx)) return;
         if (handleDeploymentRoutes(ctx)) return;
         if (handleEventRoutes(ctx)) return;
         if (handleHardExampleExportRoutes(ctx)) return;
@@ -2939,6 +3299,340 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                 rc.cors));
             return true;
         }
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
+    static const std::regex dsRe("^/v1/datasets(?:/([^/]+))?$");
+    std::smatch m;
+    if (!std::regex_match(rc.path, m, dsRe)) return false;
+    const bool item = m[1].matched;
+    if (rc.req.method() == http::verb::get && !item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"datasets", m_store.listDatasets()}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        auto ds = m_store.findDataset(m[1].str());
+        if (!ds) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+            return true;
+        }
+        rc.send(makeJsonResp(http::status::ok, *ds, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && !item) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string name = body.value("name", "");
+        if (name.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "missing_name"}}, rc.cors));
+            return true;
+        }
+        const std::string task = body.value("task", "classification");
+        if (task != "classification") {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_task"}, {"detail", task}}, rc.cors));
+            return true;
+        }
+        std::vector<std::string> labels;
+        if (body.contains("labels") && body["labels"].is_array()) {
+            for (const auto& l : body["labels"]) {
+                if (l.is_string()) labels.push_back(l.get<std::string>());
+            }
+        }
+        if (labels.size() < 2) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "at_least_two_labels_required"}}, rc.cors));
+            return true;
+        }
+        if (!body.contains("samples") || !body["samples"].is_array() ||
+            body["samples"].empty()) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "samples_required"}}, rc.cors));
+            return true;
+        }
+        const std::string id = body.value("id", "ds_" + framedag_auth::randomHex(6));
+        if (id.empty() || !std::regex_match(id, std::regex("^[A-Za-z0-9_.-]{1,80}$"))) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_dataset_id"}},
+                                 rc.cors));
+            return true;
+        }
+        if (m_store.findDataset(id)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "dataset_exists"}}, rc.cors));
+            return true;
+        }
+        const std::filesystem::path dir =
+            std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "datasets" / id);
+        const std::filesystem::path samplesDir = dir / "samples";
+        std::error_code ec;
+        std::filesystem::create_directories(samplesDir, ec);
+        if (ec) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "dataset_dir_failed"}, {"detail", ec.message()}},
+                                 rc.cors));
+            return true;
+        }
+        nlohmann::json samples = nlohmann::json::array();
+        size_t idx = 0;
+        bool failed = false;
+        std::string failDetail;
+        for (const auto& itemSample : body["samples"]) {
+            if (failed) break;
+            if (!itemSample.is_object()) {
+                failed = true;
+                failDetail = "invalid sample object";
+                break;
+            }
+            int labelIdx = -1;
+            if (itemSample.contains("label")) {
+                if (itemSample["label"].is_string()) {
+                    const std::string lbl = itemSample["label"].get<std::string>();
+                    auto it = std::find(labels.begin(), labels.end(), lbl);
+                    if (it != labels.end()) labelIdx = static_cast<int>(it - labels.begin());
+                } else if (itemSample["label"].is_number_integer()) {
+                    const int v = itemSample["label"].get<int>();
+                    if (v >= 0 && v < static_cast<int>(labels.size())) labelIdx = v;
+                }
+            }
+            if (labelIdx < 0) {
+                failed = true;
+                failDetail = "sample label must be in labels";
+                break;
+            }
+            std::string b64 = itemSample.value("imageBase64", "");
+            const size_t comma = b64.find(',');
+            if (b64.rfind("data:", 0) == 0 && comma != std::string::npos) {
+                b64 = b64.substr(comma + 1);
+            }
+            auto decoded = framedag_auth::base64Decode(b64);
+            if (!decoded || decoded->empty() || decoded->size() > 64 * 1024 * 1024) {
+                failed = true;
+                failDetail = "invalid imageBase64";
+                break;
+            }
+            const auto samplePath =
+                samplesDir / ("sample_" + std::to_string(idx) + ".img");
+            {
+                std::ofstream ofs(samplePath, std::ios::binary);
+                ofs.write(decoded->data(), static_cast<std::streamsize>(decoded->size()));
+                if (!ofs) {
+                    failed = true;
+                    failDetail = "failed to write sample image";
+                    break;
+                }
+            }
+            samples.push_back({
+                {"id", "s_" + std::to_string(idx)},
+                {"imagePath", samplePath.string()},
+                {"label", labels[static_cast<size_t>(labelIdx)]},
+                {"labelIndex", labelIdx},
+            });
+            ++idx;
+        }
+        if (failed) {
+            std::filesystem::remove_all(dir, ec);
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_sample"}, {"detail", failDetail}}, rc.cors));
+            return true;
+        }
+        const int64_t ts = nowMs();
+        nlohmann::json ds = {
+            {"id", id},
+            {"name", name},
+            {"description", body.value("description", "")},
+            {"task", task},
+            {"labels", labels},
+            {"samples", samples},
+            {"createdAt", ts},
+            {"updatedAt", ts},
+        };
+        if (!m_store.upsertDataset(ds)) {
+            std::filesystem::remove_all(dir, ec);
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "dataset.create",
+                                    id, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created, ds, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::delete_ && item) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        const std::string id = m[1].str();
+        const bool removed = m_store.deleteDataset(id);
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(m_cfg.dataDir) / "datasets" / id, ec);
+        rc.send(makeJsonResp(removed ? http::status::ok : http::status::not_found,
+                             {{"ok", removed}}, rc.cors));
+        return true;
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
+    static const std::regex jobRe("^/v1/training-jobs(?:/([^/]+)(?:/(cancel|logs))?)?$");
+    std::smatch m;
+    if (!std::regex_match(rc.path, m, jobRe)) return false;
+    const bool item = m[1].matched;
+    const std::string action = m[2].matched ? m[2].str() : "";
+    if (rc.req.method() == http::verb::get && !item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& j : m_store.listTrainingJobs()) arr.push_back(enrichTrainingJob(j));
+        rc.send(makeJsonResp(http::status::ok, {{"jobs", std::move(arr)}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        auto job = m_store.findTrainingJob(m[1].str());
+        if (!job) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+            return true;
+        }
+        auto enriched = enrichTrainingJob(*job);
+        if (action == "logs") {
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"id", enriched.value("id", "")},
+                                  {"logs", enriched.value("logs", std::string())}},
+                                 rc.cors));
+            return true;
+        }
+        rc.send(makeJsonResp(http::status::ok, enriched, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && !item) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string datasetId = body.value("datasetId", "");
+        auto ds = m_store.findDataset(datasetId);
+        if (!ds) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "dataset_not_found"}},
+                                 rc.cors));
+            return true;
+        }
+        const std::string id = body.value("id", "train_" + framedag_auth::randomHex(6));
+        if (id.empty() || !std::regex_match(id, std::regex("^[A-Za-z0-9_.-]{1,80}$"))) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_job_id"}},
+                                 rc.cors));
+            return true;
+        }
+        if (m_store.findTrainingJob(id)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "job_exists"}}, rc.cors));
+            return true;
+        }
+        nlohmann::json config = body.value("config", nlohmann::json::object());
+        if (!config.is_object()) config = nlohmann::json::object();
+        nlohmann::json workflow = body.contains("workflow") && body["workflow"].is_object()
+                                      ? body["workflow"]
+                                      : buildDefaultTrainingWorkflow(config);
+        const std::string modelName =
+            body.value("modelName", config.value("modelName", std::string("trained-classifier")));
+        const std::string name = body.value("name", "训练任务 " + id);
+        const auto outDir = std::filesystem::absolute(
+            std::filesystem::path(m_cfg.dataDir) / "training_jobs" / id);
+        std::error_code ec;
+        std::filesystem::create_directories(outDir, ec);
+        if (ec) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "job_dir_failed"}, {"detail", ec.message()}},
+                                 rc.cors));
+            return true;
+        }
+        nlohmann::json spec = {
+            {"jobId", id},
+            {"name", name},
+            {"outputDir", outDir.string()},
+            {"modelName", modelName},
+            {"dataset", {{"labels", ds->value("labels", nlohmann::json::array())},
+                         {"samples", ds->value("samples", nlohmann::json::array())}}},
+            {"config", config},
+            {"workflow", workflow},
+        };
+        if (!writeJsonObjectFile(outDir / "job.json", spec)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "write_job_failed"}}, rc.cors));
+            return true;
+        }
+        const int64_t ts = nowMs();
+        nlohmann::json job = {
+            {"id", id},
+            {"name", name},
+            {"status", "queued"},
+            {"datasetId", datasetId},
+            {"workflow", workflow},
+            {"config", config},
+            {"progress", {{"status", "queued"}}},
+            {"metrics", nlohmann::json::object()},
+            {"error", ""},
+            {"modelId", ""},
+            {"outputDir", outDir.string()},
+            {"createdAt", ts},
+            {"updatedAt", ts},
+            {"startedAt", 0},
+            {"finishedAt", 0},
+        };
+        if (!m_store.upsertTrainingJob(job)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                    "training_job.create", id, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        m_trainCv.notify_all();
+        rc.send(makeJsonResp(http::status::created, job, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && item && action == "cancel") {
+        if (!rc.requireScope("pipelines:write")) return true;
+        auto jobOpt = m_store.findTrainingJob(m[1].str());
+        if (!jobOpt) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+            return true;
+        }
+        auto job = *jobOpt;
+        const std::string status = job.value("status", "");
+        if (status == "queued") {
+            const int64_t ts = nowMs();
+            job["status"] = "cancelled";
+            job["error"] = "cancelled";
+            job["finishedAt"] = ts;
+            job["updatedAt"] = ts;
+            job["progress"] = {{"status", "cancelled"}};
+            m_store.upsertTrainingJob(job);
+        } else if (status == "running") {
+            bool signalled = false;
+            {
+                std::lock_guard<std::mutex> lock(m_trainMutex);
+                auto it = m_trainPids.find(job.value("id", ""));
+                if (it != m_trainPids.end()) {
+                    ::kill(it->second, SIGTERM);
+                    m_trainCancelRequested.insert(job.value("id", ""));
+                    signalled = true;
+                }
+            }
+            if (!signalled) {
+                const int64_t ts = nowMs();
+                job["status"] = "cancelled";
+                job["error"] = "cancelled";
+                job["finishedAt"] = ts;
+                job["updatedAt"] = ts;
+                m_store.upsertTrainingJob(job);
+            }
+            job["cancelRequested"] = signalled;
+            m_trainCv.notify_all();
+        }
+        rc.send(makeJsonResp(http::status::ok, enrichTrainingJob(job), rc.cors));
+        return true;
     }
     return false;
 }

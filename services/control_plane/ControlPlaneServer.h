@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
+#include <sys/types.h>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -85,6 +87,9 @@ private:
 
     void acceptLoop(std::stop_token stopToken);
     void policyLoop(std::stop_token stopToken);
+    void trainingMonitorLoop(std::stop_token stopToken);
+    std::string trainerBinaryPath() const;
+    bool startTrainingProcess(const nlohmann::json& job, pid_t& pidOut, std::string& errorOut);
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,
                                framedag::worker::StreamConfigRequest* out);
@@ -100,6 +105,8 @@ private:
     bool handleAccountAdminRoutes(RequestContext& rc);
     bool handleModelRoutes(RequestContext& rc);
     bool handlePipelineRoutes(RequestContext& rc);
+    bool handleDatasetRoutes(RequestContext& rc);
+    bool handleTrainingRoutes(RequestContext& rc);
     bool handleDeploymentRoutes(RequestContext& rc);
     bool handleEventRoutes(RequestContext& rc);
     bool handleHardExampleExportRoutes(RequestContext& rc);
@@ -201,6 +208,13 @@ private:
     std::condition_variable m_notifyCv;
     std::deque<nlohmann::json> m_notifyQueue;
     std::jthread m_notifyThread;
+
+    // Training job process manager (dedicated trainer subprocesses)
+    std::mutex m_trainMutex;
+    std::condition_variable m_trainCv;
+    std::jthread m_trainThread;
+    std::unordered_map<std::string, pid_t> m_trainPids;
+    std::unordered_set<std::string> m_trainCancelRequested;
 
     // Loop stop notification (policy/notify/accept)
     std::mutex m_stopMutex;

@@ -71,7 +71,19 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
-包含 12 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据、基础模型算子与类型化图像节点图）：
+如需训练工作流和 `torch.*` LibTorch 推理节点（默认自动探测 `/home/laplaceliu/Source/libtorch`）：
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFRAMEDAG_ENABLE_LIBTORCH=ON \
+  -DFRAMEDAG_LIBTORCH_DIR=/home/laplaceliu/Source/libtorch
+cmake --build build -j$(nproc)
+```
+
+未找到 LibTorch 时会跳过 `framedag_torch` / `framedag_trainer` / `framedag_plugin_torch`，
+其余推理功能保持可用。
+
+包含 14 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据、基础模型算子、类型化图像节点图与 LibTorch 训练/推理工作流）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）、Event v1 派生/来源归因/`event_policy` 开关与 `BenchmarkModel`
 - `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、旧插件混排与 per-port 调试输出
@@ -122,6 +134,24 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 - **Studio 节点编辑器**：多端口类型化节点、按类型着色/形状的句柄、节点内联参数控件、类型
   连线校验、分类搜索节点库、节点位置持久化以及调试端口切换。
 - 详细格式、节点清单与示例见 [`docs/IMAGE_NODE_GRAPH.md`](docs/IMAGE_NODE_GRAPH.md)。
+
+## 训练工作流与 LibTorch
+
+平台同时支持推理工作流和训练工作流，二者共享类型化节点模型、模型注册表与 Studio：
+
+- **训练工作流**：数据集 → 训练/评估 → 模型注册。当前内置 LibTorch C++ 分类训练器
+  （`small_cnn_classifier`），由独立 `framedag_trainer` 进程执行，支持进度、指标、日志、
+  取消和模型自动注册。
+- **数据集 API**：`GET/POST /v1/datasets`、`GET/DELETE /v1/datasets/:id`；当前支持图像分类
+  数据集上传（图像 + 标签）。
+- **训练任务 API**：`POST/GET /v1/training-jobs`、`GET /v1/training-jobs/:id`、
+  `POST /v1/training-jobs/:id/cancel`；详情包含进度、指标、日志、模型 ID 和输出目录。
+- **LibTorch 推理节点**：`torch.classifier` 加载训练产出的原生 LibTorch 分类模型
+  （也可加载 TorchScript 分类模型），在推理工作流中输出分类 annotations 和统一事件；
+  模型路径、标签、架构、输入尺寸会由控制面根据模型注册表自动注入。
+- **Studio「训练工作流」页面**：创建/浏览数据集、提交训练任务、实时查看进度和指标、取消任务，
+  训练完成后模型自动出现在模型库并可用于 `torch.classifier` 节点。
+- 详细设计与实现状态见 [`docs/TRAINING_WORKFLOWS.md`](docs/TRAINING_WORKFLOWS.md)。
 
 ## 多流与多输入编排
 

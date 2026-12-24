@@ -160,6 +160,32 @@ framedag_add_test(test_gb28181_native test_gb28181_native.cpp gb28181_native_sip
     PkgConfig::FFMPEG
 )
 
+if(TARGET framedag_torch)
+  framedag_add_test(test_libtorch_workflow test_libtorch_workflow.cpp libtorch_workflow
+    TIMEOUT 300
+    LABELS integration
+    LIBRARIES
+      framedag_torch
+  )
+  if(FRAMEDAG_LIBTORCH_DIR)
+    set_target_properties(test_libtorch_workflow PROPERTIES
+      BUILD_RPATH "${FRAMEDAG_LIBTORCH_DIR}/lib"
+    )
+  endif()
+endif()
+
+if(FRAMEDAG_LIBTORCH_FOUND)
+  add_test(
+    NAME training_workflow_e2e
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/training_e2e.py" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
+  )
+  set_tests_properties(training_workflow_e2e PROPERTIES
+    TIMEOUT 300
+    LABELS integration
+    ENVIRONMENT "FRAMEDAG_TRAINER_BIN=${CMAKE_BINARY_DIR}/services/trainer/framedag_trainer"
+  )
+endif()
+
 framedag_add_test(test_control_plane test_control_plane.cpp control_plane_integration
   TIMEOUT 300
   LABELS integration

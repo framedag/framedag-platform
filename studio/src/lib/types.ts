@@ -115,6 +115,48 @@ export interface DagSpec {
   }
 }
 
+export interface DatasetInfo {
+  id: string
+  name: string
+  description: string
+  task: string
+  labels: string[]
+  sampleCount?: number
+  samples?: Record<string, unknown>[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TrainingProgress {
+  status?: string
+  epoch?: number
+  totalEpochs?: number
+  step?: number
+  totalSteps?: number
+  trainLoss?: number
+  valLoss?: number
+  valAccuracy?: number
+}
+
+export interface TrainingJobInfo {
+  id: string
+  name: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
+  datasetId: string
+  workflow?: DagSpec | Record<string, unknown>
+  config?: Record<string, unknown>
+  progress?: TrainingProgress
+  metrics?: Record<string, unknown>
+  error?: string
+  modelId?: string
+  outputDir?: string
+  logs?: string
+  createdAt: number
+  updatedAt: number
+  startedAt?: number
+  finishedAt?: number
+}
+
 export interface CustomOperatorInfo {
   id: string
   name: string

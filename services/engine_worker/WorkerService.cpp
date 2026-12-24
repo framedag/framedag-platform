@@ -245,6 +245,7 @@ void WorkerService::heartbeatLoop(std::stop_token st)
                 bool hasTrt = false;
                 bool hasOv = false;
                 bool hasPython = false;
+                bool hasTorch = false;
                 for (const auto& lo : ops) {
                     const std::string id =
                         (lo.descriptor && lo.descriptor->type_id) ? lo.descriptor->type_id : "";
@@ -253,6 +254,7 @@ void WorkerService::heartbeatLoop(std::stop_token st)
                     else if (id.starts_with("trt.")) hasTrt = true;
                     else if (id.starts_with("ov.")) hasOv = true;
                     else if (id.starts_with("python.")) hasPython = true;
+                    else if (id.starts_with("torch.")) hasTorch = true;
                 }
                 if (hasCv) addBackend("opencv");
                 if (hasOrt) {
@@ -269,6 +271,7 @@ void WorkerService::heartbeatLoop(std::stop_token st)
                 if (hasTrt) addBackend("tensorrt");
                 if (hasOv) addBackend("openvino");
                 if (hasPython) addBackend("python_shm");
+                if (hasTorch) addBackend("libtorch_cpu");
             }
             fillOperators(info.mutable_operators());
 

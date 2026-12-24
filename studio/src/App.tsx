@@ -4,6 +4,7 @@ import {
   CalendarClock,
   Cuboid,
   GitBranch,
+  GraduationCap,
   HardDrive,
   LayoutDashboard,
   LogOut,
@@ -29,6 +30,7 @@ import { PoliciesPage } from '@/pages/PoliciesPage'
 import { ReconstructionPage } from '@/pages/ReconstructionPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { StreamsPage } from '@/pages/StreamsPage'
+import { TrainingPage } from '@/pages/TrainingPage'
 
 const NAV_ITEMS = [
   { id: 'overview', label: '概览', icon: LayoutDashboard },
@@ -36,6 +38,7 @@ const NAV_ITEMS = [
   { id: 'streams', label: '视频流管理', icon: Radio },
   { id: 'policies', label: '生效策略', icon: CalendarClock },
   { id: 'studio', label: '流程编排', icon: GitBranch },
+  { id: 'training', label: '训练工作流', icon: GraduationCap },
   { id: 'monitor', label: '实时监控', icon: Video },
   { id: 'reconstruction', label: '三维重建', icon: Cuboid },
   { id: 'models', label: '模型库', icon: Box },
@@ -164,6 +167,7 @@ export function App() {
           )}
           {tab === 'policies' && <PoliciesPage />}
           {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}
+          {tab === 'training' && <TrainingPage />}
           {tab === 'monitor' && <LiveMonitorPage initialDeploymentId={monitorDepId} />}
           {tab === 'reconstruction' && (
             <ReconstructionPage initialEventId={reconstructionEventId} />

@@ -224,6 +224,15 @@ public:
     bool insertModelBenchmark(const nlohmann::json& b);
     nlohmann::json listModelBenchmarks(const std::string& modelId);
 
+    // Datasets & training jobs
+    bool upsertDataset(const nlohmann::json& d);
+    std::optional<nlohmann::json> findDataset(const std::string& id);
+    nlohmann::json listDatasets();
+    bool deleteDataset(const std::string& id);
+    bool upsertTrainingJob(const nlohmann::json& j);
+    std::optional<nlohmann::json> findTrainingJob(const std::string& id);
+    nlohmann::json listTrainingJobs();
+
     // Custom Python operator definitions
     bool upsertCustomOperator(const nlohmann::json& op);
     std::optional<nlohmann::json> findCustomOperator(const std::string& id);
