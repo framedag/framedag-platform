@@ -16,3 +16,12 @@ foundation = [
   "einops",
   "huggingface_hub",
 ]
+fourdgs = [
+  "numpy>=1.24",
+  "torch>=2.3",
+  "gsplat>=1.5",
+  "opencv-python-headless",
+  "imageio",
+  "imageio-ffmpeg",
+  "plyfile",
+]

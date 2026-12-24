@@ -192,3 +192,12 @@ SAM / VGGT 算子同时通过 Python SDK `emit_event` 输出规范 Event v1 事�
 事件由 `DagExecutor` 归一化并附带节点/运行时来源信息后上报控制面，可查询、分析、WebSocket/Webhook 通知，详见 [`EVENTS.md`](EVENTS.md)。
 
 三维结果的浏览器查看方式、GLB 与镜头位姿 JSON 格式见 [`3D_VIEWER.md`](3D_VIEWER.md)。
+
+## 4D 高斯泼溅（4DGS）：`fourdgs_reconstruct_py`
+
+在 SAM / VGGT 之外，Python 沙箱新增 4D 高斯泼溅动态重建算子 `fourdgs_reconstruct_py`，
+支持单视图（单目视频）与多视图（同步多相机视频/多流输入）两种模式，基于 `gsplat`
+可微高斯栅格化与时间基高斯轨迹优化，输出 PLY/GLB、`framedag.4dgs.v1` 动态高斯 JSON、
+相机 JSON、预览 MP4 与 GT 对比图，并发出 `inference.reconstruction` Event v1 事件。
+配置、产物格式、可行性分析与单视图/多视图演示见
+[`4D_GAUSSIAN_SPLATTING.md`](4D_GAUSSIAN_SPLATTING.md)。

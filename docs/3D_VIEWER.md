@@ -92,3 +92,14 @@ GET /v1/events/:id/artifacts/:kind
   - `vggt_cameras_*.json` 含 `extrinsics`/`intrinsics`/`frameIds`；
   - 事件 Artifact 同时包含 `point_cloud`、`glb`、`camera_poses`。
 - `studio` TypeScript + Vite 构建通过，页面集成 `Viewer3D` 组件。
+
+## 5. 4DGS 预览与动态产物
+
+`fourdgs_reconstruct_py` 事件额外携带：
+
+- `preview_video`（`video/mp4`）：单视图重建回放 / 多视图同步网格动态预览，Studio 重建页自动加载并通过
+  `<video>` 播放；
+- `four_d_gaussians`（`framedag.4dgs.v1` JSON）：16 个时间关键帧的 base64 float32 位置与颜色；
+- `contact_sheet`（JPEG）：GT 与重建对比图。
+
+同时仍输出中值时刻 `point_cloud`（PLY）与 `glb`，可直接在现有 3D 查看器中查看。

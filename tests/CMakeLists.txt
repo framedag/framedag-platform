@@ -210,3 +210,13 @@ framedag_add_test(test_foundation_models test_foundation_models.cpp foundation_m
   DEFINITIONS
     FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
 )
+
+framedag_add_test(test_fourdgs test_fourdgs.cpp four_d_gaussian_splatting
+  TIMEOUT 300
+  LABELS integration
+  LIBRARIES
+    framedag_core
+  DEFINITIONS
+    FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+    FRAMEDAG_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)

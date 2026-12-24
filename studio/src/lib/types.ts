@@ -764,7 +764,27 @@ export interface ReconstructionPayload {
   intrinsics?: number[][][] | null
   depth_stats?: ReconstructionDepthStat[]
   point_cloud?: ReconstructionPointCloud
-  camera_poses?: { path?: string; schema?: string; frame_count?: number }
+  camera_poses?: { path?: string; schema?: string; frame_count?: number; mode?: string; view_count?: number }
+  mode?: string
+  view_count?: number
+  num_gaussians?: number
+  loss?: number
+  training_ms?: number
+  four_d_gaussians?: {
+    path?: string
+    schema?: string
+    keyframes?: number
+    num_gaussians?: number
+  }
+  preview_video?: {
+    path?: string
+    mime_type?: string
+    fps?: number
+    frames?: number
+    size?: number
+    kind?: string
+    orbit_path?: string
+  }
   device?: string
   dtype?: string
   elapsed_ms?: number
