@@ -81,6 +81,10 @@ if(FRAMEDAG_OPENVINO_LIBRARY)
   get_filename_component(_openvino_lib_dir "${FRAMEDAG_OPENVINO_LIBRARY}" DIRECTORY)
   set(_openvino_rpath "${_openvino_lib_dir}")
 endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  # OpenVINO public headers are not warning-clean under -Wall -Wextra -Wpedantic.
+  target_compile_options(framedag_plugin_openvino PRIVATE -Wno-unused-parameter -Wno-pedantic)
+endif()
 set_target_properties(framedag_plugin_openvino PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON

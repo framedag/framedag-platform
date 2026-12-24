@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_CONTROL_PLANE_METADATA_STORE_H_
-#define FRAMEDAG_CONTROL_PLANE_METADATA_STORE_H_
+#pragma once
 
 #include <cstdint>
 #include <mutex>
@@ -63,6 +62,8 @@ public:
     sqlite3_stmt* get() const noexcept { return m_stmt; }
     explicit operator bool() const noexcept { return m_stmt != nullptr; }
     operator sqlite3_stmt*() const noexcept { return m_stmt; }
+    bool resetForReuse() noexcept;
+    bool clearBindings() noexcept;
     void reset() noexcept;
 
 private:
@@ -346,6 +347,7 @@ public:
 
 private:
     bool execSql(const char* sql, std::string& errorOut);
+    SqliteStmt prepareSql(std::string_view sql, std::string* errOut = nullptr) const;
     void seedDemoPipelinesIfEmpty();
     void seedDemoStreamsAndPoliciesIfEmpty();
     void seedDemoDevicesIfEmpty();
@@ -353,6 +355,7 @@ private:
     nlohmann::json decryptJsonAuth(const std::string& stored,
                                    std::string_view context = {}) const;
     std::optional<nlohmann::json> findDeviceLocked(const std::string& id, bool includeSecrets);
+    nlohmann::json listStreamsFiltered(const std::string* deviceId, bool includeSecrets);
 
     std::string m_dbPath;
     SqliteDb m_db;
@@ -361,5 +364,3 @@ private:
 };
 
 } // namespace framedag_cp
-
-#endif // FRAMEDAG_CONTROL_PLANE_METADATA_STORE_H_

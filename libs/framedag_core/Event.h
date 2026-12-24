@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_CORE_EVENT_H_
-#define FRAMEDAG_CORE_EVENT_H_
+#pragma once
 
 #include <cstdint>
 #include <string>
@@ -110,5 +109,3 @@ nlohmann::json makeEventJson(std::string_view eventType,
                              std::string_view subject = "");
 
 } // namespace framedag_core
-
-#endif // FRAMEDAG_CORE_EVENT_H_

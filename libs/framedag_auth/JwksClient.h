@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_AUTH_JWKS_CLIENT_H_
-#define FRAMEDAG_AUTH_JWKS_CLIENT_H_
+#pragma once
 
 #include <chrono>
 #include <cstdint>
@@ -83,5 +82,3 @@ private:
 };
 
 } // namespace framedag_auth
-
-#endif // FRAMEDAG_AUTH_JWKS_CLIENT_H_

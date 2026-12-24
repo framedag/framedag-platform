@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_AUTH_CREDENTIAL_VAULT_H_
-#define FRAMEDAG_AUTH_CREDENTIAL_VAULT_H_
+#pragma once
 
 #include <array>
 #include <cstdint>
@@ -51,5 +50,3 @@ private:
 };
 
 } // namespace framedag_auth
-
-#endif // FRAMEDAG_AUTH_CREDENTIAL_VAULT_H_

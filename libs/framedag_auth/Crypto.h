@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_AUTH_CRYPTO_H_
-#define FRAMEDAG_AUTH_CRYPTO_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -56,5 +55,3 @@ std::optional<ParsedApiKey> parseApiKey(std::string_view token);
 bool isApiKeyFormat(std::string_view token);
 
 } // namespace framedag_auth
-
-#endif // FRAMEDAG_AUTH_CRYPTO_H_

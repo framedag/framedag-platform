@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_ORT_BACKEND_H_
-#define FRAMEDAG_ORT_BACKEND_H_
+#pragma once
 
 #include <string>
 #include <vector>
@@ -28,5 +27,3 @@ namespace framedag_ort {
                              std::string& errorOut);
 
 } // namespace framedag_ort
-
-#endif // FRAMEDAG_ORT_BACKEND_H_

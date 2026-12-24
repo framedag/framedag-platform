@@ -477,6 +477,7 @@ private:
         int requestedH,
         std::string& errorOut)
     {
+        (void)cfg;
         try {
             ov::AnyMap ovOptions;
             for (const auto& [k, v] : backendOptionsToStrings(rawOptions)) {

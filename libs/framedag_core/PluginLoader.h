@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_CORE_PLUGIN_LOADER_H_
-#define FRAMEDAG_CORE_PLUGIN_LOADER_H_
+#pragma once
 
 #include <memory>
 #include <mutex>
@@ -49,5 +48,3 @@ private:
 };
 
 } // namespace framedag_core
-
-#endif // FRAMEDAG_CORE_PLUGIN_LOADER_H_

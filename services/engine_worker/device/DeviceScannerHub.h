@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_DEVICE_SCANNER_HUB_H_
-#define FRAMEDAG_DEVICE_SCANNER_HUB_H_
+#pragma once
 
 #include <functional>
 #include <vector>
@@ -22,5 +21,3 @@ public:
 };
 
 } // namespace framedag_device
-
-#endif // FRAMEDAG_DEVICE_SCANNER_HUB_H_

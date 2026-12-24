@@ -12,6 +12,7 @@
 #include <regex>
 #include <set>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <sstream>
 #include <stop_token>
@@ -428,10 +429,20 @@ ControlPlaneServer::~ControlPlaneServer() {
 
 bool ControlPlaneServer::start(std::string& errorOut) {
     m_cfg.finalizeDefaults();
-    std::filesystem::create_directories(m_cfg.dataDir);
-    std::filesystem::create_directories(std::filesystem::path(m_cfg.dataDir) / "models");
-    std::filesystem::create_directories(std::filesystem::path(m_cfg.dataDir) / "snapshots");
-    std::filesystem::create_directories(std::filesystem::path(m_cfg.dataDir) / "hard_examples");
+    if (!m_cfg.validate(errorOut)) {
+        return false;
+    }
+    std::error_code dirEc;
+    for (const auto& dir : {m_cfg.dataDir,
+                            (std::filesystem::path(m_cfg.dataDir) / "models").string(),
+                            (std::filesystem::path(m_cfg.dataDir) / "snapshots").string(),
+                            (std::filesystem::path(m_cfg.dataDir) / "hard_examples").string()}) {
+        std::filesystem::create_directories(dir, dirEc);
+        if (dirEc) {
+            errorOut = "Failed to create data directory " + dir + ": " + dirEc.message();
+            return false;
+        }
+    }
 
     if (!m_store.init(m_cfg.adminUser, m_cfg.adminPassword, errorOut, m_cfg.credentialKeyPath)) {
         return false;
@@ -489,7 +500,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
         gbCfg.sipId = m_cfg.gb28181SipId;
         gbCfg.realm = m_cfg.gb28181Realm;
         gbCfg.password = m_cfg.gb28181Password;
-        gbCfg.keepaliveTimeoutSec = m_cfg.gb28181KeepaliveTimeoutSec;
+        gbCfg.keepaliveTimeoutSec = static_cast<int>(m_cfg.gb28181KeepaliveTimeout.count());
         m_gbServer = std::make_unique<Gb28181SipServer>(gbCfg);
         m_gbServer->setRegisterCallback([this](const Gb28181DeviceSession& sess) {
             auto existing = m_store.findDeviceByFingerprint("", "", sess.gbDeviceId, false);
@@ -779,7 +790,9 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
             std::lock_guard<std::mutex> lock(m_gbMutex);
             m_streamGbCallIds[sid] = callId;
         }
-        m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "mpeg-ps", "", 0);
+        if (!m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "mpeg-ps", "", 0)) {
+            spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+        }
         return true;
     }
 
@@ -793,7 +806,9 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
         errorOut = st.ok() ? rep.message() : st.error_message();
         return false;
     }
-    m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "", "", 0);
+    if (!m_store.updateStreamStatus(sid, "connecting", 0, 0, 0, 0, "", "", 0)) {
+        spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+    }
     return true;
 }
 
@@ -827,7 +842,9 @@ bool ControlPlaneServer::stopStreamInternal(const std::string& streamId, std::st
         framedag::common::StatusReply rep;
         stub->StopStream(&ctx, sr, &rep);
     }
-    m_store.updateStreamStatus(streamId, "stopped", 0, 0, 0, 0, "", "", 0);
+    if (!m_store.updateStreamStatus(streamId, "stopped", 0, 0, 0, 0, "", "", 0)) {
+        spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+    }
     return true;
 }
 
@@ -858,12 +875,16 @@ nlohmann::json ControlPlaneServer::annotateDiscoveredDevice(const nlohmann::json
 
 void ControlPlaneServer::handleDeviceOfflineCascade(const std::string& deviceId,
                                                     const std::string& reason) {
-    m_store.updateDeviceStatus(deviceId, "offline", 0, reason);
+    if (!m_store.updateDeviceStatus(deviceId, "offline", 0, reason)) {
+        spdlog::warn("Persistence operation failed: {}", "updateDeviceStatus");
+    }
     auto streams = m_store.listStreamsByDevice(deviceId, false);
     auto deps = m_store.listDeployments();
     for (const auto& s : streams) {
         const std::string sid = s.value("id", "");
-        m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", reason, 0);
+        if (!m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", reason, 0)) {
+            spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+        }
         for (const auto& d : deps) {
             if (d.value("status", "") != "running") continue;
             const auto depInputs = extractDeploymentInputs(d);
@@ -910,7 +931,9 @@ void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool for
         return;
     }
 
-    m_store.updateDeploymentActivation(depId, eval.activationState, eval.reason);
+    if (!m_store.updateDeploymentActivation(depId, eval.activationState, eval.reason)) {
+        spdlog::warn("Persistence operation failed: {}", "updateDeploymentActivation");
+    }
     const std::string waddr = resolveWorkerAddress(dep.value("workerId", ""));
     if (waddr.empty()) return;
 
@@ -1067,7 +1090,9 @@ AuthPrincipal ControlPlaneServer::authenticate(const std::string& authHeader,
         if (rec->expiresAt > 0 && rec->expiresAt <= nowSec()) return p;
         const std::string gotHash = framedag_auth::sha256Hex(parsed->secret);
         if (!framedag_auth::constantTimeEquals(gotHash, rec->secretHash)) return p;
-        m_store.touchApiKeyLastUsed(rec->id, nowSec());
+        if (!m_store.touchApiKeyLastUsed(rec->id, nowSec())) {
+            spdlog::warn("Persistence operation failed: {}", "touchApiKeyLastUsed");
+        }
         p.authenticated = true;
         p.subject = rec->prefix;
         p.actorType = "api_key";
@@ -1134,7 +1159,7 @@ std::string ControlPlaneServer::issueAccessToken(const std::string& userId,
         {"scopes", scopes},
         {"jti", framedag_auth::randomHex(8)},
         {"iat", now},
-        {"exp", now + m_cfg.accessTokenTtlSec},
+        {"exp", now + m_cfg.accessTokenTtl.count()},
     };
     return framedag_auth::signJwtEd25519(payload, m_jwtKey);
 }
@@ -1148,10 +1173,12 @@ std::string ControlPlaneServer::createRefreshCookie(const std::string& userId,
     rec.tokenHash = framedag_auth::sha256Hex(rawToken);
     rec.familyId = familyId.empty() ? ("fam_" + framedag_auth::randomHex(8)) : familyId;
     rec.revoked = false;
-    rec.expiresAt = nowSec() + m_cfg.refreshTokenTtlSec;
+    rec.expiresAt = nowSec() + m_cfg.refreshTokenTtl.count();
     rec.createdAt = nowSec();
-    m_store.insertRefreshSession(rec);
-    return buildSetRefreshCookie(rawToken, m_cfg.refreshTokenTtlSec);
+    if (!m_store.insertRefreshSession(rec)) {
+        spdlog::warn("Persistence operation failed: {}", "insertRefreshSession");
+    }
+    return buildSetRefreshCookie(rawToken, static_cast<int>(m_cfg.refreshTokenTtl.count()));
 }
 
 std::string ControlPlaneServer::buildSetRefreshCookie(const std::string& rawToken,
@@ -1775,6 +1802,91 @@ void ControlPlaneServer::handleWsStreamPreviewUpgrade(tcp::socket socket,
     }
 }
 
+struct ControlPlaneServer::RequestContext {
+    http::request<http::string_body>& req;
+    tcp::socket& socket;
+    const std::string& path;
+    QueryMap& query;
+    const std::string& cors;
+    const std::string& cookieHeader;
+    AuthPrincipal principal;
+
+    void send(http::response<http::string_body> res);
+    bool parseBody(nlohmann::json& out);
+    bool queryInt(std::string_view key, int64_t fallback, int64_t minVal, int64_t maxVal,
+                  int64_t& out);
+    bool queryDouble(std::string_view key, double fallback, double& out);
+    bool requireScope(const std::string& scope);
+};
+
+void ControlPlaneServer::RequestContext::send(http::response<http::string_body> res) {
+    res.keep_alive(false);
+    boost::system::error_code ec;
+    http::write(socket, res, ec);
+}
+
+bool ControlPlaneServer::RequestContext::parseBody(nlohmann::json& out) {
+    if (req.body().empty()) {
+        out = nlohmann::json::object();
+        return true;
+    }
+    auto parsed = nlohmann::json::parse(req.body(), nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        send(makeJsonResp(http::status::bad_request, {{"error", "invalid_json"}}, cors));
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool ControlPlaneServer::RequestContext::queryInt(std::string_view key, int64_t fallback,
+                                                  int64_t minVal, int64_t maxVal,
+                                                  int64_t& out) {
+    const auto it = query.find(std::string(key));
+    if (it == query.end()) {
+        out = fallback;
+        return true;
+    }
+    int64_t value = 0;
+    const std::string& text = it->second;
+    const auto [ptr, errc] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    if (errc != std::errc{} || ptr != text.data() + text.size()) {
+        send(makeJsonResp(http::status::bad_request,
+                          {{"error", "invalid_query_param"}, {"param", std::string(key)}}, cors));
+        return false;
+    }
+    out = std::clamp(value, minVal, maxVal);
+    return true;
+}
+
+bool ControlPlaneServer::RequestContext::queryDouble(std::string_view key, double fallback,
+                                                     double& out) {
+    const auto it = query.find(std::string(key));
+    if (it == query.end()) {
+        out = fallback;
+        return true;
+    }
+    double value = 0.0;
+    const std::string& text = it->second;
+    const auto [ptr, errc] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (errc != std::errc{} || ptr != text.data() + text.size()) {
+        send(makeJsonResp(http::status::bad_request,
+                          {{"error", "invalid_query_param"}, {"param", std::string(key)}}, cors));
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool ControlPlaneServer::RequestContext::requireScope(const std::string& scope) {
+    if (!principal.hasScope(scope)) {
+        send(makeJsonResp(http::status::forbidden,
+                          {{"error", "forbidden"}, {"requiredScope", scope}}, cors));
+        return false;
+    }
+    return true;
+}
+
 void ControlPlaneServer::handleConnection(tcp::socket socket) {
     try {
         beast::flat_buffer buffer;
@@ -1822,2648 +1934,41 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
         }
 
-        auto send = [&](http::response<http::string_body> res) {
-            res.keep_alive(false);
-            http::write(socket, res, ec);
+        RequestContext ctx{
+            .req = req,
+            .socket = socket,
+            .path = path,
+            .query = query,
+            .cors = cors,
+            .cookieHeader = cookieHeader,
+            .principal = AuthPrincipal{},
         };
 
-        auto parseBody = [&](nlohmann::json& out) -> bool {
-            if (req.body().empty()) {
-                out = nlohmann::json::object();
-                return true;
-            }
-            auto parsed = nlohmann::json::parse(req.body(), nullptr, false);
-            if (parsed.is_discarded() || !parsed.is_object()) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_json"}}, cors));
-                return false;
-            }
-            out = std::move(parsed);
-            return true;
-        };
-        auto queryInt = [&](std::string_view key, int64_t fallback, int64_t minVal,
-                            int64_t maxVal, int64_t& out) -> bool {
-            const auto it = query.find(std::string(key));
-            if (it == query.end()) {
-                out = fallback;
-                return true;
-            }
-            int64_t value = 0;
-            const std::string& text = it->second;
-            const auto [ptr, errc] =
-                std::from_chars(text.data(), text.data() + text.size(), value, 10);
-            if (errc != std::errc{} || ptr != text.data() + text.size()) {
-                send(makeJsonResp(http::status::bad_request,
-                                  {{"error", "invalid_query_param"}, {"param", std::string(key)}},
-                                  cors));
-                return false;
-            }
-            out = std::clamp(value, minVal, maxVal);
-            return true;
-        };
-        auto queryDouble = [&](std::string_view key, double fallback, double& out) -> bool {
-            const auto it = query.find(std::string(key));
-            if (it == query.end()) {
-                out = fallback;
-                return true;
-            }
-            double value = 0.0;
-            const std::string& text = it->second;
-            const auto [ptr, errc] = std::from_chars(text.data(), text.data() + text.size(), value);
-            if (errc != std::errc{} || ptr != text.data() + text.size()) {
-                send(makeJsonResp(http::status::bad_request,
-                                  {{"error", "invalid_query_param"}, {"param", std::string(key)}},
-                                  cors));
-                return false;
-            }
-            out = value;
-            return true;
-        };
-
-        // CORS preflight
-        if (req.method() == http::verb::options) {
-            http::response<http::string_body> res{http::status::no_content, 11};
-            if (!cors.empty()) {
-                res.set(http::field::access_control_allow_origin, cors);
-                res.set(http::field::access_control_allow_credentials, "true");
-                res.set(http::field::access_control_allow_headers, "Authorization, Content-Type");
-                res.set(http::field::access_control_allow_methods,
-                        "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-            }
-            res.prepare_payload();
-            send(std::move(res));
-            return;
-        }
-
-        // Public endpoints
-        if (req.method() == http::verb::get && path == "/health") {
-            send(makeJsonResp(http::status::ok,
-                              {{"status", "ok"},
-                               {"service", "framedag_control_plane"},
-                               {"stats", m_store.getStats()}},
-                              cors));
-            return;
-        }
-
-        if (req.method() == http::verb::get && path == "/metrics") {
-            auto stats = m_store.getStats();
-            std::ostringstream oss;
-            oss << "# TYPE framedag_http_requests_total counter\n"
-                << "framedag_http_requests_total " << m_httpRequestsTotal.load() << "\n"
-                << "# TYPE framedag_events_received_total counter\n"
-                << "framedag_events_received_total " << m_eventsReceivedTotal.load() << "\n"
-                << "# TYPE framedag_events_notified_total counter\n"
-                << "framedag_events_notified_total " << m_eventsNotifiedTotal.load() << "\n"
-                << "# TYPE framedag_ws_clients_active gauge\n"
-                << "framedag_ws_clients_active " << m_wsClientsActive.load() << "\n"
-                << "# TYPE framedag_models_total gauge\n"
-                << "framedag_models_total " << stats.value("models", 0) << "\n"
-                << "# TYPE framedag_pipelines_total gauge\n"
-                << "framedag_pipelines_total " << stats.value("pipelines", 0) << "\n"
-                << "# TYPE framedag_deployments_active gauge\n"
-                << "framedag_deployments_active " << stats.value("activeDeployments", 0) << "\n"
-                << "# TYPE framedag_workers_total gauge\n"
-                << "framedag_workers_total " << stats.value("workers", 0) << "\n"
-                << "# TYPE framedag_hard_examples_total gauge\n"
-                << "framedag_hard_examples_total " << stats.value("hardExamples", 0) << "\n";
-            for (const auto& w : m_store.listWorkers()) {
-                oss << "framedag_worker_fps{worker_id=\"" << w.id << "\"} " << w.totalFps << "\n";
-            }
-            send(makeBinaryResp(http::status::ok, "text/plain; version=0.0.4", oss.str(), "",
-                                cors));
-            return;
-        }
-
-        if (req.method() == http::verb::get && path == "/.well-known/jwks.json") {
-            send(makeJsonResp(http::status::ok,
-                              {{"keys", nlohmann::json::array({m_jwtKey.toPublicJwk()})}}, cors));
-            return;
-        }
-
-        if (req.method() == http::verb::get && path == "/v1/auth/config") {
-            nlohmann::json oidcCfg = {{"enabled", m_oidcJwks != nullptr && !m_cfg.oidcClientId.empty()}};
-            if (!m_cfg.oidcIssuer.empty()) {
-                oidcCfg["issuer"] = m_cfg.oidcIssuer;
-                oidcCfg["clientId"] = m_cfg.oidcClientId;
-                oidcCfg["redirectUri"] = m_cfg.oidcRedirectUri;
-            }
-            send(makeJsonResp(http::status::ok,
-                              {{"passwordLogin", true},
-                               {"apiKeyPrefix", "framedag_sk_"},
-                               {"availableScopes", kAllAdminScopes},
-                               {"oidc", oidcCfg}},
-                              cors));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/auth/login") {
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string username = body.value("username", "");
-            const std::string password = body.value("password", "");
-            auto user = m_store.findUserByUsername(username);
-            if (!user || !framedag_auth::verifyPasswordScrypt(password, user->passwordHash)) {
-                m_store.appendAuditLog(username.empty() ? "unknown" : username, "user",
-                                       "auth.login", "session", "denied", "invalid_credentials");
-                send(makeJsonResp(http::status::unauthorized,
-                                  {{"error", "invalid_credentials"}}, cors));
-                return;
-            }
-            const std::string accessToken =
-                issueAccessToken(user->id, user->username, user->role, kAllAdminScopes);
-            const std::string cookie = createRefreshCookie(user->id);
-            m_store.appendAuditLog(user->username, "user", "auth.login", "session", "ok");
-            send(makeJsonResp(http::status::ok,
-                              {{"accessToken", accessToken},
-                               {"expiresIn", m_cfg.accessTokenTtlSec},
-                               {"user",
-                                {{"id", user->id},
-                                 {"username", user->username},
-                                 {"role", user->role},
-                                 {"scopes", kAllAdminScopes}}}},
-                              cors, cookie));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/auth/refresh") {
-            const std::string rawTok = extractCookie(cookieHeader, "framedag_refresh");
-            if (rawTok.empty()) {
-                send(makeJsonResp(http::status::unauthorized,
-                                  {{"error", "missing_refresh_cookie"}}, cors));
-                return;
-            }
-            const std::string hash = framedag_auth::sha256Hex(rawTok);
-            auto sess = m_store.findRefreshSessionByHash(hash);
-            if (!sess) {
-                send(makeJsonResp(http::status::unauthorized,
-                                  {{"error", "invalid_refresh_token"}}, cors));
-                return;
-            }
-            if (sess->revoked || sess->expiresAt <= nowSec()) {
-                m_store.revokeRefreshFamily(sess->familyId);
-                send(makeJsonResp(http::status::unauthorized,
-                                  {{"error", "refresh_token_revoked_or_expired"}}, cors,
-                                  buildSetRefreshCookie("", 0)));
-                return;
-            }
-            auto user = m_store.findUserById(sess->userId);
-            if (!user) {
-                send(makeJsonResp(http::status::unauthorized, {{"error", "user_not_found"}}, cors));
-                return;
-            }
-            m_store.revokeRefreshSession(sess->id);
-            const std::string newCookie = createRefreshCookie(user->id, sess->familyId);
-            const std::string accessToken =
-                issueAccessToken(user->id, user->username, user->role, kAllAdminScopes);
-            send(makeJsonResp(http::status::ok,
-                              {{"accessToken", accessToken},
-                               {"expiresIn", m_cfg.accessTokenTtlSec},
-                               {"user",
-                                {{"id", user->id},
-                                 {"username", user->username},
-                                 {"role", user->role},
-                                 {"scopes", kAllAdminScopes}}}},
-                              cors, newCookie));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/auth/logout") {
-            const std::string rawTok = extractCookie(cookieHeader, "framedag_refresh");
-            if (!rawTok.empty()) {
-                auto sess = m_store.findRefreshSessionByHash(framedag_auth::sha256Hex(rawTok));
-                if (sess) m_store.revokeRefreshFamily(sess->familyId);
-            }
-            send(makeJsonResp(http::status::ok, {{"ok", true}}, cors,
-                              buildSetRefreshCookie("", 0)));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/auth/oidc/exchange") {
-            if (!m_oidcJwks) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "oidc_not_configured"}},
-                                  cors));
-                return;
-            }
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string code = body.value("code", "");
-            const std::string codeVerifier = body.value("codeVerifier", "");
-            const std::string redirectUri = body.value("redirectUri", m_cfg.oidcRedirectUri);
-            std::string discErr;
-            auto disc = m_oidcJwks->discovery(discErr);
-            if (!disc || disc->tokenEndpoint.empty()) {
-                send(makeJsonResp(http::status::bad_gateway,
-                                  {{"error", "oidc_discovery_failed"}, {"detail", discErr}}, cors));
-                return;
-            }
-            std::vector<std::pair<std::string, std::string>> form = {
-                {"grant_type", "authorization_code"},
-                {"code", code},
-                {"client_id", m_cfg.oidcClientId},
-                {"redirect_uri", redirectUri},
-            };
-            if (!codeVerifier.empty()) form.emplace_back("code_verifier", codeVerifier);
-            if (!m_cfg.oidcClientSecret.empty())
-                form.emplace_back("client_secret", m_cfg.oidcClientSecret);
-            auto tokRes =
-                framedag_auth::httpPostFormJson(disc->tokenEndpoint, form, 4000, m_cfg.oidcTlsVerify);
-            if (!tokRes.ok || !tokRes.body.contains("id_token")) {
-                send(makeJsonResp(http::status::unauthorized,
-                                  {{"error", "oidc_exchange_failed"}, {"detail", tokRes.error}},
-                                  cors));
-                return;
-            }
-            const std::string idToken = tokRes.body.value("id_token", "");
-            framedag_auth::JwtVerifyOptions vopts;
-            vopts.expectedIssuer = m_cfg.oidcIssuer;
-            vopts.expectedAudience = m_cfg.oidcClientId;
-            nlohmann::json claims;
-            std::string verr;
-            if (!m_oidcJwks->verifyJwt(idToken, vopts, claims, verr)) {
-                send(makeJsonResp(http::status::unauthorized,
-                                  {{"error", "invalid_id_token"}, {"detail", verr}}, cors));
-                return;
-            }
-            const std::string uname =
-                claims.value("preferred_username", claims.value("email", claims.value("sub", "oidc")));
-            const std::string uid = "oidc_" + framedag_auth::sha256Hex(uname).substr(0, 12);
-            m_store.upsertUser(uid, uname, "oidc-external", "admin");
-            const std::string accessToken = issueAccessToken(uid, uname, "admin", kAllAdminScopes);
-            const std::string cookie = createRefreshCookie(uid);
-            m_store.appendAuditLog(uname, "oidc", "auth.oidc_login", "session", "ok");
-            send(makeJsonResp(http::status::ok,
-                              {{"accessToken", accessToken},
-                               {"expiresIn", m_cfg.accessTokenTtlSec},
-                               {"user",
-                                {{"id", uid},
-                                 {"username", uname},
-                                 {"role", "admin"},
-                                 {"scopes", kAllAdminScopes}}}},
-                              cors, cookie));
-            return;
-        }
+        if (handlePublicRoutes(ctx)) return;
 
         // Everything below requires auth
         // Query-string bearer tokens are rejected on normal routes; only the
         // WebSocket handshake paths (handled above) and /v1/auth/me (compat)
         // accept ?token=. Prefer Authorization: Bearer.
-        auto principal = authenticate(
+        ctx.principal = authenticate(
             authHeader, path == "/v1/auth/me" ? queryValue(query, "token") : "");
-        if (!principal.authenticated) {
-            send(makeJsonResp(http::status::unauthorized, {{"error", "unauthorized"}}, cors));
+        if (!ctx.principal.authenticated) {
+            ctx.send(makeJsonResp(http::status::unauthorized, {{"error", "unauthorized"}}, cors));
             return;
         }
 
-        auto requireScope = [&](const std::string& scope) -> bool {
-            if (!principal.hasScope(scope)) {
-                send(makeJsonResp(http::status::forbidden,
-                                  {{"error", "forbidden"}, {"requiredScope", scope}}, cors));
-                return false;
-            }
-            return true;
-        };
+        if (handleAccountAdminRoutes(ctx)) return;
+        if (handleModelRoutes(ctx)) return;
+        if (handlePipelineRoutes(ctx)) return;
+        if (handleDeploymentRoutes(ctx)) return;
+        if (handleEventRoutes(ctx)) return;
+        if (handleHardExampleExportRoutes(ctx)) return;
+        if (handleStreamRoutes(ctx)) return;
+        if (handlePolicyTriggerRoutes(ctx)) return;
+        if (handleDeviceRoutes(ctx)) return;
 
-        if (req.method() == http::verb::get && path == "/v1/auth/me") {
-            send(makeJsonResp(http::status::ok,
-                              {{"subject", principal.subject},
-                               {"actorType", principal.actorType},
-                               {"role", principal.role},
-                               {"scopes", principal.scopes}},
-                              cors));
-            return;
-        }
-
-        // API Keys
-        if (req.method() == http::verb::get && path == "/v1/api-keys") {
-            if (!requireScope("keys:manage")) return;
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& k : m_store.listApiKeys()) {
-                arr.push_back({
-                    {"id", k.id},
-                    {"name", k.name},
-                    {"prefix", k.prefix},
-                    {"scopes", k.scopes},
-                    {"expiresAt", k.expiresAt},
-                    {"revoked", k.revoked},
-                    {"lastUsedAt", k.lastUsedAt},
-                    {"createdBy", k.createdBy},
-                    {"createdAt", k.createdAt},
-                });
-            }
-            send(makeJsonResp(http::status::ok, {{"keys", arr}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/api-keys") {
-            if (!requireScope("keys:manage")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            auto gen = framedag_auth::generateApiKey();
-            ApiKeyRecord rec;
-            rec.id = gen.id;
-            rec.name = body.value("name", "api-key");
-            rec.prefix = gen.prefix;
-            rec.secretHash = gen.secretHash;
-            if (body.contains("scopes") && body["scopes"].is_array()) {
-                for (const auto& s : body["scopes"]) {
-                    if (s.is_string()) rec.scopes.push_back(s.get<std::string>());
-                }
-            } else {
-                rec.scopes = {"pipelines:read", "models:read", "events:read"};
-            }
-            const int ttlDays = body.value("expiresInDays", 0);
-            rec.expiresAt = ttlDays > 0 ? (nowSec() + static_cast<int64_t>(ttlDays) * 86400) : 0;
-            rec.createdBy = principal.subject;
-            rec.createdAt = nowSec();
-            m_store.insertApiKey(rec);
-            m_store.appendAuditLog(principal.subject, principal.actorType, "api_key.create",
-                                   rec.prefix, "ok");
-            send(makeJsonResp(http::status::created,
-                              {{"id", rec.id},
-                               {"name", rec.name},
-                               {"prefix", rec.prefix},
-                               {"key", gen.fullKey},
-                               {"scopes", rec.scopes},
-                               {"expiresAt", rec.expiresAt}},
-                              cors));
-            return;
-        }
-        {
-            static const std::regex keyDelRe("^/v1/api-keys/([^/]+)$");
-            std::smatch m;
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, keyDelRe)) {
-                if (!requireScope("keys:manage")) return;
-                const bool ok = m_store.revokeApiKey(m[1].str());
-                m_store.appendAuditLog(principal.subject, principal.actorType, "api_key.revoke",
-                                       m[1].str(), ok ? "ok" : "not_found");
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
-                                  {{"ok", ok}}, cors));
-                return;
-            }
-        }
-
-        if (req.method() == http::verb::get && path == "/v1/audit-logs") {
-            if (!requireScope("audit:read")) return;
-            int64_t limit = 100;
-            if (!queryInt("limit", 100, 1, 1000, limit)) return;
-            send(makeJsonResp(http::status::ok, {{"logs", m_store.listAuditLogs(static_cast<int>(limit))}}, cors));
-            return;
-        }
-
-        // Workers & Operators
-        if (req.method() == http::verb::get && path == "/v1/workers") {
-            if (!requireScope("workers:read")) return;
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& w : m_store.listWorkers()) {
-                arr.push_back({
-                    {"id", w.id},
-                    {"host", w.host},
-                    {"grpcPort", w.grpcPort},
-                    {"cpuCores", w.cpuCores},
-                    {"memoryTotalMb", w.memoryTotalMb},
-                    {"gpuInfo", w.gpuInfo},
-                    {"backends", w.backends},
-                    {"operatorCount", w.operators.size()},
-                    {"cpuLoad", w.cpuLoad},
-                    {"activeDeployments", w.activeDeployments},
-                    {"totalFps", w.totalFps},
-                    {"uptimeSec", w.uptimeSec},
-                    {"status", w.status},
-                    {"lastSeenMs", w.lastSeenMs},
-                });
-            }
-            send(makeJsonResp(http::status::ok, {{"workers", arr}}, cors));
-            return;
-        }
-
-        if (req.method() == http::verb::get && path == "/v1/operators") {
-            if (!requireScope("pipelines:read")) return;
-            nlohmann::json ops = nlohmann::json::array();
-            std::unordered_map<std::string, bool> seen;
-            for (const auto& w : m_store.listWorkers()) {
-                if (w.operators.is_array()) {
-                    for (const auto& op : w.operators) {
-                        const std::string tid = op.value("typeId", "");
-                        if (!tid.empty() && !seen.count(tid)) {
-                            seen[tid] = true;
-                            ops.push_back(op);
-                        }
-                    }
-                }
-            }
-            send(makeJsonResp(http::status::ok, {{"operators", ops}}, cors));
-            return;
-        }
-
-        if (req.method() == http::verb::get && path == "/v1/overview") {
-            if (!requireScope("pipelines:read")) return;
-            send(makeJsonResp(http::status::ok,
-                              {{"stats", m_store.getStats()},
-                               {"workers", m_store.listWorkers().size()}},
-                              cors));
-            return;
-        }
-
-        // Models
-        if (req.method() == http::verb::get && path == "/v1/models") {
-            if (!requireScope("models:read")) return;
-            send(makeJsonResp(http::status::ok, {{"models", m_store.listModels()}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/models") {
-            if (!requireScope("models:write")) return;
-            const std::string modelId = "mdl_" + framedag_auth::randomHex(6);
-            std::string name = "model.onnx";
-            std::string version = "v1";
-            std::string task = "detect";
-            std::string framework = "onnx";
-            std::string runtime = "onnxruntime";
-            std::string device = "cpu";
-            std::string precision = "fp32";
-            nlohmann::json backendOptions = nlohmann::json::object();
-            nlohmann::json labels = nlohmann::json::array();
-            std::string rawBytes;
-
-            const std::string ct = std::string(req[http::field::content_type]);
-            if (ct.find("application/json") != std::string::npos) {
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                name = body.value("name", name);
-                version = body.value("version", version);
-                task = body.value("task", task);
-                framework = body.value("framework", framework);
-                runtime = body.value("runtime", runtime);
-                device = body.value("device", device);
-                precision = body.value("precision", precision);
-                if (body.contains("labels") && body["labels"].is_array()) labels = body["labels"];
-                if (body.contains("backendOptions")) {
-                    if (body["backendOptions"].is_object()) {
-                        backendOptions = body["backendOptions"];
-                    } else if (body["backendOptions"].is_string()) {
-                        auto parsed = nlohmann::json::parse(
-                            body["backendOptions"].get<std::string>(), nullptr, false);
-                        if (parsed.is_discarded() || !parsed.is_object()) {
-                            send(makeJsonResp(http::status::bad_request,
-                                              {{"error", "invalid_backend_options"}}, cors));
-                            return;
-                        }
-                        backendOptions = std::move(parsed);
-                    } else {
-                        send(makeJsonResp(http::status::bad_request,
-                                          {{"error", "invalid_backend_options"}}, cors));
-                        return;
-                    }
-                }
-                const std::string b64 = body.value("contentBase64", "");
-                if (!b64.empty()) {
-                    auto decoded = framedag_auth::base64Decode(b64);
-                    if (!decoded) {
-                        send(makeJsonResp(http::status::bad_request,
-                                          {{"error", "invalid_base64"}}, cors));
-                        return;
-                    }
-                    rawBytes = std::move(*decoded);
-                } else if (body.contains("localPath") && body["localPath"].is_string()) {
-                    rawBytes = readFileBytes(body["localPath"].get<std::string>());
-                }
-            } else {
-                rawBytes = req.body();
-                if (query.count("name")) name = query["name"];
-                if (query.count("task")) task = query["task"];
-                if (query.count("runtime")) runtime = query["runtime"];
-                if (query.count("device")) device = query["device"];
-                if (query.count("precision")) precision = query["precision"];
-            }
-
-            if (rawBytes.empty()) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "empty_model_content"}},
-                                  cors));
-                return;
-            }
-
-            auto lowerStr = [](std::string v) {
-                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-                return v;
-            };
-            runtime = lowerStr(runtime);
-            device = lowerStr(device);
-            precision = lowerStr(precision);
-            framework = lowerStr(framework);
-            static const std::set<std::string> kRuntimes = {
-                "onnxruntime", "tensorrt", "openvino", "libtorch", "executorch",
-                "tflite", "ncnn", "mnn", "tvm", "other"};
-            if (!kRuntimes.count(runtime)) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_runtime"}}, cors));
-                return;
-            }
-            static const std::set<std::string> kPrecisions = {
-                "fp32", "fp16", "bf16", "int8", "int4", "auto"};
-            if (!kPrecisions.count(precision)) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_precision"}}, cors));
-                return;
-            }
-            if (device.empty() || device.size() > 32 ||
-                !std::all_of(device.begin(), device.end(), [](unsigned char c) {
-                    return std::isalnum(c) || c == '_' || c == '-';
-                })) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_device"}}, cors));
-                return;
-            }
-
-            const std::string filePath =
-                (std::filesystem::path(m_cfg.dataDir) / "models" / (modelId + ".onnx")).string();
-            if (!writeFileBytes(filePath, rawBytes.data(), rawBytes.size())) {
-                send(makeJsonResp(http::status::internal_server_error,
-                                  {{"error", "failed_to_save_model"}}, cors));
-                return;
-            }
-            const std::string sha = framedag_auth::sha256Hex(rawBytes);
-            const std::string cacheKey =
-                "ck_" + framedag_auth::sha256Hex(sha + "|" + runtime + "|" + device + "|" +
-                                                  precision + "|" + backendOptions.dump())
-                            .substr(0, 24);
-            nlohmann::json modelDoc = {
-                {"id", modelId},
-                {"name", name},
-                {"version", version},
-                {"task", task},
-                {"framework", framework},
-                {"filePath", filePath},
-                {"sha256", sha},
-                {"sizeBytes", static_cast<int64_t>(rawBytes.size())},
-                {"inputShapes", nlohmann::json::array()},
-                {"outputShapes", nlohmann::json::array()},
-                {"labels", labels},
-                {"runtime", runtime},
-                {"device", device},
-                {"precision", precision},
-                {"backendOptions", backendOptions},
-                {"cacheKey", cacheKey},
-                {"createdAt", nowMs()},
-            };
-            m_store.insertModel(modelDoc);
-            m_store.appendAuditLog(principal.subject, principal.actorType, "model.upload", modelId,
-                                   "ok", name);
-            send(makeJsonResp(http::status::created, modelDoc, cors));
-            return;
-        }
-        {
-            static const std::regex mdlRe("^/v1/models/([^/]+)$");
-            static const std::regex mdlBmRe("^/v1/models/([^/]+)/benchmark$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, mdlRe)) {
-                if (!requireScope("models:read")) return;
-                auto mdl = m_store.findModel(m[1].str());
-                if (!mdl) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *mdl, cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, mdlRe)) {
-                if (!requireScope("models:write")) return;
-                auto mdl = m_store.findModel(m[1].str());
-                if (mdl) {
-                    std::error_code ec;
-                    std::filesystem::remove(mdl->value("filePath", ""), ec);
-                }
-                const bool ok = m_store.deleteModel(m[1].str());
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, mdlBmRe)) {
-                if (!requireScope("models:write")) return;
-                auto mdl = m_store.findModel(m[1].str());
-                if (!mdl) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "model_not_found"}},
-                                      cors));
-                    return;
-                }
-                auto w = m_store.pickActiveWorker();
-                if (!w) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string modelRuntime = mdl->value("runtime", "onnxruntime");
-                const std::string modelDevice = mdl->value("device", "cpu");
-                const std::string defaultBackend =
-                    (modelRuntime.empty() || modelRuntime == "onnxruntime")
-                        ? (modelDevice.empty() ? "cpu" : modelDevice)
-                        : modelRuntime;
-                const std::string requestedBackend = body.value("backend", defaultBackend);
-                nlohmann::json backendOptions =
-                    body.contains("backendOptions")
-                        ? body["backendOptions"]
-                        : mdl->value("backendOptions", nlohmann::json::object());
-                if (backendOptions.is_string()) {
-                    auto parsed = nlohmann::json::parse(
-                        backendOptions.get<std::string>(), nullptr, false);
-                    backendOptions = (parsed.is_discarded() || !parsed.is_object())
-                                         ? nlohmann::json::object()
-                                         : parsed;
-                }
-                if (!backendOptions.is_object()) backendOptions = nlohmann::json::object();
-                auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
-                grpc::ClientContext ctx;
-                setRpcDeadline(ctx, std::chrono::seconds(30));
-                framedag::worker::BenchmarkModelRequest breq;
-                breq.set_model_id(m[1].str());
-                breq.set_model_path(mdl->value("filePath", ""));
-                breq.set_backend(requestedBackend);
-                breq.set_backend_options_json(backendOptions.dump());
-                breq.set_input_width(body.value("inputWidth", 64));
-                breq.set_input_height(body.value("inputHeight", 64));
-                breq.set_warmup_runs(body.value("warmupRuns", 3));
-                breq.set_benchmark_runs(body.value("benchmarkRuns", 10));
-                framedag::worker::BenchmarkModelReply brep;
-                auto status = stub->BenchmarkModel(&ctx, breq, &brep);
-                if (!status.ok() || !brep.ok()) {
-                    send(makeJsonResp(
-                        http::status::bad_gateway,
-                        {{"error", "benchmark_failed"},
-                         {"detail", status.ok() ? brep.error() : status.error_message()}},
-                        cors));
-                    return;
-                }
-                const std::string resolvedBackend =
-                    brep.resolved_backend().empty() ? brep.backend() : brep.resolved_backend();
-                nlohmann::json rec = {
-                    {"id", "bm_" + framedag_auth::randomHex(6)},
-                    {"modelId", m[1].str()},
-                    {"backend", resolvedBackend},
-                    {"requestedBackend", requestedBackend},
-                    {"workerId", w->id},
-                    {"fps", brep.fps()},
-                    {"p50Ms", brep.p50_ms()},
-                    {"p95Ms", brep.p95_ms()},
-                    {"p99Ms", brep.p99_ms()},
-                    {"inputWidth", breq.input_width()},
-                    {"inputHeight", breq.input_height()},
-                    {"inputNames", parseJsonSafe(brep.input_names_json(), nlohmann::json::array())},
-                    {"outputNames", parseJsonSafe(brep.output_names_json(), nlohmann::json::array())},
-                    {"inputShapes", parseJsonSafe(brep.input_shapes_json(), nlohmann::json::array())},
-                    {"outputShapes", parseJsonSafe(brep.output_shapes_json(), nlohmann::json::array())},
-                    {"createdAt", nowMs()},
-                };
-                m_store.insertModelBenchmark(rec);
-                send(makeJsonResp(http::status::ok, rec, cors));
-                return;
-            }
-        }
-
-        // Pipelines
-        if (req.method() == http::verb::get && path == "/v1/pipelines") {
-            if (!requireScope("pipelines:read")) return;
-            send(makeJsonResp(http::status::ok, {{"pipelines", m_store.listPipelines()}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/pipelines") {
-            if (!requireScope("pipelines:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string id = body.value("id", "pipe_" + framedag_auth::randomHex(6));
-            auto dag = body.contains("dag") ? body["dag"] : body;
-            framedag_core::DagSpec parsed;
-            std::string verr;
-            if (!framedag_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
-                send(makeJsonResp(http::status::bad_request,
-                                  {{"error", "invalid_dag"}, {"detail", verr}}, cors));
-                return;
-            }
-            nlohmann::json doc = {
-                {"id", id},
-                {"name", body.value("name", parsed.name.empty() ? id : parsed.name)},
-                {"description", body.value("description", "")},
-                {"dag", dag},
-            };
-            if (!m_store.insertPipeline(doc, body.value("note", "created"))) {
-                send(makeJsonResp(http::status::conflict, {{"error", "pipeline_exists"}}, cors));
-                return;
-            }
-            m_store.appendAuditLog(principal.subject, principal.actorType, "pipeline.create", id,
-                                   "ok");
-            send(makeJsonResp(http::status::created, *m_store.findPipeline(id), cors));
-            return;
-        }
-        {
-            static const std::regex pipeRe("^/v1/pipelines/([^/]+)$");
-            static const std::regex pipeDbgRe("^/v1/pipelines/([^/]+)/debug-frame$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, pipeRe)) {
-                if (!requireScope("pipelines:read")) return;
-                auto p = m_store.findPipeline(m[1].str());
-                if (!p) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *p, cors));
-                return;
-            }
-            if (req.method() == http::verb::put && std::regex_match(path, m, pipeRe)) {
-                if (!requireScope("pipelines:write")) return;
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                auto existing = m_store.findPipeline(m[1].str());
-                if (!existing) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                auto dag = body.contains("dag") ? body["dag"] : (*existing)["dag"];
-                framedag_core::DagSpec parsed;
-                std::string verr;
-                if (!framedag_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
-                    send(makeJsonResp(http::status::bad_request,
-                                      {{"error", "invalid_dag"}, {"detail", verr}}, cors));
-                    return;
-                }
-                m_store.updatePipeline(
-                    m[1].str(), body.value("name", existing->value("name", "")),
-                    body.value("description", existing->value("description", "")), dag.dump(),
-                    body.value("note", "updated"));
-                m_store.appendAuditLog(principal.subject, principal.actorType, "pipeline.update",
-                                       m[1].str(), "ok");
-                send(makeJsonResp(http::status::ok, *m_store.findPipeline(m[1].str()), cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, pipeRe)) {
-                if (!requireScope("pipelines:write")) return;
-                const bool ok = m_store.deletePipeline(m[1].str());
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, pipeDbgRe)) {
-                if (!requireScope("pipelines:read")) return;
-                auto p = m_store.findPipeline(m[1].str());
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                if (!p && !body.contains("dag")) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "pipeline_not_found"}},
-                                      cors));
-                    return;
-                }
-                auto w = m_store.pickActiveWorker();
-                if (!w) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                std::string imageBytes;
-                if (body.contains("imageBase64") && body["imageBase64"].is_string()) {
-                    auto dec = framedag_auth::base64Decode(body["imageBase64"].get<std::string>());
-                    if (dec) imageBytes = std::move(*dec);
-                }
-                auto dagJson = applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store);
-                auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
-                grpc::ClientContext ctx;
-                setRpcDeadline(ctx, std::chrono::seconds(30));
-                framedag::worker::DebugFrameRequest dreq;
-                dreq.set_pipeline_json(dagJson.dump());
-                if (!imageBytes.empty()) {
-                    dreq.set_image_bytes(imageBytes.data(), imageBytes.size());
-                }
-                for (const auto& [mid, mp] : collectModelPaths()) {
-                    (*dreq.mutable_model_paths())[mid] = mp;
-                }
-                framedag::worker::DebugFrameReply drep;
-                auto st = stub->DebugSingleFrame(&ctx, dreq, &drep);
-                if (!st.ok() || !drep.ok()) {
-                    send(makeJsonResp(
-                        http::status::bad_gateway,
-                        {{"error", "debug_frame_failed"},
-                         {"detail", st.ok() ? drep.error() : st.error_message()}},
-                        cors));
-                    return;
-                }
-                nlohmann::json nodesArr = nlohmann::json::array();
-                for (const auto& n : drep.nodes()) {
-                    nodesArr.push_back({
-                        {"nodeId", n.node_id()},
-                        {"nodeType", n.node_type()},
-                        {"durationUs", n.duration_us()},
-                        {"previewJpegBase64", framedag_auth::base64Encode(n.preview_jpeg())},
-                        {"annotations",
-                         parseJsonSafe(n.annotations_json(), nlohmann::json::object())},
-                        {"error", n.error()},
-                    });
-                }
-                nlohmann::json eventsArr = nlohmann::json::array();
-                for (const auto& e : drep.events()) {
-                    eventsArr.push_back(protoEventToPublicJson(e));
-                }
-                send(makeJsonResp(
-                    http::status::ok,
-                    {{"ok", true},
-                     {"totalDurationUs", drep.total_duration_us()},
-                     {"imageWidth", drep.image_width()},
-                     {"imageHeight", drep.image_height()},
-                     {"nodes", std::move(nodesArr)},
-                     {"events", std::move(eventsArr)},
-                     {"finalAnnotations",
-                      parseJsonSafe(drep.final_annotations_json(), nlohmann::json::object())}},
-                    cors));
-                return;
-            }
-        }
-
-        // Deployments
-        if (req.method() == http::verb::get && path == "/v1/deployments") {
-            if (!requireScope("deployments:read")) return;
-            send(makeJsonResp(http::status::ok, {{"deployments", m_store.listDeployments()}},
-                              cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/deployments") {
-            if (!requireScope("deployments:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string pipeId = body.value("pipelineId", "");
-            auto pipe = m_store.findPipeline(pipeId);
-            if (!pipe) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "pipeline_not_found"}},
-                                  cors));
-                return;
-            }
-            auto w = body.contains("workerId") && !body["workerId"].get<std::string>().empty()
-                         ? m_store.findWorker(body["workerId"].get<std::string>())
-                         : m_store.pickActiveWorker();
-            if (!w) {
-                send(makeJsonResp(http::status::service_unavailable,
-                                  {{"error", "no_worker_available"}}, cors));
-                return;
-            }
-            const std::string depId = body.value("id", "dep_" + framedag_auth::randomHex(6));
-            const auto inputDefs = extractDeploymentInputs(body);
-            const std::string streamId = inputDefs.empty() ? "" : inputDefs.front().second;
-            nlohmann::json inputsJson = nlohmann::json::array();
-            nlohmann::json sourceInputsJson = nlohmann::json::array();
-            for (const auto& [name, sid] : inputDefs) {
-                inputsJson.push_back({{"name", name}, {"streamId", sid}});
-                sourceInputsJson.push_back({{"name", name}, {"stream_id", sid}});
-            }
-            const std::string policyId = body.value("policyId", "");
-            auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
-            if (!inputDefs.empty() && dag.contains("nodes") && dag["nodes"].is_array()) {
-                for (auto& n : dag["nodes"]) {
-                    if (n.value("type", "").rfind("source.", 0) == 0) {
-                        n["type"] = "source.managed_stream";
-                        n["config"] = {{"stream_id", streamId}};
-                        if (inputDefs.size() > 1) {
-                            n["config"]["inputs"] = sourceInputsJson;
-                        }
-                        break;
-                    }
-                }
-            }
-            nlohmann::json polDoc = nlohmann::json::object();
-            if (!policyId.empty()) {
-                if (auto p = m_store.findPolicy(policyId)) polDoc = *p;
-            }
-            const auto initEval = m_policyEngine.evaluate(
-                depId, polDoc, true, nlohmann::json::object(), nowMs());
-
-            nlohmann::json doc = {
-                {"id", depId},
-                {"name", body.value("name", pipe->value("name", depId))},
-                {"pipelineId", pipeId},
-                {"workerId", w->id},
-                {"status", "stopped"},
-                {"dag", dag},
-                {"streamId", streamId},
-                {"inputs", inputsJson},
-                {"policyId", policyId},
-                {"activationState", initEval.activationState},
-                {"activationReason", initEval.reason},
-            };
-            m_store.insertDeployment(doc);
-            if (body.value("autoStart", true)) {
-                auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
-                grpc::ClientContext ctx;
-                setRpcDeadline(ctx, std::chrono::seconds(10));
-                framedag::worker::DeployRequest dreq;
-                dreq.set_deployment_id(depId);
-                dreq.set_pipeline_id(pipeId);
-                dreq.set_pipeline_json(applyModelMetadata(dag, m_store).dump());
-                for (const auto& [mid, mp] : collectModelPaths()) {
-                    (*dreq.mutable_model_paths())[mid] = mp;
-                }
-                fillDeploymentInputsProto(body, &dreq);
-                auto* ia = dreq.mutable_initial_activation();
-                ia->set_deployment_id(depId);
-                ia->set_active(initEval.active);
-                ia->set_target_fps(initEval.targetFps);
-                ia->set_alert_enabled(initEval.alertEnabled);
-                ia->set_activation_state(initEval.activationState);
-                ia->set_reason(initEval.reason);
-                ia->set_motion_config_json(initEval.motionConfig.dump());
-
-                framedag::common::StatusReply drep;
-                auto st = stub->DeployPipeline(&ctx, dreq, &drep);
-                if (st.ok() && drep.ok()) {
-                    m_store.updateDeploymentStatus(depId, "running");
-                } else {
-                    m_store.updateDeploymentStatus(depId, "error");
-                }
-            }
-            m_store.appendAuditLog(principal.subject, principal.actorType, "deployment.create",
-                                   depId, "ok");
-            send(makeJsonResp(http::status::created, *m_store.findDeployment(depId), cors));
-            return;
-        }
-        {
-            static const std::regex depRe("^/v1/deployments/([^/]+)$");
-            static const std::regex depActRe("^/v1/deployments/([^/]+)/(start|stop)$");
-            static const std::regex depPatchRe("^/v1/deployments/([^/]+)/nodes/([^/]+)$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, depRe)) {
-                if (!requireScope("deployments:read")) return;
-                auto d = m_store.findDeployment(m[1].str());
-                if (!d) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *d, cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, depRe)) {
-                if (!requireScope("deployments:write")) return;
-                auto d = m_store.findDeployment(m[1].str());
-                if (d) {
-                    auto waddr = resolveWorkerAddress(d->value("workerId", ""));
-                    if (!waddr.empty()) {
-                        auto stub = getWorkerStub(waddr);
-                        grpc::ClientContext ctx;
-                        setRpcDeadline(ctx, std::chrono::seconds(5));
-                        framedag::worker::StopDeployRequest sreq;
-                        sreq.set_deployment_id(m[1].str());
-                        framedag::common::StatusReply srep;
-                        stub->StopPipeline(&ctx, sreq, &srep);
-                    }
-                }
-                const bool ok = m_store.deleteDeployment(m[1].str());
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, depActRe)) {
-                if (!requireScope("deployments:write")) return;
-                const std::string depId = m[1].str();
-                const std::string act = m[2].str();
-                auto d = m_store.findDeployment(depId);
-                if (!d) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                auto waddr = resolveWorkerAddress(d->value("workerId", ""));
-                if (waddr.empty()) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                grpc::ClientContext ctx;
-                setRpcDeadline(ctx, act == "start" ? std::chrono::seconds(10)
-                                                   : std::chrono::seconds(5));
-                framedag::common::StatusReply rep;
-                grpc::Status st;
-                if (act == "start") {
-                    framedag::worker::DeployRequest dreq;
-                    dreq.set_deployment_id(depId);
-                    dreq.set_pipeline_id(d->value("pipelineId", ""));
-                    dreq.set_pipeline_json(applyModelMetadata((*d)["dag"], m_store).dump());
-                    for (const auto& [mid, mp] : collectModelPaths()) {
-                        (*dreq.mutable_model_paths())[mid] = mp;
-                    }
-                    fillDeploymentInputsProto(*d, &dreq);
-                    if (d->contains("activationState") || d->contains("activationReason")) {
-                        auto* ia = dreq.mutable_initial_activation();
-                        ia->set_deployment_id(depId);
-                        ia->set_active(d->value("activationState", "ACTIVE") == "ACTIVE");
-                        ia->set_alert_enabled(true);
-                        ia->set_activation_state(d->value("activationState", "ACTIVE"));
-                        ia->set_reason(d->value("activationReason", "always_active"));
-                    }
-                    st = stub->DeployPipeline(&ctx, dreq, &rep);
-                    if (st.ok() && rep.ok()) m_store.updateDeploymentStatus(depId, "running");
-                } else {
-                    framedag::worker::StopDeployRequest sreq;
-                    sreq.set_deployment_id(depId);
-                    st = stub->StopPipeline(&ctx, sreq, &rep);
-                    if (st.ok()) m_store.updateDeploymentStatus(depId, "stopped");
-                }
-                m_store.appendAuditLog(principal.subject, principal.actorType,
-                                       "deployment." + act, depId,
-                                       (st.ok() && rep.ok()) ? "ok" : "error");
-                if (!st.ok() || !rep.ok()) {
-                    send(makeJsonResp(
-                        http::status::bad_gateway,
-                        {{"error", act + "_failed"},
-                         {"detail", st.ok() ? rep.message() : st.error_message()}},
-                        cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), cors));
-                return;
-            }
-            if (req.method() == http::verb::patch && std::regex_match(path, m, depPatchRe)) {
-                if (!requireScope("deployments:write")) return;
-                const std::string depId = m[1].str();
-                const std::string nodeId = m[2].str();
-                auto d = m_store.findDeployment(depId);
-                if (!d) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                nlohmann::json patch;
-                if (!parseBody(patch)) return;
-                // Persist patched node config into deployment DAG
-                auto dag = (*d)["dag"];
-                if (dag.contains("nodes") && dag["nodes"].is_array()) {
-                    for (auto& n : dag["nodes"]) {
-                        if (n.value("id", "") == nodeId) {
-                            if (!n.contains("config") || !n["config"].is_object()) {
-                                n["config"] = nlohmann::json::object();
-                            }
-                            for (auto it = patch.begin(); it != patch.end(); ++it) {
-                                n["config"][it.key()] = it.value();
-                            }
-                        }
-                    }
-                    m_store.updateDeploymentDag(depId, dag.dump());
-                }
-                // Forward live hot-update to worker if running
-                bool liveUpdated = false;
-                std::string detail;
-                if (d->value("status", "") == "running") {
-                    auto waddr = resolveWorkerAddress(d->value("workerId", ""));
-                    if (!waddr.empty()) {
-                        auto stub = getWorkerStub(waddr);
-                        grpc::ClientContext ctx;
-                        setRpcDeadline(ctx, std::chrono::seconds(5));
-                        framedag::worker::UpdateNodeConfigRequest ureq;
-                        ureq.set_deployment_id(depId);
-                        ureq.set_node_id(nodeId);
-                        ureq.set_patch_json(patch.dump());
-                        framedag::common::StatusReply urep;
-                        auto st = stub->UpdateNodeConfig(&ctx, ureq, &urep);
-                        liveUpdated = st.ok() && urep.ok();
-                        detail = st.ok() ? urep.message() : st.error_message();
-                    }
-                }
-                m_store.appendAuditLog(principal.subject, principal.actorType,
-                                       "deployment.node_patch", depId + "/" + nodeId, "ok");
-                send(makeJsonResp(http::status::ok,
-                                  {{"ok", true},
-                                   {"liveUpdated", liveUpdated},
-                                   {"detail", detail},
-                                   {"deployment", *m_store.findDeployment(depId)}},
-                                  cors));
-                return;
-            }
-        }
-
-        // Events (unified Event v1 query, analytics, export, artifacts & subscriptions)
-        if (req.method() == http::verb::get && path == "/v1/events") {
-            if (!requireScope("events:read")) return;
-            framedag_cp::EventQuery q;
-            q.deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
-            q.pipelineId = query.count("pipelineId") ? query["pipelineId"] : "";
-            q.kind = query.count("kind") ? query["kind"] : "";
-            q.eventType = query.count("eventType") ? query["eventType"]
-                                                   : (query.count("event_type") ? query["event_type"] : "");
-            q.category = query.count("category") ? query["category"] : "";
-            q.severity = query.count("severity") ? query["severity"] : "";
-            q.sourceRuntime = query.count("sourceRuntime") ? query["sourceRuntime"]
-                                                           : (query.count("source_runtime") ? query["source_runtime"] : "");
-            q.sourceBackend = query.count("sourceBackend") ? query["sourceBackend"]
-                                                           : (query.count("source_backend") ? query["source_backend"] : "");
-            q.operatorType = query.count("operatorType") ? query["operatorType"]
-                                                         : (query.count("operator_type") ? query["operator_type"] : "");
-            q.nodeId = query.count("nodeId") ? query["nodeId"] : (query.count("node_id") ? query["node_id"] : "");
-            q.streamId = query.count("streamId") ? query["streamId"] : (query.count("stream_id") ? query["stream_id"] : "");
-            q.label = query.count("label") ? query["label"] : "";
-            q.groupKey = query.count("groupKey") ? query["groupKey"] : (query.count("group_key") ? query["group_key"] : "");
-            q.search = query.count("search") ? query["search"] : (query.count("q") ? query["q"] : "");
-            q.order = query.count("order") ? query["order"] : "desc";
-            int64_t limitVal = 100, offsetVal = 0, fromMsVal = 0, toMsVal = 0;
-            if (!queryInt("limit", 100, 1, 5000, limitVal) ||
-                !queryInt("offset", 0, 0, 100000000, offsetVal) ||
-                !queryInt("fromMs", 0, 0, std::numeric_limits<int64_t>::max(), fromMsVal) ||
-                !queryInt("toMs", 0, 0, std::numeric_limits<int64_t>::max(), toMsVal)) {
-                return;
-            }
-            double minConf = -1.0;
-            double maxConf = -1.0;
-            if (!queryDouble("minConfidence", -1.0, minConf) ||
-                !queryDouble("maxConfidence", -1.0, maxConf)) {
-                return;
-            }
-            q.limit = static_cast<int>(limitVal);
-            q.offset = static_cast<int>(offsetVal);
-            q.minConfidence = minConf;
-            q.maxConfidence = maxConf;
-            q.fromMs = fromMsVal;
-            q.toMs = toMsVal;
-            int total = 0;
-            auto events = m_store.listEvents(q, &total);
-            send(makeJsonResp(http::status::ok,
-                              {{"events", events},
-                               {"total", total},
-                               {"count", events.size()},
-                               {"limit", q.limit},
-                               {"offset", q.offset}},
-                              cors));
-            return;
-        }
-        if (req.method() == http::verb::get && path == "/v1/events/stats") {
-            if (!requireScope("events:read")) return;
-            framedag_cp::EventQuery q;
-            q.deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
-            q.pipelineId = query.count("pipelineId") ? query["pipelineId"] : "";
-            q.kind = query.count("kind") ? query["kind"] : "";
-            q.eventType = query.count("eventType") ? query["eventType"] : "";
-            q.category = query.count("category") ? query["category"] : "";
-            q.severity = query.count("severity") ? query["severity"] : "";
-            q.sourceRuntime = query.count("sourceRuntime") ? query["sourceRuntime"] : "";
-            q.sourceBackend = query.count("sourceBackend") ? query["sourceBackend"] : "";
-            q.operatorType = query.count("operatorType") ? query["operatorType"] : "";
-            q.nodeId = query.count("nodeId") ? query["nodeId"] : "";
-            q.streamId = query.count("streamId") ? query["streamId"] : "";
-            q.label = query.count("label") ? query["label"] : "";
-            q.search = query.count("search") ? query["search"] : "";
-            int64_t bucketMs = 60000;
-            if (!queryInt("bucketMs", 60000, 1000, 86400000, bucketMs)) return;
-            auto stats = m_store.queryEventStats(q, bucketMs);
-            send(makeJsonResp(http::status::ok, stats, cors));
-            return;
-        }
-        if (req.method() == http::verb::get && path == "/v1/events/export") {
-            if (!requireScope("events:read")) return;
-            framedag_cp::EventQuery q;
-            q.deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
-            q.eventType = query.count("eventType") ? query["eventType"] : "";
-            q.kind = query.count("kind") ? query["kind"] : "";
-            q.severity = query.count("severity") ? query["severity"] : "";
-            q.search = query.count("search") ? query["search"] : "";
-            int64_t fromMsVal = 0, toMsVal = 0, limitVal = 1000;
-            if (!queryInt("fromMs", 0, 0, std::numeric_limits<int64_t>::max(), fromMsVal) ||
-                !queryInt("toMs", 0, 0, std::numeric_limits<int64_t>::max(), toMsVal) ||
-                !queryInt("limit", 1000, 1, 5000, limitVal)) {
-                return;
-            }
-            q.fromMs = fromMsVal;
-            q.toMs = toMsVal;
-            q.limit = static_cast<int>(limitVal);
-            const std::string fmt = query.count("format") ? query["format"] : "jsonl";
-            if (fmt == "json") {
-                int total = 0;
-                auto events = m_store.listEvents(q, &total);
-                send(makeJsonResp(http::status::ok,
-                                  {{"events", events}, {"total", total}, {"format", "json"}}, cors));
-                return;
-            }
-            auto events = m_store.listEvents(q, nullptr);
-            std::ostringstream oss;
-            for (const auto& ev : events) oss << ev.dump() << "\n";
-            send(makeBinaryResp(http::status::ok, "application/x-ndjson", oss.str(), "", cors));
-            return;
-        }
-        // Event webhook subscriptions CRUD + delivery history
-        if (req.method() == http::verb::get && path == "/v1/events/subscriptions") {
-            if (!requireScope("events:read")) return;
-            send(makeJsonResp(http::status::ok,
-                              {{"subscriptions", m_store.listEventSubscriptions(false)}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/events/subscriptions") {
-            if (!requireScope("events:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string url = body.value("url", "");
-            if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
-                send(makeJsonResp(http::status::bad_request,
-                                  {{"error", "invalid_url"},
-                                   {"detail", "url must start with http:// or https://"}},
-                                  cors));
-                return;
-            }
-            const std::string id = body.value("id", "sub_" + framedag_auth::randomHex(6));
-            body["id"] = id;
-            if (!m_store.insertEventSubscription(body)) {
-                send(makeJsonResp(http::status::internal_server_error,
-                                  {{"error", "insert_failed"}}, cors));
-                return;
-            }
-            m_store.appendAuditLog(principal.subject, principal.actorType,
-                                   "event.subscription_create", id, "ok");
-            send(makeJsonResp(http::status::created,
-                              *m_store.findEventSubscription(id, false), cors));
-            return;
-        }
-        if (req.method() == http::verb::get && path == "/v1/events/deliveries") {
-            if (!requireScope("events:read")) return;
-            const std::string evId = query.count("eventId") ? query["eventId"] : "";
-            const std::string epId = query.count("endpointId") ? query["endpointId"] : "";
-            int64_t limit = 100;
-            if (!queryInt("limit", 100, 1, 1000, limit)) return;
-            send(makeJsonResp(http::status::ok,
-                              {{"deliveries",
-                                m_store.listEventDeliveries(evId, epId, static_cast<int>(limit))}},
-                              cors));
-            return;
-        }
-        {
-            static const std::regex subItemRe("^/v1/events/subscriptions/([^/]+)$");
-            static const std::regex subDeliveriesRe("^/v1/events/subscriptions/([^/]+)/deliveries$");
-            static const std::regex subTestRe("^/v1/events/subscriptions/([^/]+)/test$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, subItemRe)) {
-                if (!requireScope("events:read")) return;
-                auto sub = m_store.findEventSubscription(m[1].str(), false);
-                if (!sub) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *sub, cors));
-                return;
-            }
-            if ((req.method() == http::verb::put || req.method() == http::verb::patch) &&
-                std::regex_match(path, m, subItemRe)) {
-                if (!requireScope("events:write")) return;
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                if (body.contains("url") && body["url"].is_string()) {
-                    const std::string url = body["url"].get<std::string>();
-                    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
-                        send(makeJsonResp(http::status::bad_request, {{"error", "invalid_url"}},
-                                          cors));
-                        return;
-                    }
-                }
-                if (!m_store.updateEventSubscription(m[1].str(), body)) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                m_store.appendAuditLog(principal.subject, principal.actorType,
-                                       "event.subscription_update", m[1].str(), "ok");
-                send(makeJsonResp(http::status::ok,
-                                  *m_store.findEventSubscription(m[1].str(), false), cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, subItemRe)) {
-                if (!requireScope("events:write")) return;
-                const bool ok = m_store.deleteEventSubscription(m[1].str());
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
-                                  {{"ok", ok}}, cors));
-                return;
-            }
-            if (req.method() == http::verb::get && std::regex_match(path, m, subDeliveriesRe)) {
-                if (!requireScope("events:read")) return;
-                int64_t limit = 100;
-                if (!queryInt("limit", 100, 1, 1000, limit)) return;
-                send(makeJsonResp(http::status::ok,
-                                  {{"deliveries", m_store.listEventDeliveries(
-                                                       "", m[1].str(), static_cast<int>(limit))}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, subTestRe)) {
-                if (!requireScope("events:write")) return;
-                auto sub = m_store.findEventSubscription(m[1].str(), true);
-                if (!sub) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                const std::string testEvId = "ev_test_" + framedag_auth::randomHex(4);
-                nlohmann::json testEvent = {
-                    {"id", testEvId},
-                    {"schemaVersion", "1.0"},
-                    {"eventType", "system.webhook_test"},
-                    {"category", "system"},
-                    {"kind", "system.webhook_test"},
-                    {"severity", "info"},
-                    {"label", "webhook_test"},
-                    {"subject", "webhook_test"},
-                    {"confidence", 1.0},
-                    {"deploymentId", ""},
-                    {"pipelineId", ""},
-                    {"workerId", ""},
-                    {"timestampMs", nowMs()},
-                    {"notify", true},
-                    {"hasSnapshot", false},
-                    {"artifacts", nlohmann::json::array()},
-                    {"tags", nlohmann::json::array({"test"})},
-                    {"payload", {{"message", "FrameDAG webhook test"}}},
-                    {"source", {{"runtime", "system"}, {"operatorType", "event_subscription_test"}}},
-                };
-                const std::string deliveryId = "dl_" + framedag_auth::randomHex(8);
-                const nlohmann::json payload =
-                    framedag_cp::buildWebhookPayload(testEvent, deliveryId, 1, nowMs());
-                auto res = framedag_cp::postEventWebhook(
-                    sub->value("url", ""), payload.dump(), sub->value("secret", ""),
-                    sub->value("headers", nlohmann::json::object()),
-                    sub->value("timeoutMs", 3000), testEvId, "system.webhook_test", deliveryId);
-                m_store.insertEventDelivery({
-                    {"id", deliveryId},
-                    {"eventId", testEvId},
-                    {"endpointId", sub->value("id", "")},
-                    {"eventType", "system.webhook_test"},
-                    {"status", res.ok ? "delivered" : "failed"},
-                    {"attempts", 1},
-                    {"httpStatus", res.httpStatus},
-                    {"responseBody", res.responseBody},
-                    {"error", res.error},
-                    {"createdAtMs", nowMs()},
-                    {"deliveredAtMs", res.ok ? nowMs() : 0},
-                });
-                send(makeJsonResp(res.ok ? http::status::ok : http::status::bad_gateway,
-                                  {{"ok", res.ok},
-                                   {"httpStatus", res.httpStatus},
-                                   {"responseBody", res.responseBody},
-                                   {"error", res.error}},
-                                  cors));
-                return;
-            }
-        }
-        {
-            static const std::regex evItemRe("^/v1/events/([^/]+)$");
-            static const std::regex evSnapRe("^/v1/events/([^/]+)/snapshot$");
-            static const std::regex evFbRe("^/v1/events/([^/]+)/feedback$");
-            static const std::regex evArtifactRe("^/v1/events/([^/]+)/artifacts/([^/]+)$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, evItemRe)) {
-                if (!requireScope("events:read")) return;
-                auto ev = m_store.findEvent(m[1].str());
-                if (!ev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, cors));
-                    return;
-                }
-                auto out = *ev;
-                out.erase("snapshotPath");
-                send(makeJsonResp(http::status::ok, out, cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, evItemRe)) {
-                if (!requireScope("events:write")) return;
-                auto ev = m_store.findEvent(m[1].str());
-                if (!ev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, cors));
-                    return;
-                }
-                const std::string sp = ev->value("snapshotPath", "");
-                const bool ok = m_store.deleteEvent(m[1].str());
-                if (ok && !sp.empty()) {
-                    std::error_code dec;
-                    std::filesystem::remove(sp, dec);
-                }
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
-                                  {{"ok", ok}}, cors));
-                return;
-            }
-            if (req.method() == http::verb::get && std::regex_match(path, m, evSnapRe)) {
-                if (!requireScope("events:read")) return;
-                auto ev = m_store.findEvent(m[1].str());
-                if (!ev || ev->value("snapshotPath", "").empty()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "snapshot_not_found"}},
-                                      cors));
-                    return;
-                }
-                auto bytes = readFileBytes(ev->value("snapshotPath", ""));
-                if (bytes.empty()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "snapshot_missing"}},
-                                      cors));
-                    return;
-                }
-                send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", cors));
-                return;
-            }
-            if (req.method() == http::verb::get && std::regex_match(path, m, evArtifactRe)) {
-                if (!requireScope("events:read")) return;
-                auto ev = m_store.findEvent(m[1].str());
-                if (!ev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, cors));
-                    return;
-                }
-                const std::string kind = m[2].str();
-                std::string path;
-                std::string mime = "application/octet-stream";
-                for (const auto& a : (*ev)["artifacts"]) {
-                    if (a.is_object() && a.value("kind", "") == kind) {
-                        path = a.value("path", "");
-                        if (!a.value("mimeType", "").empty()) mime = a.value("mimeType", "");
-                        break;
-                    }
-                }
-                if (path.empty()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "artifact_not_found"}},
-                                      cors));
-                    return;
-                }
-                std::error_code pe;
-                auto canon = std::filesystem::weakly_canonical(path, pe);
-                auto rootAllows = [](const std::string& p, const std::string& root) {
-                    if (root.empty()) return false;
-                    if (p == root) return true;
-                    std::string prefix = root;
-                    if (prefix.back() != '/') prefix.push_back('/');
-                    return p.rfind(prefix, 0) == 0;
-                };
-                const std::string cp = pe ? path : canon.string();
-                bool allowed = false;
-                auto dataRoot = std::filesystem::weakly_canonical(m_cfg.dataDir, pe);
-                if (!pe && rootAllows(cp, dataRoot.string())) allowed = true;
-                if (!allowed && cp.rfind("/tmp/framedag_", 0) == 0) allowed = true;
-                if (const char* envRoots = std::getenv("FRAMEDAG_ARTIFACT_ROOTS");
-                    !allowed && envRoots && *envRoots) {
-                    std::string roots = envRoots;
-                    size_t pos = 0;
-                    while (pos <= roots.size()) {
-                        size_t sep = roots.find(':', pos);
-                        std::string r = roots.substr(
-                            pos, sep == std::string::npos ? std::string::npos : sep - pos);
-                        if (!r.empty()) {
-                            std::error_code re;
-                            auto rc = std::filesystem::weakly_canonical(r, re);
-                            if (!re && rootAllows(cp, rc.string())) {
-                                allowed = true;
-                                break;
-                            }
-                        }
-                        if (sep == std::string::npos) break;
-                        pos = sep + 1;
-                    }
-                }
-                if (!allowed) {
-                    send(makeJsonResp(http::status::forbidden,
-                                      {{"error", "artifact_outside_allowed_roots"}}, cors));
-                    return;
-                }
-                auto bytes = readFileBytes(cp);
-                if (bytes.empty()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "artifact_missing"}},
-                                      cors));
-                    return;
-                }
-                send(makeBinaryResp(http::status::ok, mime, std::move(bytes), "", cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, evFbRe)) {
-                if (!requireScope("events:write")) return;
-                auto ev = m_store.findEvent(m[1].str());
-                if (!ev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}},
-                                      cors));
-                    return;
-                }
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string fb = body.value("feedback", "confirm");
-                const bool addHard = (fb == "add_hard_example" || body.value("addHardExample", false));
-                m_store.updateEventFeedback(m[1].str(), fb, addHard);
-                if (addHard && !ev->value("snapshotPath", "").empty()) {
-                    const std::string hxId = "hx_" + framedag_auth::randomHex(6);
-                    const std::string dstPath =
-                        (std::filesystem::path(m_cfg.dataDir) / "hard_examples" / (hxId + ".jpg"))
-                            .string();
-                    std::error_code ec;
-                    std::filesystem::copy_file(ev->value("snapshotPath", ""), dstPath,
-                                               std::filesystem::copy_options::overwrite_existing,
-                                               ec);
-                    m_store.insertHardExample({
-                        {"id", hxId},
-                        {"eventId", m[1].str()},
-                        {"pipelineId", ev->value("pipelineId", "")},
-                        {"deploymentId", ev->value("deploymentId", "")},
-                        {"label", ev->value("label", "unknown")},
-                        {"confidence", ev->value("confidence", 0.0)},
-                        {"imagePath", dstPath},
-                        {"imageWidth", ev->value("imageWidth", 0)},
-                        {"imageHeight", ev->value("imageHeight", 0)},
-                        {"annotations", ev->value("payload", nlohmann::json::object())},
-                        {"status", "curated"},
-                        {"timestampMs", nowMs()},
-                    });
-                }
-                send(makeJsonResp(http::status::ok, *m_store.findEvent(m[1].str()), cors));
-                return;
-            }
-        }
-
-        // Hard examples & dataset export
-        if (req.method() == http::verb::get && path == "/v1/hard-examples") {
-            if (!requireScope("events:read")) return;
-            const std::string st = query.count("status") ? query["status"] : "";
-            int64_t limit = 200;
-            if (!queryInt("limit", 200, 1, 1000, limit)) return;
-            send(makeJsonResp(http::status::ok,
-                              {{"items", m_store.listHardExamples(st, static_cast<int>(limit))}},
-                              cors));
-            return;
-        }
-        {
-            static const std::regex hxImgRe("^/v1/hard-examples/([^/]+)/image$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, hxImgRe)) {
-                if (!requireScope("events:read")) return;
-                auto hx = m_store.findHardExample(m[1].str());
-                if (!hx) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                auto bytes = readFileBytes(hx->value("imagePath", ""));
-                if (bytes.empty()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "image_missing"}}, cors));
-                    return;
-                }
-                send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", cors));
-                return;
-            }
-        }
-        if (req.method() == http::verb::post && path == "/v1/hard-examples/export") {
-            if (!requireScope("datasets:export")) return;
-            const std::string fmt = query.count("format") ? query["format"] : "yolo";
-            auto items = m_store.listHardExamples("", 500);
-            framedag_core::ZipWriter zip;
-
-            if (fmt == "coco") {
-                nlohmann::json images = nlohmann::json::array();
-                nlohmann::json annotations = nlohmann::json::array();
-                std::unordered_map<std::string, int> catMap;
-                nlohmann::json categories = nlohmann::json::array();
-                int imgId = 1;
-                int annId = 1;
-                for (const auto& item : items) {
-                    auto full = m_store.findHardExample(item.value("id", ""));
-                    if (!full) continue;
-                    const std::string imgBytes = readFileBytes(full->value("imagePath", ""));
-                    if (imgBytes.empty()) continue;
-                    const std::string fname = item.value("id", "") + ".jpg";
-                    zip.addFile("images/" + fname,
-                                reinterpret_cast<const uint8_t*>(imgBytes.data()), imgBytes.size());
-                    const int w = full->value("imageWidth", 640);
-                    const int h = full->value("imageHeight", 360);
-                    images.push_back(
-                        {{"id", imgId}, {"file_name", fname}, {"width", w}, {"height", h}});
-                    auto anns = framedag_core::FramePacket::toCocoAnnotations(
-                        imgId, (*full)["annotations"], w, h, annId);
-                    for (auto& a : anns) {
-                        const std::string lbl = full->value("label", "object");
-                        if (!catMap.count(lbl)) {
-                            int cid = static_cast<int>(catMap.size()) + 1;
-                            catMap[lbl] = cid;
-                            categories.push_back({{"id", cid}, {"name", lbl}});
-                        }
-                        a["category_id"] = catMap[lbl];
-                        annotations.push_back(std::move(a));
-                    }
-                    ++imgId;
-                }
-                if (categories.empty()) {
-                    categories.push_back({{"id", 1}, {"name", "object"}});
-                }
-                nlohmann::json coco = {
-                    {"images", images},
-                    {"annotations", annotations},
-                    {"categories", categories},
-                };
-                zip.addText("annotations/instances.json", coco.dump(2));
-            } else {
-                std::vector<std::string> classes;
-                std::unordered_map<std::string, int> clsIdx;
-                for (const auto& item : items) {
-                    auto full = m_store.findHardExample(item.value("id", ""));
-                    if (!full) continue;
-                    const std::string imgBytes = readFileBytes(full->value("imagePath", ""));
-                    if (imgBytes.empty()) continue;
-                    const std::string id = item.value("id", "");
-                    const std::string lbl = full->value("label", "object");
-                    if (!clsIdx.count(lbl)) {
-                        clsIdx[lbl] = static_cast<int>(classes.size());
-                        classes.push_back(lbl);
-                    }
-                    zip.addFile("images/train/" + id + ".jpg",
-                                reinterpret_cast<const uint8_t*>(imgBytes.data()), imgBytes.size());
-                    const std::string txt = framedag_core::FramePacket::toYoloTxt(
-                        (*full)["annotations"], full->value("imageWidth", 640),
-                        full->value("imageHeight", 360));
-                    zip.addText("labels/train/" + id + ".txt", txt);
-                }
-                std::ostringstream yaml;
-                yaml << "path: .\ntrain: images/train\nval: images/train\nnames:\n";
-                for (size_t i = 0; i < classes.size(); ++i) {
-                    yaml << "  " << i << ": " << classes[i] << "\n";
-                }
-                zip.addText("data.yaml", yaml.str());
-            }
-
-            auto zipBytes = zip.finalize();
-            m_store.appendAuditLog(principal.subject, principal.actorType, "dataset.export", fmt,
-                                   "ok", std::to_string(items.size()) + " items");
-            std::string body(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size());
-            send(makeBinaryResp(http::status::ok, "application/zip", std::move(body),
-                                "attachment; filename=\"framedag_" + fmt + ".zip\"", cors));
-            return;
-        }
-
-        // Streams Management
-        if (req.method() == http::verb::get && path == "/v1/streams") {
-            if (!requireScope("streams:read")) return;
-            send(makeJsonResp(http::status::ok, {{"streams", m_store.listStreams(false)}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/streams/ingest-hook") {
-            if (!requireScope("streams:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string action = body.value("action", "publish");
-            const std::string sid = body.value("streamId", body.value("stream_id", ""));
-            if (sid.empty()) {
-                send(makeJsonResp(http::status::bad_request, {{"error", "missing_stream_id"}}, cors));
-                return;
-            }
-            if (action == "publish" || action == "online") {
-                if (!m_store.findStream(sid, false)) {
-                    m_store.insertStream({
-                        {"id", sid},
-                        {"name", body.value("name", sid)},
-                        {"protocol", body.value("protocol", "rtsp")},
-                        {"uri", body.value("uri", "")},
-                        {"ingestMode", "push"},
-                        {"lifecycleMode", body.value("lifecycleMode", "always_on")},
-                        {"tags", body.value("tags", nlohmann::json::array({"push"}))},
-                    });
-                }
-                m_store.updateStreamStatus(sid, "online", body.value("fps", 0.0),
-                                           body.value<int64_t>("bitrateKbps", 0),
-                                           body.value("width", 0), body.value("height", 0),
-                                           body.value("codec", ""), "", nowMs());
-            } else {
-                m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", "push_disconnected", 0);
-            }
-            send(makeJsonResp(http::status::ok, {{"ok", true}, {"streamId", sid}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/streams") {
-            if (!requireScope("streams:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(6));
-            body["id"] = sid;
-            if (!m_store.insertStream(body)) {
-                send(makeJsonResp(http::status::conflict, {{"error", "stream_exists"}}, cors));
-                return;
-            }
-            m_store.appendAuditLog(principal.subject, principal.actorType, "stream.create", sid,
-                                   "ok", body.value("protocol", "rtsp"));
-            send(makeJsonResp(http::status::created, *m_store.findStream(sid, false), cors));
-            return;
-        }
-        {
-            static const std::regex strRe("^/v1/streams/([^/]+)$");
-            static const std::regex strProbeRe("^/v1/streams/([^/]+)/probe$");
-            static const std::regex strActRe("^/v1/streams/([^/]+)/(start|stop)$");
-            static const std::regex strSnapRe("^/v1/streams/([^/]+)/snapshot$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, strRe)) {
-                if (!requireScope("streams:read")) return;
-                auto s = m_store.findStream(m[1].str(), false);
-                if (!s) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *s, cors));
-                return;
-            }
-            if (req.method() == http::verb::put && std::regex_match(path, m, strRe)) {
-                if (!requireScope("streams:write")) return;
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                if (!m_store.updateStream(m[1].str(), body)) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                m_store.appendAuditLog(principal.subject, principal.actorType, "stream.update",
-                                       m[1].str(), "ok");
-                send(makeJsonResp(http::status::ok, *m_store.findStream(m[1].str(), false), cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, strRe)) {
-                if (!requireScope("streams:write")) return;
-                const std::string sid = m[1].str();
-                auto s = m_store.findStream(sid, false);
-                if (s) {
-                    auto waddr = resolveWorkerAddress(s->value("workerId", ""));
-                    if (!waddr.empty()) {
-                        auto stub = getWorkerStub(waddr);
-                        grpc::ClientContext ctx;
-                        setRpcDeadline(ctx, std::chrono::seconds(5));
-                        framedag::worker::StreamIdRequest sr;
-                        sr.set_stream_id(sid);
-                        framedag::common::StatusReply rep;
-                        stub->StopStream(&ctx, sr, &rep);
-                    }
-                }
-                const bool ok = m_store.deleteStream(sid);
-                m_store.appendAuditLog(principal.subject, principal.actorType, "stream.delete", sid,
-                                       ok ? "ok" : "not_found");
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, strProbeRe)) {
-                if (!requireScope("streams:write")) return;
-                const std::string sid = m[1].str();
-                auto s = m_store.findStream(sid, true);
-                if (!s) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                auto waddr = resolveWorkerAddress(s->value("workerId", ""));
-                if (waddr.empty()) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                grpc::ClientContext ctx;
-                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
-                framedag::worker::ProbeStreamRequest preq;
-                preq.set_stream_id(sid);
-                preq.set_protocol(s->value("protocol", "test_pattern"));
-                preq.set_uri(s->value("uri", ""));
-                preq.set_auth_json(s->value("auth", nlohmann::json::object()).dump());
-                preq.set_extra_json(s->value("extra", nlohmann::json::object()).dump());
-                preq.set_timeout_ms(8000);
-                framedag::worker::ProbeStreamReply prep;
-                auto st = stub->ProbeStream(&ctx, preq, &prep);
-                if (!st.ok() || !prep.ok()) {
-                    const std::string emsg = st.ok() ? prep.error() : st.error_message();
-                    m_store.updateStreamStatus(sid, "error", 0, 0, 0, 0, "", emsg, 0);
-                    send(makeJsonResp(http::status::bad_gateway,
-                                      {{"ok", false}, {"error", "probe_failed"}, {"detail", emsg}},
-                                      cors));
-                    return;
-                }
-                const auto& info = prep.info();
-                if (!info.first_frame_jpeg().empty()) {
-                    const auto snapPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" /
-                                           ("stream_" + sid + ".jpg"))
-                                              .string();
-                    writeFileBytes(snapPath, info.first_frame_jpeg().data(),
-                                   info.first_frame_jpeg().size());
-                }
-                nlohmann::json pinfo = {
-                    {"codec", info.codec()},
-                    {"width", info.width()},
-                    {"height", info.height()},
-                    {"fps", info.fps()},
-                    {"bitrateKbps", info.bitrate_kbps()},
-                    {"probedAtMs", nowMs()},
-                };
-                m_store.updateStreamProbeInfo(sid, pinfo);
-                send(makeJsonResp(
-                    http::status::ok,
-                    {{"ok", true},
-                     {"info", pinfo},
-                     {"firstFrameJpegBase64", framedag_auth::base64Encode(info.first_frame_jpeg())},
-                     {"stream", *m_store.findStream(sid, false)}},
-                    cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, strActRe)) {
-                if (!requireScope("streams:write")) return;
-                const std::string sid = m[1].str();
-                const std::string act = m[2].str();
-                auto s = m_store.findStream(sid, true);
-                if (!s) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                std::string aerr;
-                const bool ok = (act == "start") ? startStreamInternal(*s, aerr)
-                                                 : stopStreamInternal(sid, aerr);
-                if (!ok) {
-                    send(makeJsonResp(http::status::bad_gateway,
-                                      {{"error", act + "_failed"}, {"detail", aerr}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *m_store.findStream(sid, false), cors));
-                return;
-            }
-            if (req.method() == http::verb::get && std::regex_match(path, m, strSnapRe)) {
-                if (!requireScope("streams:read")) return;
-                const auto snapPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" /
-                                       ("stream_" + m[1].str() + ".jpg"))
-                                          .string();
-                auto bytes = readFileBytes(snapPath);
-                if (bytes.empty()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "snapshot_not_found"}},
-                                      cors));
-                    return;
-                }
-                send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", cors));
-                return;
-            }
-        }
-
-        // Activation Policies
-        if (req.method() == http::verb::get && path == "/v1/policies") {
-            if (!requireScope("policies:read")) return;
-            send(makeJsonResp(http::status::ok, {{"policies", m_store.listPolicies()}}, cors));
-            return;
-        }
-        if (req.method() == http::verb::post && path == "/v1/policies") {
-            if (!requireScope("policies:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string pid = body.value("id", "pol_" + framedag_auth::randomHex(6));
-            body["id"] = pid;
-            if (!m_store.insertPolicy(body)) {
-                send(makeJsonResp(http::status::conflict, {{"error", "policy_exists"}}, cors));
-                return;
-            }
-            m_store.appendAuditLog(principal.subject, principal.actorType, "policy.create", pid,
-                                   "ok");
-            send(makeJsonResp(http::status::created, *m_store.findPolicy(pid), cors));
-            return;
-        }
-        {
-            static const std::regex polRe("^/v1/policies/([^/]+)$");
-            static const std::regex polSimRe("^/v1/policies/([^/]+)/simulate$");
-            std::smatch m;
-            if (req.method() == http::verb::get && std::regex_match(path, m, polRe)) {
-                if (!requireScope("policies:read")) return;
-                auto p = m_store.findPolicy(m[1].str());
-                if (!p) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, *p, cors));
-                return;
-            }
-            if (req.method() == http::verb::put && std::regex_match(path, m, polRe)) {
-                if (!requireScope("policies:write")) return;
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                if (!m_store.updatePolicy(m[1].str(), body)) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                // Re-evaluate all running deployments bound to this policy
-                for (const auto& d : m_store.listDeployments()) {
-                    if (d.value("status", "") == "running" && d.value("policyId", "") == m[1].str()) {
-                        reconcileDeployment(d, true);
-                    }
-                }
-                m_store.appendAuditLog(principal.subject, principal.actorType, "policy.update",
-                                       m[1].str(), "ok");
-                send(makeJsonResp(http::status::ok, *m_store.findPolicy(m[1].str()), cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, polRe)) {
-                if (!requireScope("policies:write")) return;
-                const bool ok = m_store.deletePolicy(m[1].str());
-                send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, polSimRe)) {
-                if (!requireScope("policies:read")) return;
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                nlohmann::json pol;
-                if (body.contains("policy") && body["policy"].is_object()) {
-                    pol = body["policy"];
-                } else {
-                    auto found = m_store.findPolicy(m[1].str());
-                    if (!found) {
-                        send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                        return;
-                    }
-                    pol = *found;
-                }
-                const int64_t ts = body.value<int64_t>("epochMs", nowMs());
-                std::vector<std::string> evTypes;
-                if (body.contains("events") && body["events"].is_array()) {
-                    for (const auto& e : body["events"]) {
-                        if (e.is_string()) evTypes.push_back(e.get<std::string>());
-                    }
-                }
-                const bool simMotion = body.value("motion", false);
-                auto res = PolicyEngine::simulate(pol, ts, evTypes, simMotion);
-                send(makeJsonResp(http::status::ok,
-                                  {{"activationState", res.activationState},
-                                   {"active", res.active},
-                                   {"targetFps", res.targetFps},
-                                   {"alertEnabled", res.alertEnabled},
-                                   {"reason", res.reason},
-                                   {"matchedRules", res.matchedRules}},
-                                  cors));
-                return;
-            }
-        }
-
-        // Deployment policy binding & manual override
-        {
-            static const std::regex depPolRe("^/v1/deployments/([^/]+)/policy$");
-            static const std::regex depOvRe("^/v1/deployments/([^/]+)/override$");
-            std::smatch m;
-            if (req.method() == http::verb::patch && std::regex_match(path, m, depPolRe)) {
-                if (!requireScope("policies:write")) return;
-                const std::string depId = m[1].str();
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                if (!m_store.updateDeploymentPolicy(depId, body.value("policyId", ""),
-                                                    body.value("streamId", ""))) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
-                send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, depOvRe)) {
-                if (!requireScope("policies:write")) return;
-                const std::string depId = m[1].str();
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string mode = body.value("mode", "clear"); // force_on | suppress | clear
-                const int durSec = body.value("durationSec", 1800);
-                nlohmann::json ov = nlohmann::json::object();
-                if (mode != "clear") {
-                    ov = {
-                        {"mode", mode},
-                        {"expires_at_ms", durSec > 0 ? nowMs() + static_cast<int64_t>(durSec) * 1000 : 0},
-                        {"actor", principal.subject},
-                    };
-                }
-                if (!m_store.updateDeploymentOverride(depId, ov)) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
-                m_store.appendAuditLog(principal.subject, principal.actorType,
-                                       "deployment.override", depId, "ok", mode);
-                send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), cors));
-                return;
-            }
-        }
-
-        // External Trigger API & History
-        if (req.method() == http::verb::post && path == "/v1/triggers/fire") {
-            if (!requireScope("triggers:fire")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            ExternalTriggerEvent ev;
-            ev.eventType = body.value("eventType", body.value("event_type", "manual.trigger"));
-            ev.source = body.value("source", "api");
-            ev.streamId = body.value("streamId", body.value("stream_id", ""));
-            ev.deploymentId = body.value("deploymentId", body.value("deployment_id", ""));
-            ev.payload = body.value("payload", nlohmann::json::object());
-            ev.timestampMs = nowMs();
-
-            auto deps = m_store.listDeployments();
-            nlohmann::json polMap = nlohmann::json::object();
-            for (const auto& p : m_store.listPolicies()) polMap[p.value("id", "")] = p;
-            auto matched = m_policyEngine.fireExternalTrigger(ev, deps, polMap, ev.timestampMs);
-            for (const auto& depId : matched) {
-                if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
-            }
-            const std::string trgId = "trg_" + framedag_auth::randomHex(6);
-            m_store.insertTriggerLog({
-                {"id", trgId},
-                {"eventType", ev.eventType},
-                {"source", ev.source},
-                {"streamId", ev.streamId},
-                {"deploymentId", ev.deploymentId},
-                {"payload", ev.payload},
-                {"matchedDeployments", matched},
-                {"timestampMs", ev.timestampMs},
-            });
-            send(makeJsonResp(http::status::ok,
-                              {{"ok", true},
-                               {"id", trgId},
-                               {"eventType", ev.eventType},
-                               {"matchedDeployments", matched}},
-                              cors));
-            return;
-        }
-        if (req.method() == http::verb::get && path == "/v1/triggers/history") {
-            if (!requireScope("policies:read")) return;
-            int64_t limit = 100;
-            if (!queryInt("limit", 100, 1, 1000, limit)) return;
-            send(makeJsonResp(http::status::ok,
-                              {{"triggers", m_store.listTriggerLogs(static_cast<int>(limit))}},
-                              cors));
-            return;
-        }
-
-        // Device Management APIs
-        if (req.method() == http::verb::get && path == "/v1/devices/gb28181/info") {
-            if (!requireScope("devices:read")) return;
-            nlohmann::json regArr = nlohmann::json::array();
-            if (m_gbServer) {
-                for (const auto& s : m_gbServer->listRegisteredDevices()) {
-                    auto existing = m_store.findDeviceByFingerprint("", "", s.gbDeviceId, false);
-                    nlohmann::json chs = nlohmann::json::array();
-                    for (const auto& c : s.channels) {
-                        chs.push_back({
-                            {"deviceId", c.deviceId},
-                            {"name", c.name},
-                            {"status", c.status},
-                            {"ptzSupported", c.ptzSupported},
-                        });
-                    }
-                    regArr.push_back({
-                        {"gbDeviceId", s.gbDeviceId},
-                        {"remoteIp", s.remoteIp},
-                        {"remotePort", s.remotePort},
-                        {"status", s.status},
-                        {"lastRegisterMs", s.lastRegisterMs},
-                        {"lastKeepaliveMs", s.lastKeepaliveMs},
-                        {"channelCount", s.channels.size()},
-                        {"channels", std::move(chs)},
-                        {"adopted", existing.has_value()},
-                        {"matchedDeviceId", existing ? existing->value("id", "") : ""},
-                    });
-                }
-            }
-            send(makeJsonResp(http::status::ok,
-                              {{"enabled", m_gbServer != nullptr},
-                               {"sipId", m_cfg.gb28181SipId},
-                               {"realm", m_cfg.gb28181Realm},
-                               {"host", m_cfg.gb28181Host},
-                               {"port", m_gbServer ? m_gbServer->boundPort() : m_cfg.gb28181Port},
-                               {"autoAdopt", m_cfg.gb28181AutoAdopt},
-                               {"registeredDevices", std::move(regArr)}},
-                              cors));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/devices/scan") {
-            if (!requireScope("devices:read")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string workerId = body.value("workerId", "");
-            const std::string waddr = resolveWorkerAddress(workerId);
-            if (waddr.empty()) {
-                send(makeJsonResp(http::status::service_unavailable,
-                                  {{"error", "no_worker_available"}}, cors));
-                return;
-            }
-            const std::string scanId = "scan_" + framedag_auth::randomHex(5);
-            auto stub = getWorkerStub(waddr);
-            grpc::ClientContext ctx;
-            const int64_t timeoutMs =
-                std::clamp<int64_t>(jInt64(body, "timeoutMs", 2000), 100, 60000);
-            ctx.set_deadline(std::chrono::system_clock::now() +
-                             std::chrono::milliseconds(timeoutMs + 4000));
-            framedag::worker::ScanDevicesRequest sreq;
-            if (body.contains("protocols") && body["protocols"].is_array()) {
-                for (const auto& p : body["protocols"]) {
-                    if (p.is_string()) sreq.add_protocols(p.get<std::string>());
-                }
-            }
-            sreq.set_cidr(jStr(body, "cidr", ""));
-            sreq.set_timeout_ms(static_cast<int32_t>(timeoutMs));
-            if (body.contains("extra") && body["extra"].is_object()) {
-                sreq.set_extra_json(body["extra"].dump());
-            }
-
-            nlohmann::json items = nlohmann::json::array();
-            auto reader = stub->ScanDevices(&ctx, sreq);
-            framedag::common::DiscoveredDevice d;
-            while (reader->Read(&d)) {
-                nlohmann::json item = {
-                    {"protocol", d.protocol()},
-                    {"vendor", d.vendor()},
-                    {"model", d.model()},
-                    {"serialNumber", d.serial_number()},
-                    {"macAddress", d.mac_address()},
-                    {"host", d.host()},
-                    {"port", d.port()},
-                    {"rtspPort", d.rtsp_port()},
-                    {"xaddr", d.xaddr()},
-                    {"endpointUuid", d.endpoint_uuid()},
-                    {"firmwareVersion", d.firmware_version()},
-                    {"activated", d.activated()},
-                    {"channelCount", d.channel_count()},
-                    {"extra", parseJsonSafe(d.extra_json(), nlohmann::json::object())},
-                    {"workerId", workerId},
-                };
-                items.push_back(annotateDiscoveredDevice(item));
-            }
-            nlohmann::json session = {
-                {"scanId", scanId},
-                {"workerId", workerId},
-                {"status", "completed"},
-                {"devices", items},
-                {"finishedAtMs", nowMs()},
-            };
-            {
-                std::lock_guard<std::mutex> lock(m_scanMutex);
-                constexpr size_t kMaxScanSessions = 128;
-                while (m_scanSessions.size() >= kMaxScanSessions) {
-                    auto oldest = m_scanSessions.begin();
-                    for (auto it = m_scanSessions.begin(); it != m_scanSessions.end(); ++it) {
-                        if (jInt64(it->second, "finishedAtMs", 0) <
-                            jInt64(oldest->second, "finishedAtMs", 0)) {
-                            oldest = it;
-                        }
-                    }
-                    if (oldest == m_scanSessions.end()) break;
-                    m_scanSessions.erase(oldest);
-                }
-                m_scanSessions[scanId] = session;
-            }
-            send(makeJsonResp(http::status::ok, session, cors));
-            return;
-        }
-
-        if (req.method() == http::verb::get && path == "/v1/devices") {
-            if (!requireScope("devices:read")) return;
-            auto list = m_store.listDevices(false);
-            if (query.count("protocol") && !query["protocol"].empty()) {
-                nlohmann::json filtered = nlohmann::json::array();
-                for (auto& d : list) {
-                    if (d.value("protocol", "") == query["protocol"]) filtered.push_back(std::move(d));
-                }
-                list = std::move(filtered);
-            }
-            send(makeJsonResp(http::status::ok, {{"devices", std::move(list)}}, cors));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/devices") {
-            if (!requireScope("devices:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const std::string id = body.value("id", "dev_" + framedag_auth::randomHex(5));
-            body["id"] = id;
-            if (!body.contains("name") || body.value("name", "").empty()) {
-                body["name"] = body.value("host", body.value("gbDeviceId", id));
-            }
-            if (!m_store.insertDevice(body)) {
-                send(makeJsonResp(http::status::conflict, {{"error", "device_create_failed"}}, cors));
-                return;
-            }
-            // Insert initial default channel so device can immediately map to streams
-            const std::string proto = body.value("protocol", "onvif");
-            const std::string host = body.value("host", "");
-            const int rtspPort = body.value("rtspPort", 554);
-            std::string mainUri;
-            std::string subUri;
-            if (proto == "hik_sadp") {
-                mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/101";
-                subUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/102";
-            } else if (proto == "dahua_dhip") {
-                mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0";
-                subUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=1";
-            } else if (proto == "gb28181") {
-                const std::string gid = body.value("gbDeviceId", "");
-                mainUri = "gb28181://" + gid + "/" + gid;
-            } else if (proto == "v4l2") {
-                mainUri = host;
-            } else {
-                mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/stream1";
-            }
-            nlohmann::json profs = nlohmann::json::array({
-                {{"profile", "main"}, {"token", "main"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25}, {"uri", mainUri}},
-            });
-            if (!subUri.empty()) {
-                profs.push_back({{"profile", "sub"}, {"token", "sub"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15}, {"uri", subUri}});
-            }
-            m_store.replaceDeviceChannels(id, nlohmann::json::array({{
-                {"channelNo", 1},
-                {"externalId", proto == "gb28181" ? body.value("gbDeviceId", "1") : "1"},
-                {"name", body.value("name", id) + " 通道 1"},
-                {"status", "online"},
-                {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
-                {"profiles", profs},
-            }}));
-            m_store.appendAuditLog(principal.subject, principal.actorType, "device.create", id, "ok");
-            auto created = *m_store.findDevice(id, false);
-            created["channels"] = m_store.listDeviceChannels(id);
-            send(makeJsonResp(http::status::created, created, cors));
-            return;
-        }
-
-        if (req.method() == http::verb::post && path == "/v1/devices/batch-adopt") {
-            if (!requireScope("devices:write")) return;
-            nlohmann::json body;
-            if (!parseBody(body)) return;
-            const auto defaultAuth = body.value("auth", nlohmann::json::object());
-            const bool createMainStream = body.value("createMainStream", true);
-            const std::string workerId = body.value("workerId", "");
-            nlohmann::json adopted = nlohmann::json::array();
-
-            if (body.contains("devices") && body["devices"].is_array()) {
-                for (const auto& item : body["devices"]) {
-                    const std::string mac = item.value("macAddress", "");
-                    const std::string sn = item.value("serialNumber", "");
-                    const std::string gbId = item.value("gbDeviceId", "");
-                    auto existing = m_store.findDeviceByFingerprint(mac, sn, gbId, false);
-                    std::string devId;
-                    if (existing) {
-                        devId = existing->value("id", "");
-                        const std::string oldHost = existing->value("host", "");
-                        const std::string newHost = item.value("host", oldHost);
-                        nlohmann::json patch = {{"host", newHost}, {"port", item.value("port", existing->value("port", 80))}};
-                        if (defaultAuth.is_object() && !defaultAuth.empty()) patch["auth"] = defaultAuth;
-                        m_store.updateDevice(devId, patch);
-                        if (!oldHost.empty() && !newHost.empty() && oldHost != newHost) {
-                            m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
-                        }
-                    } else {
-                        devId = "dev_" + framedag_auth::randomHex(5);
-                        nlohmann::json doc = item;
-                        doc["id"] = devId;
-                        if (!doc.contains("name") || doc.value("name", "").empty()) {
-                            const std::string mdl = doc.value("model", "");
-                            const std::string h = doc.value("host", "");
-                            doc["name"] = mdl.empty() ? h : (mdl + " (" + h + ")");
-                        }
-                        if (!workerId.empty() && doc.value("workerId", "").empty()) {
-                            doc["workerId"] = workerId;
-                        }
-                        doc["auth"] = item.contains("auth") && item["auth"].is_object() && !item["auth"].empty()
-                                          ? item["auth"]
-                                          : defaultAuth;
-                        m_store.insertDevice(doc);
-
-                        const std::string proto = doc.value("protocol", "onvif");
-                        const std::string host = doc.value("host", "");
-                        const int rtspPort = doc.value("rtspPort", 554);
-                        std::string uri = proto == "hik_sadp"
-                                              ? ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/101")
-                                              : proto == "dahua_dhip"
-                                                    ? ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0")
-                                                    : proto == "gb28181"
-                                                          ? ("gb28181://" + gbId + "/" + gbId)
-                                                          : proto == "v4l2"
-                                                                ? host
-                                                                : ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/stream1");
-                        m_store.replaceDeviceChannels(devId, nlohmann::json::array({{
-                            {"channelNo", 1},
-                            {"externalId", proto == "gb28181" ? gbId : "1"},
-                            {"name", doc.value("name", devId) + " 通道 1"},
-                            {"status", "online"},
-                            {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
-                            {"profiles", nlohmann::json::array({{
-                                {"profile", "main"}, {"token", "main"}, {"codec", "h264"},
-                                {"width", 1920}, {"height", 1080}, {"fps", 25}, {"uri", uri},
-                            }})},
-                        }}));
-                    }
-
-                    if (createMainStream) {
-                        auto chs = m_store.listDeviceChannels(devId);
-                        if (!chs.empty()) {
-                            const auto& ch = chs[0];
-                            if (ch["streams"].empty() && !ch["profiles"].empty()) {
-                                const auto& prof = ch["profiles"][0];
-                                const std::string sid = "str_" + framedag_auth::randomHex(5);
-                                const std::string proto = item.value("protocol", "rtsp");
-                                const std::string sProto = (proto == "v4l2") ? "v4l2"
-                                                           : (proto == "gb28181") ? "gb28181"
-                                                                                  : "rtsp";
-                                m_store.insertStream({
-                                    {"id", sid},
-                                    {"name", ch.value("name", sid) + " (主码流)"},
-                                    {"protocol", sProto},
-                                    {"uri", prof.value("uri", "")},
-                                    {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
-                                    {"lifecycleMode", "on_demand"},
-                                    {"workerId", workerId},
-                                    {"deviceId", devId},
-                                    {"channelId", ch.value("id", "")},
-                                    {"streamProfile", "main"},
-                                    {"inheritDeviceAuth", true},
-                                });
-                            }
-                        }
-                    }
-                    if (auto d = m_store.findDevice(devId, false)) adopted.push_back(*d);
-                }
-            }
-            send(makeJsonResp(http::status::ok, {{"adopted", adopted}, {"count", adopted.size()}}, cors));
-            return;
-        }
-
-        {
-            static const std::regex scanGetRe("^/v1/devices/scan/([^/]+)$");
-            static const std::regex devItemRe("^/v1/devices/([^/]+)$");
-            static const std::regex devSyncChRe("^/v1/devices/([^/]+)/sync-channels$");
-            static const std::regex devSyncStRe("^/v1/devices/([^/]+)/sync-streams$");
-            static const std::regex devChCreateRe("^/v1/devices/([^/]+)/channels/([^/]+)/create-stream$");
-            static const std::regex devPtzRe("^/v1/devices/([^/]+)/ptz$");
-            static const std::regex devMaintRe("^/v1/devices/([^/]+)/maintenance$");
-            std::smatch m;
-
-            if (req.method() == http::verb::get && std::regex_match(path, m, scanGetRe)) {
-                if (!requireScope("devices:read")) return;
-                std::lock_guard<std::mutex> lock(m_scanMutex);
-                auto it = m_scanSessions.find(m[1].str());
-                if (it == m_scanSessions.end()) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "scan_not_found"}}, cors));
-                    return;
-                }
-                send(makeJsonResp(http::status::ok, it->second, cors));
-                return;
-            }
-            if (req.method() == http::verb::get && std::regex_match(path, m, devItemRe)) {
-                if (!requireScope("devices:read")) return;
-                const std::string devId = m[1].str();
-                auto dev = m_store.findDevice(devId, false);
-                if (!dev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                (*dev)["channels"] = m_store.listDeviceChannels(devId);
-                (*dev)["streams"] = m_store.listStreamsByDevice(devId, false);
-                send(makeJsonResp(http::status::ok, *dev, cors));
-                return;
-            }
-            if (req.method() == http::verb::put && std::regex_match(path, m, devItemRe)) {
-                if (!requireScope("devices:write")) return;
-                const std::string devId = m[1].str();
-                auto existing = m_store.findDevice(devId, false);
-                if (!existing) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string oldHost = existing->value("host", "");
-                m_store.updateDevice(devId, body);
-                const std::string newHost = body.value("host", oldHost);
-                int syncedStreams = 0;
-                if (!oldHost.empty() && !newHost.empty() && oldHost != newHost) {
-                    syncedStreams = m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
-                }
-                auto updated = *m_store.findDevice(devId, false);
-                updated["syncedStreams"] = syncedStreams;
-                send(makeJsonResp(http::status::ok, updated, cors));
-                return;
-            }
-            if (req.method() == http::verb::delete_ && std::regex_match(path, m, devItemRe)) {
-                if (!requireScope("devices:write")) return;
-                const std::string devId = m[1].str();
-                const bool cascade = query.count("cascadeStreams") && query["cascadeStreams"] == "true";
-                auto devStreams = m_store.listStreamsByDevice(devId, false);
-                auto deps = m_store.listDeployments();
-                for (const auto& s : devStreams) {
-                    for (const auto& d : deps) {
-                        if (d.value("status", "") != "running") continue;
-                        bool bound = false;
-                        for (const auto& [_, depSid] : extractDeploymentInputs(d)) {
-                            if (depSid == s.value("id", "")) {
-                                bound = true;
-                                break;
-                            }
-                        }
-                        if (bound) {
-                            send(makeJsonResp(http::status::conflict,
-                                              {{"error", "device_has_running_deployment"},
-                                               {"deploymentId", d.value("id", "")}},
-                                              cors));
-                            return;
-                        }
-                    }
-                }
-                if (!m_store.deleteDevice(devId, cascade)) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                m_store.appendAuditLog(principal.subject, principal.actorType, "device.delete", devId, "ok");
-                send(makeJsonResp(http::status::ok, {{"deleted", true}, {"cascadeStreams", cascade}}, cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, devSyncChRe)) {
-                if (!requireScope("devices:write")) return;
-                const std::string devId = m[1].str();
-                auto dev = m_store.findDevice(devId, true);
-                if (!dev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                const std::string proto = dev->value("protocol", "onvif");
-                if (proto == "gb28181") {
-                    if (!m_gbServer) {
-                        send(makeJsonResp(http::status::service_unavailable,
-                                          {{"error", "gb28181_disabled"}}, cors));
-                        return;
-                    }
-                    std::string err;
-                    const bool ok = m_gbServer->queryCatalog(dev->value("gbDeviceId", ""), err);
-                    send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
-                                      {{"ok", ok}, {"error", err}, {"channels", m_store.listDeviceChannels(devId)}},
-                                      cors));
-                    return;
-                }
-                const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
-                if (waddr.empty()) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                grpc::ClientContext ctx;
-                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(8));
-                framedag::worker::ProbeDeviceRequest preq;
-                preq.set_protocol(proto);
-                preq.set_host(dev->value("host", ""));
-                preq.set_port(dev->value("port", 80));
-                preq.set_rtsp_port(dev->value("rtspPort", 554));
-                preq.set_xaddr(dev->value("xaddr", ""));
-                preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
-                preq.set_timeout_ms(5000);
-                framedag::worker::ProbeDeviceReply prep;
-                auto st = stub->ProbeDevice(&ctx, preq, &prep);
-                if (!st.ok() || !prep.ok()) {
-                    send(makeJsonResp(http::status::bad_gateway,
-                                      {{"ok", false},
-                                       {"error", st.ok() ? prep.error() : st.error_message()}},
-                                      cors));
-                    return;
-                }
-                nlohmann::json chArr = nlohmann::json::array();
-                for (const auto& c : prep.channels()) {
-                    chArr.push_back({
-                        {"channelNo", c.channel_no()},
-                        {"externalId", c.external_id()},
-                        {"name", c.name()},
-                        {"status", c.status()},
-                        {"ptzSupported", c.ptz_supported()},
-                        {"profiles", parseJsonSafe(c.profiles_json(), nlohmann::json::array())},
-                        {"extra", parseJsonSafe(c.extra_json(), nlohmann::json::object())},
-                    });
-                }
-                m_store.replaceDeviceChannels(devId, chArr);
-                m_store.updateDevice(devId, {
-                    {"vendor", prep.vendor().empty() ? dev->value("vendor", "") : prep.vendor()},
-                    {"model", prep.model().empty() ? dev->value("model", "") : prep.model()},
-                    {"serialNumber", prep.serial_number().empty() ? dev->value("serialNumber", "") : prep.serial_number()},
-                    {"macAddress", prep.mac_address().empty() ? dev->value("macAddress", "") : prep.mac_address()},
-                    {"firmwareVersion", prep.firmware_version().empty() ? dev->value("firmwareVersion", "") : prep.firmware_version()},
-                    {"capabilities", parseJsonSafe(prep.capabilities_json(), dev->value("capabilities", nlohmann::json::object()))},
-                    {"status", "online"},
-                    {"lastError", ""},
-                });
-                send(makeJsonResp(http::status::ok,
-                                  {{"ok", true}, {"channels", m_store.listDeviceChannels(devId)}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, devChCreateRe)) {
-                if (!requireScope("streams:write")) return;
-                const std::string devId = m[1].str();
-                const std::string chId = m[2].str();
-                auto dev = m_store.findDevice(devId, false);
-                auto ch = m_store.findDeviceChannel(devId, chId);
-                if (!dev || !ch) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "device_or_channel_not_found"}}, cors));
-                    return;
-                }
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string wantProfile = body.value("profile", "main");
-                std::string uri;
-                for (const auto& p : ch->value("profiles", nlohmann::json::array())) {
-                    if (p.value("profile", "") == wantProfile) {
-                        uri = p.value("uri", "");
-                        break;
-                    }
-                }
-                if (uri.empty() && !ch->value("profiles", nlohmann::json::array()).empty()) {
-                    uri = (*ch)["profiles"][0].value("uri", "");
-                }
-                const std::string devProto = dev->value("protocol", "rtsp");
-                const std::string sProto = (devProto == "gb28181") ? "gb28181"
-                                           : (devProto == "v4l2") ? "v4l2"
-                                                                  : "rtsp";
-                const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(5));
-                const std::string sName = body.value(
-                    "name", ch->value("name", sid) + (wantProfile == "sub" ? " (子码流)" : " (主码流)"));
-                m_store.insertStream({
-                    {"id", sid},
-                    {"name", sName},
-                    {"protocol", sProto},
-                    {"uri", uri},
-                    {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
-                    {"lifecycleMode", body.value("lifecycleMode", "on_demand")},
-                    {"preRollSec", body.value("preRollSec", 2)},
-                    {"workerId", dev->value("workerId", "")},
-                    {"deviceId", devId},
-                    {"channelId", ch->value("id", "")},
-                    {"streamProfile", wantProfile},
-                    {"inheritDeviceAuth", true},
-                });
-                send(makeJsonResp(http::status::created, *m_store.findStream(sid, false), cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, devPtzRe)) {
-                if (!requireScope("devices:control")) return;
-                const std::string devId = m[1].str();
-                auto dev = m_store.findDevice(devId, true);
-                if (!dev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string action = body.value("action", "stop");
-                const double speed = body.value("speed", 0.5);
-                const int presetId = body.value("presetId", 1);
-                const std::string proto = dev->value("protocol", "onvif");
-                if (proto == "gb28181") {
-                    if (!m_gbServer) {
-                        send(makeJsonResp(http::status::service_unavailable,
-                                          {{"error", "gb28181_disabled"}}, cors));
-                        return;
-                    }
-                    std::string err;
-                    const bool ok = m_gbServer->sendPtzControl(
-                        dev->value("gbDeviceId", ""), body.value("channelExternalId", ""),
-                        action, speed, presetId, err);
-                    send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
-                                      {{"ok", ok}, {"message", ok ? "sent" : err}}, cors));
-                    return;
-                }
-                const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
-                if (waddr.empty()) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                grpc::ClientContext ctx;
-                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
-                framedag::worker::PtzControlRequest preq;
-                preq.set_protocol(proto);
-                preq.set_host(dev->value("host", ""));
-                preq.set_port(dev->value("port", 80));
-                preq.set_xaddr(dev->value("capabilities", nlohmann::json::object()).value("ptzXAddr", dev->value("xaddr", "")));
-                preq.set_channel_external_id(body.value("channelExternalId", "Profile_1"));
-                preq.set_channel_no(body.value("channelNo", 1));
-                preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
-                preq.set_action(action);
-                preq.set_speed(speed);
-                preq.set_preset_id(presetId);
-                framedag::common::StatusReply rep;
-                auto st = stub->ControlDevicePtz(&ctx, preq, &rep);
-                const bool ok = st.ok() && rep.ok();
-                send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
-                                  {{"ok", ok}, {"message", st.ok() ? rep.message() : st.error_message()}},
-                                  cors));
-                return;
-            }
-            if (req.method() == http::verb::post && std::regex_match(path, m, devMaintRe)) {
-                if (!requireScope("devices:control")) return;
-                const std::string devId = m[1].str();
-                auto dev = m_store.findDevice(devId, true);
-                if (!dev) {
-                    send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
-                    return;
-                }
-                nlohmann::json body;
-                if (!parseBody(body)) return;
-                const std::string action = body.value("action", "test_connection");
-                const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
-                if (waddr.empty()) {
-                    send(makeJsonResp(http::status::service_unavailable,
-                                      {{"error", "no_worker_available"}}, cors));
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                grpc::ClientContext ctx;
-                ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
-                framedag::worker::DeviceMaintenanceRequest mreq;
-                mreq.set_protocol(dev->value("protocol", "onvif"));
-                mreq.set_host(dev->value("host", ""));
-                mreq.set_port(dev->value("port", 80));
-                mreq.set_xaddr(dev->value("xaddr", ""));
-                mreq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
-                mreq.set_action(action);
-                framedag::common::StatusReply rep;
-                auto st = stub->DeviceMaintenance(&ctx, mreq, &rep);
-                const bool ok = st.ok() && rep.ok();
-                m_store.appendAuditLog(principal.subject, principal.actorType,
-                                       "device." + action, devId, ok ? "ok" : "error");
-                send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
-                                  {{"ok", ok}, {"message", st.ok() ? rep.message() : st.error_message()}},
-                                  cors));
-                return;
-            }
-        }
-
-        send(makeJsonResp(http::status::not_found, {{"error", "route_not_found"}, {"path", path}},
-                          cors));
+        ctx.send(makeJsonResp(http::status::not_found,
+                              {{"error", "route_not_found"}, {"path", ctx.path}}, ctx.cors));
     } catch (const nlohmann::json::exception& e) {
         spdlog::warn("HTTP JSON validation error: {}", e.what());
         try {
@@ -4483,6 +1988,2718 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         } catch (...) {
         }
     }
+}
+
+
+bool ControlPlaneServer::handlePublicRoutes(RequestContext& rc) {
+    // CORS preflight
+    if (rc.req.method() == http::verb::options) {
+        http::response<http::string_body> res{http::status::no_content, 11};
+        if (!rc.cors.empty()) {
+            res.set(http::field::access_control_allow_origin, rc.cors);
+            res.set(http::field::access_control_allow_credentials, "true");
+            res.set(http::field::access_control_allow_headers, "Authorization, Content-Type");
+            res.set(http::field::access_control_allow_methods,
+                    "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+        }
+        res.prepare_payload();
+        rc.send(std::move(res));
+        return true;
+    }
+
+    // Public endpoints
+    if (rc.req.method() == http::verb::get && rc.path == "/health") {
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"status", "ok"},
+                           {"service", "framedag_control_plane"},
+                           {"stats", m_store.getStats()}},
+                          rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/metrics") {
+        auto stats = m_store.getStats();
+        std::ostringstream oss;
+        oss << "# TYPE framedag_http_requests_total counter\n"
+            << "framedag_http_requests_total " << m_httpRequestsTotal.load() << "\n"
+            << "# TYPE framedag_events_received_total counter\n"
+            << "framedag_events_received_total " << m_eventsReceivedTotal.load() << "\n"
+            << "# TYPE framedag_events_notified_total counter\n"
+            << "framedag_events_notified_total " << m_eventsNotifiedTotal.load() << "\n"
+            << "# TYPE framedag_ws_clients_active gauge\n"
+            << "framedag_ws_clients_active " << m_wsClientsActive.load() << "\n"
+            << "# TYPE framedag_models_total gauge\n"
+            << "framedag_models_total " << stats.value("models", 0) << "\n"
+            << "# TYPE framedag_pipelines_total gauge\n"
+            << "framedag_pipelines_total " << stats.value("pipelines", 0) << "\n"
+            << "# TYPE framedag_deployments_active gauge\n"
+            << "framedag_deployments_active " << stats.value("activeDeployments", 0) << "\n"
+            << "# TYPE framedag_workers_total gauge\n"
+            << "framedag_workers_total " << stats.value("workers", 0) << "\n"
+            << "# TYPE framedag_hard_examples_total gauge\n"
+            << "framedag_hard_examples_total " << stats.value("hardExamples", 0) << "\n";
+        for (const auto& w : m_store.listWorkers()) {
+            oss << "framedag_worker_fps{worker_id=\"" << w.id << "\"} " << w.totalFps << "\n";
+        }
+        rc.send(makeBinaryResp(http::status::ok, "text/plain; version=0.0.4", oss.str(), "",
+                            rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/.well-known/jwks.json") {
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"keys", nlohmann::json::array({m_jwtKey.toPublicJwk()})}}, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/auth/config") {
+        nlohmann::json oidcCfg = {{"enabled", m_oidcJwks != nullptr && !m_cfg.oidcClientId.empty()}};
+        if (!m_cfg.oidcIssuer.empty()) {
+            oidcCfg["issuer"] = m_cfg.oidcIssuer;
+            oidcCfg["clientId"] = m_cfg.oidcClientId;
+            oidcCfg["redirectUri"] = m_cfg.oidcRedirectUri;
+        }
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"passwordLogin", true},
+                           {"apiKeyPrefix", "framedag_sk_"},
+                           {"availableScopes", kAllAdminScopes},
+                           {"oidc", oidcCfg}},
+                          rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/auth/login") {
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string username = body.value("username", "");
+        const std::string password = body.value("password", "");
+        auto user = m_store.findUserByUsername(username);
+        if (!user || !framedag_auth::verifyPasswordScrypt(password, user->passwordHash)) {
+            if (!m_store.appendAuditLog(username.empty() ? "unknown" : username, "user",
+                                   "auth.login", "session", "denied", "invalid_credentials")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::unauthorized,
+                              {{"error", "invalid_credentials"}}, rc.cors));
+            return true;
+        }
+        const std::string accessToken =
+            issueAccessToken(user->id, user->username, user->role, kAllAdminScopes);
+        const std::string cookie = createRefreshCookie(user->id);
+        if (!m_store.appendAuditLog(user->username, "user", "auth.login", "session", "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"accessToken", accessToken},
+                           {"expiresIn", m_cfg.accessTokenTtl.count()},
+                           {"user",
+                            {{"id", user->id},
+                             {"username", user->username},
+                             {"role", user->role},
+                             {"scopes", kAllAdminScopes}}}},
+                          rc.cors, cookie));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/auth/refresh") {
+        const std::string rawTok = extractCookie(rc.cookieHeader, "framedag_refresh");
+        if (rawTok.empty()) {
+            rc.send(makeJsonResp(http::status::unauthorized,
+                              {{"error", "missing_refresh_cookie"}}, rc.cors));
+            return true;
+        }
+        const std::string hash = framedag_auth::sha256Hex(rawTok);
+        auto sess = m_store.findRefreshSessionByHash(hash);
+        if (!sess) {
+            rc.send(makeJsonResp(http::status::unauthorized,
+                              {{"error", "invalid_refresh_token"}}, rc.cors));
+            return true;
+        }
+        if (sess->revoked || sess->expiresAt <= nowSec()) {
+            if (!m_store.revokeRefreshFamily(sess->familyId)) {
+                spdlog::warn("Persistence operation failed: {}", "revokeRefreshFamily");
+            }
+            rc.send(makeJsonResp(http::status::unauthorized,
+                              {{"error", "refresh_token_revoked_or_expired"}}, rc.cors,
+                              buildSetRefreshCookie("", 0)));
+            return true;
+        }
+        auto user = m_store.findUserById(sess->userId);
+        if (!user) {
+            rc.send(makeJsonResp(http::status::unauthorized, {{"error", "user_not_found"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.revokeRefreshSession(sess->id)) {
+            spdlog::warn("Persistence operation failed: {}", "revokeRefreshSession");
+        }
+        const std::string newCookie = createRefreshCookie(user->id, sess->familyId);
+        const std::string accessToken =
+            issueAccessToken(user->id, user->username, user->role, kAllAdminScopes);
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"accessToken", accessToken},
+                           {"expiresIn", m_cfg.accessTokenTtl.count()},
+                           {"user",
+                            {{"id", user->id},
+                             {"username", user->username},
+                             {"role", user->role},
+                             {"scopes", kAllAdminScopes}}}},
+                          rc.cors, newCookie));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/auth/logout") {
+        const std::string rawTok = extractCookie(rc.cookieHeader, "framedag_refresh");
+        if (!rawTok.empty()) {
+            auto sess = m_store.findRefreshSessionByHash(framedag_auth::sha256Hex(rawTok));
+            if (sess) m_store.revokeRefreshFamily(sess->familyId);
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"ok", true}}, rc.cors,
+                          buildSetRefreshCookie("", 0)));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/auth/oidc/exchange") {
+        if (!m_oidcJwks) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "oidc_not_configured"}},
+                              rc.cors));
+            return true;
+        }
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string code = body.value("code", "");
+        const std::string codeVerifier = body.value("codeVerifier", "");
+        const std::string redirectUri = body.value("redirectUri", m_cfg.oidcRedirectUri);
+        std::string discErr;
+        auto disc = m_oidcJwks->discovery(discErr);
+        if (!disc || disc->tokenEndpoint.empty()) {
+            rc.send(makeJsonResp(http::status::bad_gateway,
+                              {{"error", "oidc_discovery_failed"}, {"detail", discErr}}, rc.cors));
+            return true;
+        }
+        std::vector<std::pair<std::string, std::string>> form = {
+            {"grant_type", "authorization_code"},
+            {"code", code},
+            {"client_id", m_cfg.oidcClientId},
+            {"redirect_uri", redirectUri},
+        };
+        if (!codeVerifier.empty()) form.emplace_back("code_verifier", codeVerifier);
+        if (!m_cfg.oidcClientSecret.empty())
+            form.emplace_back("client_secret", m_cfg.oidcClientSecret);
+        auto tokRes =
+            framedag_auth::httpPostFormJson(disc->tokenEndpoint, form, 4000, m_cfg.oidcTlsVerify);
+        if (!tokRes.ok || !tokRes.body.contains("id_token")) {
+            rc.send(makeJsonResp(http::status::unauthorized,
+                              {{"error", "oidc_exchange_failed"}, {"detail", tokRes.error}},
+                              rc.cors));
+            return true;
+        }
+        const std::string idToken = tokRes.body.value("id_token", "");
+        framedag_auth::JwtVerifyOptions vopts;
+        vopts.expectedIssuer = m_cfg.oidcIssuer;
+        vopts.expectedAudience = m_cfg.oidcClientId;
+        nlohmann::json claims;
+        std::string verr;
+        if (!m_oidcJwks->verifyJwt(idToken, vopts, claims, verr)) {
+            rc.send(makeJsonResp(http::status::unauthorized,
+                              {{"error", "invalid_id_token"}, {"detail", verr}}, rc.cors));
+            return true;
+        }
+        const std::string uname =
+            claims.value("preferred_username", claims.value("email", claims.value("sub", "oidc")));
+        const std::string uid = "oidc_" + framedag_auth::sha256Hex(uname).substr(0, 12);
+        if (!m_store.upsertUser(uid, uname, "oidc-external", "admin")) {
+            spdlog::warn("Persistence operation failed: {}", "upsertUser");
+        }
+        const std::string accessToken = issueAccessToken(uid, uname, "admin", kAllAdminScopes);
+        const std::string cookie = createRefreshCookie(uid);
+        if (!m_store.appendAuditLog(uname, "oidc", "auth.oidc_login", "session", "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"accessToken", accessToken},
+                           {"expiresIn", m_cfg.accessTokenTtl.count()},
+                           {"user",
+                            {{"id", uid},
+                             {"username", uname},
+                             {"role", "admin"},
+                             {"scopes", kAllAdminScopes}}}},
+                          rc.cors, cookie));
+        return true;
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleAccountAdminRoutes(RequestContext& rc) {
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/auth/me") {
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"subject", rc.principal.subject},
+                           {"actorType", rc.principal.actorType},
+                           {"role", rc.principal.role},
+                           {"scopes", rc.principal.scopes}},
+                          rc.cors));
+        return true;
+    }
+
+    // API Keys
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/api-keys") {
+        if (!rc.requireScope("keys:manage")) return true;
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& k : m_store.listApiKeys()) {
+            arr.push_back({
+                {"id", k.id},
+                {"name", k.name},
+                {"prefix", k.prefix},
+                {"scopes", k.scopes},
+                {"expiresAt", k.expiresAt},
+                {"revoked", k.revoked},
+                {"lastUsedAt", k.lastUsedAt},
+                {"createdBy", k.createdBy},
+                {"createdAt", k.createdAt},
+            });
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"keys", arr}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/api-keys") {
+        if (!rc.requireScope("keys:manage")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        auto gen = framedag_auth::generateApiKey();
+        ApiKeyRecord rec;
+        rec.id = gen.id;
+        rec.name = body.value("name", "api-key");
+        rec.prefix = gen.prefix;
+        rec.secretHash = gen.secretHash;
+        if (body.contains("scopes") && body["scopes"].is_array()) {
+            for (const auto& s : body["scopes"]) {
+                if (s.is_string()) rec.scopes.push_back(s.get<std::string>());
+            }
+        } else {
+            rec.scopes = {"pipelines:read", "models:read", "events:read"};
+        }
+        const int ttlDays = body.value("expiresInDays", 0);
+        rec.expiresAt = ttlDays > 0 ? (nowSec() + static_cast<int64_t>(ttlDays) * 86400) : 0;
+        rec.createdBy = rc.principal.subject;
+        rec.createdAt = nowSec();
+        if (!m_store.insertApiKey(rec)) {
+            spdlog::warn("Persistence operation failed: {}", "insertApiKey");
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "api_key.create",
+                               rec.prefix, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created,
+                          {{"id", rec.id},
+                           {"name", rec.name},
+                           {"prefix", rec.prefix},
+                           {"key", gen.fullKey},
+                           {"scopes", rec.scopes},
+                           {"expiresAt", rec.expiresAt}},
+                          rc.cors));
+        return true;
+    }
+    {
+        static const std::regex keyDelRe("^/v1/api-keys/([^/]+)$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, keyDelRe)) {
+            if (!rc.requireScope("keys:manage")) return true;
+            const bool ok = m_store.revokeApiKey(m[1].str());
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "api_key.revoke",
+                                   m[1].str(), ok ? "ok" : "not_found")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
+                              {{"ok", ok}}, rc.cors));
+            return true;
+        }
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/audit-logs") {
+        if (!rc.requireScope("audit:read")) return true;
+        int64_t limit = 100;
+        if (!rc.queryInt("limit", 100, 1, 1000, limit)) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"logs", m_store.listAuditLogs(static_cast<int>(limit))}}, rc.cors));
+        return true;
+    }
+
+    // Workers & Operators
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/workers") {
+        if (!rc.requireScope("workers:read")) return true;
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& w : m_store.listWorkers()) {
+            arr.push_back({
+                {"id", w.id},
+                {"host", w.host},
+                {"grpcPort", w.grpcPort},
+                {"cpuCores", w.cpuCores},
+                {"memoryTotalMb", w.memoryTotalMb},
+                {"gpuInfo", w.gpuInfo},
+                {"backends", w.backends},
+                {"operatorCount", w.operators.size()},
+                {"cpuLoad", w.cpuLoad},
+                {"activeDeployments", w.activeDeployments},
+                {"totalFps", w.totalFps},
+                {"uptimeSec", w.uptimeSec},
+                {"status", w.status},
+                {"lastSeenMs", w.lastSeenMs},
+            });
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"workers", arr}}, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/operators") {
+        if (!rc.requireScope("pipelines:read")) return true;
+        nlohmann::json ops = nlohmann::json::array();
+        std::unordered_map<std::string, bool> seen;
+        for (const auto& w : m_store.listWorkers()) {
+            if (w.operators.is_array()) {
+                for (const auto& op : w.operators) {
+                    const std::string tid = op.value("typeId", "");
+                    if (!tid.empty() && !seen.count(tid)) {
+                        seen[tid] = true;
+                        ops.push_back(op);
+                    }
+                }
+            }
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"operators", ops}}, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/overview") {
+        if (!rc.requireScope("pipelines:read")) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"stats", m_store.getStats()},
+                           {"workers", m_store.listWorkers().size()}},
+                          rc.cors));
+        return true;
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
+    // Models
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/models") {
+        if (!rc.requireScope("models:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"models", m_store.listModels()}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/models") {
+        if (!rc.requireScope("models:write")) return true;
+        const std::string modelId = "mdl_" + framedag_auth::randomHex(6);
+        std::string name = "model.onnx";
+        std::string version = "v1";
+        std::string task = "detect";
+        std::string framework = "onnx";
+        std::string runtime = "onnxruntime";
+        std::string device = "cpu";
+        std::string precision = "fp32";
+        nlohmann::json backendOptions = nlohmann::json::object();
+        nlohmann::json labels = nlohmann::json::array();
+        std::string rawBytes;
+
+        const std::string ct = std::string(rc.req[http::field::content_type]);
+        if (ct.find("application/json") != std::string::npos) {
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            name = body.value("name", name);
+            version = body.value("version", version);
+            task = body.value("task", task);
+            framework = body.value("framework", framework);
+            runtime = body.value("runtime", runtime);
+            device = body.value("device", device);
+            precision = body.value("precision", precision);
+            if (body.contains("labels") && body["labels"].is_array()) labels = body["labels"];
+            if (body.contains("backendOptions")) {
+                if (body["backendOptions"].is_object()) {
+                    backendOptions = body["backendOptions"];
+                } else if (body["backendOptions"].is_string()) {
+                    auto parsed = nlohmann::json::parse(
+                        body["backendOptions"].get<std::string>(), nullptr, false);
+                    if (parsed.is_discarded() || !parsed.is_object()) {
+                        rc.send(makeJsonResp(http::status::bad_request,
+                                          {{"error", "invalid_backend_options"}}, rc.cors));
+                        return true;
+                    }
+                    backendOptions = std::move(parsed);
+                } else {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                      {{"error", "invalid_backend_options"}}, rc.cors));
+                    return true;
+                }
+            }
+            const std::string b64 = body.value("contentBase64", "");
+            if (!b64.empty()) {
+                auto decoded = framedag_auth::base64Decode(b64);
+                if (!decoded) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                      {{"error", "invalid_base64"}}, rc.cors));
+                    return true;
+                }
+                rawBytes = std::move(*decoded);
+            } else if (body.contains("localPath") && body["localPath"].is_string()) {
+                rawBytes = readFileBytes(body["localPath"].get<std::string>());
+            }
+        } else {
+            rawBytes = rc.req.body();
+            if (rc.query.count("name")) name = rc.query["name"];
+            if (rc.query.count("task")) task = rc.query["task"];
+            if (rc.query.count("runtime")) runtime = rc.query["runtime"];
+            if (rc.query.count("device")) device = rc.query["device"];
+            if (rc.query.count("precision")) precision = rc.query["precision"];
+        }
+
+        if (rawBytes.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "empty_model_content"}},
+                              rc.cors));
+            return true;
+        }
+
+        auto lowerStr = [](std::string v) {
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return v;
+        };
+        runtime = lowerStr(runtime);
+        device = lowerStr(device);
+        precision = lowerStr(precision);
+        framework = lowerStr(framework);
+        static const std::set<std::string> kRuntimes = {
+            "onnxruntime", "tensorrt", "openvino", "libtorch", "executorch",
+            "tflite", "ncnn", "mnn", "tvm", "other"};
+        if (!kRuntimes.count(runtime)) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_runtime"}}, rc.cors));
+            return true;
+        }
+        static const std::set<std::string> kPrecisions = {
+            "fp32", "fp16", "bf16", "int8", "int4", "auto"};
+        if (!kPrecisions.count(precision)) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_precision"}}, rc.cors));
+            return true;
+        }
+        if (device.empty() || device.size() > 32 ||
+            !std::all_of(device.begin(), device.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '-';
+            })) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_device"}}, rc.cors));
+            return true;
+        }
+
+        const std::string filePath =
+            (std::filesystem::path(m_cfg.dataDir) / "models" / (modelId + ".onnx")).string();
+        if (!writeFileBytes(filePath, rawBytes.data(), rawBytes.size())) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                              {{"error", "failed_to_save_model"}}, rc.cors));
+            return true;
+        }
+        const std::string sha = framedag_auth::sha256Hex(rawBytes);
+        const std::string cacheKey =
+            "ck_" + framedag_auth::sha256Hex(sha + "|" + runtime + "|" + device + "|" +
+                                              precision + "|" + backendOptions.dump())
+                        .substr(0, 24);
+        nlohmann::json modelDoc = {
+            {"id", modelId},
+            {"name", name},
+            {"version", version},
+            {"task", task},
+            {"framework", framework},
+            {"filePath", filePath},
+            {"sha256", sha},
+            {"sizeBytes", static_cast<int64_t>(rawBytes.size())},
+            {"inputShapes", nlohmann::json::array()},
+            {"outputShapes", nlohmann::json::array()},
+            {"labels", labels},
+            {"runtime", runtime},
+            {"device", device},
+            {"precision", precision},
+            {"backendOptions", backendOptions},
+            {"cacheKey", cacheKey},
+            {"createdAt", nowMs()},
+        };
+        if (!m_store.insertModel(modelDoc)) {
+            spdlog::warn("Persistence operation failed: {}", "insertModel");
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "model.upload", modelId,
+                               "ok", name)) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created, modelDoc, rc.cors));
+        return true;
+    }
+    {
+        static const std::regex mdlRe("^/v1/models/([^/]+)$");
+        static const std::regex mdlBmRe("^/v1/models/([^/]+)/benchmark$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, mdlRe)) {
+            if (!rc.requireScope("models:read")) return true;
+            auto mdl = m_store.findModel(m[1].str());
+            if (!mdl) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *mdl, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, mdlRe)) {
+            if (!rc.requireScope("models:write")) return true;
+            auto mdl = m_store.findModel(m[1].str());
+            if (mdl) {
+                std::error_code ec;
+                const std::string filePath = mdl->value("filePath", "");
+                if (!std::filesystem::remove(filePath, ec) && ec) {
+                    spdlog::warn("Failed to remove model file {}: {}", filePath, ec.message());
+                }
+            }
+            const bool ok = m_store.deleteModel(m[1].str());
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, mdlBmRe)) {
+            if (!rc.requireScope("models:write")) return true;
+            auto mdl = m_store.findModel(m[1].str());
+            if (!mdl) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "model_not_found"}},
+                                  rc.cors));
+                return true;
+            }
+            auto w = m_store.pickActiveWorker();
+            if (!w) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string modelRuntime = mdl->value("runtime", "onnxruntime");
+            const std::string modelDevice = mdl->value("device", "cpu");
+            const std::string defaultBackend =
+                (modelRuntime.empty() || modelRuntime == "onnxruntime")
+                    ? (modelDevice.empty() ? "cpu" : modelDevice)
+                    : modelRuntime;
+            const std::string requestedBackend = body.value("backend", defaultBackend);
+            nlohmann::json backendOptions =
+                body.contains("backendOptions")
+                    ? body["backendOptions"]
+                    : mdl->value("backendOptions", nlohmann::json::object());
+            if (backendOptions.is_string()) {
+                auto parsed = nlohmann::json::parse(
+                    backendOptions.get<std::string>(), nullptr, false);
+                backendOptions = (parsed.is_discarded() || !parsed.is_object())
+                                     ? nlohmann::json::object()
+                                     : parsed;
+            }
+            if (!backendOptions.is_object()) backendOptions = nlohmann::json::object();
+            auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
+            grpc::ClientContext ctx;
+            setRpcDeadline(ctx, std::chrono::seconds(30));
+            framedag::worker::BenchmarkModelRequest breq;
+            breq.set_model_id(m[1].str());
+            breq.set_model_path(mdl->value("filePath", ""));
+            breq.set_backend(requestedBackend);
+            breq.set_backend_options_json(backendOptions.dump());
+            breq.set_input_width(body.value("inputWidth", 64));
+            breq.set_input_height(body.value("inputHeight", 64));
+            breq.set_warmup_runs(body.value("warmupRuns", 3));
+            breq.set_benchmark_runs(body.value("benchmarkRuns", 10));
+            framedag::worker::BenchmarkModelReply brep;
+            auto status = stub->BenchmarkModel(&ctx, breq, &brep);
+            if (!status.ok() || !brep.ok()) {
+                rc.send(makeJsonResp(
+                    http::status::bad_gateway,
+                    {{"error", "benchmark_failed"},
+                     {"detail", status.ok() ? brep.error() : status.error_message()}},
+                    rc.cors));
+                return true;
+            }
+            const std::string resolvedBackend =
+                brep.resolved_backend().empty() ? brep.backend() : brep.resolved_backend();
+            nlohmann::json rec = {
+                {"id", "bm_" + framedag_auth::randomHex(6)},
+                {"modelId", m[1].str()},
+                {"backend", resolvedBackend},
+                {"requestedBackend", requestedBackend},
+                {"workerId", w->id},
+                {"fps", brep.fps()},
+                {"p50Ms", brep.p50_ms()},
+                {"p95Ms", brep.p95_ms()},
+                {"p99Ms", brep.p99_ms()},
+                {"inputWidth", breq.input_width()},
+                {"inputHeight", breq.input_height()},
+                {"inputNames", parseJsonSafe(brep.input_names_json(), nlohmann::json::array())},
+                {"outputNames", parseJsonSafe(brep.output_names_json(), nlohmann::json::array())},
+                {"inputShapes", parseJsonSafe(brep.input_shapes_json(), nlohmann::json::array())},
+                {"outputShapes", parseJsonSafe(brep.output_shapes_json(), nlohmann::json::array())},
+                {"createdAt", nowMs()},
+            };
+            if (!m_store.insertModelBenchmark(rec)) {
+                spdlog::warn("Persistence operation failed: {}", "insertModelBenchmark");
+            }
+            rc.send(makeJsonResp(http::status::ok, rec, rc.cors));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
+    // Pipelines
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/pipelines") {
+        if (!rc.requireScope("pipelines:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"pipelines", m_store.listPipelines()}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/pipelines") {
+        if (!rc.requireScope("pipelines:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string id = body.value("id", "pipe_" + framedag_auth::randomHex(6));
+        auto dag = body.contains("dag") ? body["dag"] : body;
+        framedag_core::DagSpec parsed;
+        std::string verr;
+        if (!framedag_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                              {{"error", "invalid_dag"}, {"detail", verr}}, rc.cors));
+            return true;
+        }
+        nlohmann::json doc = {
+            {"id", id},
+            {"name", body.value("name", parsed.name.empty() ? id : parsed.name)},
+            {"description", body.value("description", "")},
+            {"dag", dag},
+        };
+        if (!m_store.insertPipeline(doc, body.value("note", "created"))) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "pipeline_exists"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "pipeline.create", id,
+                               "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created, *m_store.findPipeline(id), rc.cors));
+        return true;
+    }
+    {
+        static const std::regex pipeRe("^/v1/pipelines/([^/]+)$");
+        static const std::regex pipeDbgRe("^/v1/pipelines/([^/]+)/debug-frame$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, pipeRe)) {
+            if (!rc.requireScope("pipelines:read")) return true;
+            auto p = m_store.findPipeline(m[1].str());
+            if (!p) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *p, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::put && std::regex_match(rc.path, m, pipeRe)) {
+            if (!rc.requireScope("pipelines:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            auto existing = m_store.findPipeline(m[1].str());
+            if (!existing) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            auto dag = body.contains("dag") ? body["dag"] : (*existing)["dag"];
+            framedag_core::DagSpec parsed;
+            std::string verr;
+            if (!framedag_core::DagSpec::parseAndValidate(dag, parsed, verr)) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                  {{"error", "invalid_dag"}, {"detail", verr}}, rc.cors));
+                return true;
+            }
+            if (!m_store.updatePipeline(
+                m[1].str(), body.value("name", existing->value("name", "")),
+                body.value("description", existing->value("description", "")), dag.dump(),
+                body.value("note", "updated"))) {
+                spdlog::warn("Persistence operation failed: {}", "updatePipeline");
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "pipeline.update",
+                                   m[1].str(), "ok")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findPipeline(m[1].str()), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, pipeRe)) {
+            if (!rc.requireScope("pipelines:write")) return true;
+            const bool ok = m_store.deletePipeline(m[1].str());
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, pipeDbgRe)) {
+            if (!rc.requireScope("pipelines:read")) return true;
+            auto p = m_store.findPipeline(m[1].str());
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            if (!p && !body.contains("dag")) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "pipeline_not_found"}},
+                                  rc.cors));
+                return true;
+            }
+            auto w = m_store.pickActiveWorker();
+            if (!w) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            std::string imageBytes;
+            if (body.contains("imageBase64") && body["imageBase64"].is_string()) {
+                auto dec = framedag_auth::base64Decode(body["imageBase64"].get<std::string>());
+                if (dec) imageBytes = std::move(*dec);
+            }
+            auto dagJson = applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store);
+            auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
+            grpc::ClientContext ctx;
+            setRpcDeadline(ctx, std::chrono::seconds(30));
+            framedag::worker::DebugFrameRequest dreq;
+            dreq.set_pipeline_json(dagJson.dump());
+            if (!imageBytes.empty()) {
+                dreq.set_image_bytes(imageBytes.data(), imageBytes.size());
+            }
+            for (const auto& [mid, mp] : collectModelPaths()) {
+                (*dreq.mutable_model_paths())[mid] = mp;
+            }
+            framedag::worker::DebugFrameReply drep;
+            auto st = stub->DebugSingleFrame(&ctx, dreq, &drep);
+            if (!st.ok() || !drep.ok()) {
+                rc.send(makeJsonResp(
+                    http::status::bad_gateway,
+                    {{"error", "debug_frame_failed"},
+                     {"detail", st.ok() ? drep.error() : st.error_message()}},
+                    rc.cors));
+                return true;
+            }
+            nlohmann::json nodesArr = nlohmann::json::array();
+            for (const auto& n : drep.nodes()) {
+                nodesArr.push_back({
+                    {"nodeId", n.node_id()},
+                    {"nodeType", n.node_type()},
+                    {"durationUs", n.duration_us()},
+                    {"previewJpegBase64", framedag_auth::base64Encode(n.preview_jpeg())},
+                    {"annotations",
+                     parseJsonSafe(n.annotations_json(), nlohmann::json::object())},
+                    {"error", n.error()},
+                });
+            }
+            nlohmann::json eventsArr = nlohmann::json::array();
+            for (const auto& e : drep.events()) {
+                eventsArr.push_back(protoEventToPublicJson(e));
+            }
+            rc.send(makeJsonResp(
+                http::status::ok,
+                {{"ok", true},
+                 {"totalDurationUs", drep.total_duration_us()},
+                 {"imageWidth", drep.image_width()},
+                 {"imageHeight", drep.image_height()},
+                 {"nodes", std::move(nodesArr)},
+                 {"events", std::move(eventsArr)},
+                 {"finalAnnotations",
+                  parseJsonSafe(drep.final_annotations_json(), nlohmann::json::object())}},
+                rc.cors));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
+    // Deployments
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/deployments") {
+        if (!rc.requireScope("deployments:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"deployments", m_store.listDeployments()}},
+                          rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/deployments") {
+        if (!rc.requireScope("deployments:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string pipeId = body.value("pipelineId", "");
+        auto pipe = m_store.findPipeline(pipeId);
+        if (!pipe) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "pipeline_not_found"}},
+                              rc.cors));
+            return true;
+        }
+        auto w = body.contains("workerId") && !body["workerId"].get<std::string>().empty()
+                     ? m_store.findWorker(body["workerId"].get<std::string>())
+                     : m_store.pickActiveWorker();
+        if (!w) {
+            rc.send(makeJsonResp(http::status::service_unavailable,
+                              {{"error", "no_worker_available"}}, rc.cors));
+            return true;
+        }
+        const std::string depId = body.value("id", "dep_" + framedag_auth::randomHex(6));
+        const auto inputDefs = extractDeploymentInputs(body);
+        const std::string streamId = inputDefs.empty() ? "" : inputDefs.front().second;
+        nlohmann::json inputsJson = nlohmann::json::array();
+        nlohmann::json sourceInputsJson = nlohmann::json::array();
+        for (const auto& [name, sid] : inputDefs) {
+            inputsJson.push_back({{"name", name}, {"streamId", sid}});
+            sourceInputsJson.push_back({{"name", name}, {"stream_id", sid}});
+        }
+        const std::string policyId = body.value("policyId", "");
+        auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
+        if (!inputDefs.empty() && dag.contains("nodes") && dag["nodes"].is_array()) {
+            for (auto& n : dag["nodes"]) {
+                if (n.value("type", "").rfind("source.", 0) == 0) {
+                    n["type"] = "source.managed_stream";
+                    n["config"] = {{"stream_id", streamId}};
+                    if (inputDefs.size() > 1) {
+                        n["config"]["inputs"] = sourceInputsJson;
+                    }
+                    break;
+                }
+            }
+        }
+        nlohmann::json polDoc = nlohmann::json::object();
+        if (!policyId.empty()) {
+            if (auto p = m_store.findPolicy(policyId)) polDoc = *p;
+        }
+        const auto initEval = m_policyEngine.evaluate(
+            depId, polDoc, true, nlohmann::json::object(), nowMs());
+
+        nlohmann::json doc = {
+            {"id", depId},
+            {"name", body.value("name", pipe->value("name", depId))},
+            {"pipelineId", pipeId},
+            {"workerId", w->id},
+            {"status", "stopped"},
+            {"dag", dag},
+            {"streamId", streamId},
+            {"inputs", inputsJson},
+            {"policyId", policyId},
+            {"activationState", initEval.activationState},
+            {"activationReason", initEval.reason},
+        };
+        if (!m_store.insertDeployment(doc)) {
+            spdlog::warn("Persistence operation failed: {}", "insertDeployment");
+        }
+        if (body.value("autoStart", true)) {
+            auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
+            grpc::ClientContext ctx;
+            setRpcDeadline(ctx, std::chrono::seconds(10));
+            framedag::worker::DeployRequest dreq;
+            dreq.set_deployment_id(depId);
+            dreq.set_pipeline_id(pipeId);
+            dreq.set_pipeline_json(applyModelMetadata(dag, m_store).dump());
+            for (const auto& [mid, mp] : collectModelPaths()) {
+                (*dreq.mutable_model_paths())[mid] = mp;
+            }
+            fillDeploymentInputsProto(body, &dreq);
+            auto* ia = dreq.mutable_initial_activation();
+            ia->set_deployment_id(depId);
+            ia->set_active(initEval.active);
+            ia->set_target_fps(initEval.targetFps);
+            ia->set_alert_enabled(initEval.alertEnabled);
+            ia->set_activation_state(initEval.activationState);
+            ia->set_reason(initEval.reason);
+            ia->set_motion_config_json(initEval.motionConfig.dump());
+
+            framedag::common::StatusReply drep;
+            auto st = stub->DeployPipeline(&ctx, dreq, &drep);
+            if (st.ok() && drep.ok()) {
+                if (!m_store.updateDeploymentStatus(depId, "running")) {
+                    spdlog::warn("Persistence operation failed: {}", "updateDeploymentStatus");
+                }
+            } else {
+                if (!m_store.updateDeploymentStatus(depId, "error")) {
+                    spdlog::warn("Persistence operation failed: {}", "updateDeploymentStatus");
+                }
+            }
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "deployment.create",
+                               depId, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created, *m_store.findDeployment(depId), rc.cors));
+        return true;
+    }
+    {
+        static const std::regex depRe("^/v1/deployments/([^/]+)$");
+        static const std::regex depActRe("^/v1/deployments/([^/]+)/(start|stop)$");
+        static const std::regex depPatchRe("^/v1/deployments/([^/]+)/nodes/([^/]+)$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, depRe)) {
+            if (!rc.requireScope("deployments:read")) return true;
+            auto d = m_store.findDeployment(m[1].str());
+            if (!d) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *d, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, depRe)) {
+            if (!rc.requireScope("deployments:write")) return true;
+            auto d = m_store.findDeployment(m[1].str());
+            if (d) {
+                auto waddr = resolveWorkerAddress(d->value("workerId", ""));
+                if (!waddr.empty()) {
+                    auto stub = getWorkerStub(waddr);
+                    grpc::ClientContext ctx;
+                    setRpcDeadline(ctx, std::chrono::seconds(5));
+                    framedag::worker::StopDeployRequest sreq;
+                    sreq.set_deployment_id(m[1].str());
+                    framedag::common::StatusReply srep;
+                    stub->StopPipeline(&ctx, sreq, &srep);
+                }
+            }
+            const bool ok = m_store.deleteDeployment(m[1].str());
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, depActRe)) {
+            if (!rc.requireScope("deployments:write")) return true;
+            const std::string depId = m[1].str();
+            const std::string act = m[2].str();
+            auto d = m_store.findDeployment(depId);
+            if (!d) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            auto waddr = resolveWorkerAddress(d->value("workerId", ""));
+            if (waddr.empty()) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            auto stub = getWorkerStub(waddr);
+            grpc::ClientContext ctx;
+            setRpcDeadline(ctx, act == "start" ? std::chrono::seconds(10)
+                                               : std::chrono::seconds(5));
+            framedag::common::StatusReply rep;
+            grpc::Status st;
+            if (act == "start") {
+                framedag::worker::DeployRequest dreq;
+                dreq.set_deployment_id(depId);
+                dreq.set_pipeline_id(d->value("pipelineId", ""));
+                dreq.set_pipeline_json(applyModelMetadata((*d)["dag"], m_store).dump());
+                for (const auto& [mid, mp] : collectModelPaths()) {
+                    (*dreq.mutable_model_paths())[mid] = mp;
+                }
+                fillDeploymentInputsProto(*d, &dreq);
+                if (d->contains("activationState") || d->contains("activationReason")) {
+                    auto* ia = dreq.mutable_initial_activation();
+                    ia->set_deployment_id(depId);
+                    ia->set_active(d->value("activationState", "ACTIVE") == "ACTIVE");
+                    ia->set_alert_enabled(true);
+                    ia->set_activation_state(d->value("activationState", "ACTIVE"));
+                    ia->set_reason(d->value("activationReason", "always_active"));
+                }
+                st = stub->DeployPipeline(&ctx, dreq, &rep);
+                if (st.ok() && rep.ok()) m_store.updateDeploymentStatus(depId, "running");
+            } else {
+                framedag::worker::StopDeployRequest sreq;
+                sreq.set_deployment_id(depId);
+                st = stub->StopPipeline(&ctx, sreq, &rep);
+                if (st.ok()) m_store.updateDeploymentStatus(depId, "stopped");
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                   "deployment." + act, depId,
+                                   (st.ok() && rep.ok()) ? "ok" : "error")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            if (!st.ok() || !rep.ok()) {
+                rc.send(makeJsonResp(
+                    http::status::bad_gateway,
+                    {{"error", act + "_failed"},
+                     {"detail", st.ok() ? rep.message() : st.error_message()}},
+                    rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::patch && std::regex_match(rc.path, m, depPatchRe)) {
+            if (!rc.requireScope("deployments:write")) return true;
+            const std::string depId = m[1].str();
+            const std::string nodeId = m[2].str();
+            auto d = m_store.findDeployment(depId);
+            if (!d) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            nlohmann::json patch;
+            if (!rc.parseBody(patch)) return true;
+            // Persist patched node config into deployment DAG
+            auto dag = (*d)["dag"];
+            if (dag.contains("nodes") && dag["nodes"].is_array()) {
+                for (auto& n : dag["nodes"]) {
+                    if (n.value("id", "") == nodeId) {
+                        if (!n.contains("config") || !n["config"].is_object()) {
+                            n["config"] = nlohmann::json::object();
+                        }
+                        for (auto it = patch.begin(); it != patch.end(); ++it) {
+                            n["config"][it.key()] = it.value();
+                        }
+                    }
+                }
+                if (!m_store.updateDeploymentDag(depId, dag.dump())) {
+                    spdlog::warn("Persistence operation failed: {}", "updateDeploymentDag");
+                }
+            }
+            // Forward live hot-update to worker if running
+            bool liveUpdated = false;
+            std::string detail;
+            if (d->value("status", "") == "running") {
+                auto waddr = resolveWorkerAddress(d->value("workerId", ""));
+                if (!waddr.empty()) {
+                    auto stub = getWorkerStub(waddr);
+                    grpc::ClientContext ctx;
+                    setRpcDeadline(ctx, std::chrono::seconds(5));
+                    framedag::worker::UpdateNodeConfigRequest ureq;
+                    ureq.set_deployment_id(depId);
+                    ureq.set_node_id(nodeId);
+                    ureq.set_patch_json(patch.dump());
+                    framedag::common::StatusReply urep;
+                    auto st = stub->UpdateNodeConfig(&ctx, ureq, &urep);
+                    liveUpdated = st.ok() && urep.ok();
+                    detail = st.ok() ? urep.message() : st.error_message();
+                }
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                   "deployment.node_patch", depId + "/" + nodeId, "ok")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok,
+                              {{"ok", true},
+                               {"liveUpdated", liveUpdated},
+                               {"detail", detail},
+                               {"deployment", *m_store.findDeployment(depId)}},
+                              rc.cors));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleEventRoutes(RequestContext& rc) {
+    // Events (unified Event v1 query, analytics, export, artifacts & subscriptions)
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/events") {
+        if (!rc.requireScope("events:read")) return true;
+        framedag_cp::EventQuery q;
+        q.deploymentId = rc.query.count("deploymentId") ? rc.query["deploymentId"] : "";
+        q.pipelineId = rc.query.count("pipelineId") ? rc.query["pipelineId"] : "";
+        q.kind = rc.query.count("kind") ? rc.query["kind"] : "";
+        q.eventType = rc.query.count("eventType") ? rc.query["eventType"]
+                                               : (rc.query.count("event_type") ? rc.query["event_type"] : "");
+        q.category = rc.query.count("category") ? rc.query["category"] : "";
+        q.severity = rc.query.count("severity") ? rc.query["severity"] : "";
+        q.sourceRuntime = rc.query.count("sourceRuntime") ? rc.query["sourceRuntime"]
+                                                       : (rc.query.count("source_runtime") ? rc.query["source_runtime"] : "");
+        q.sourceBackend = rc.query.count("sourceBackend") ? rc.query["sourceBackend"]
+                                                       : (rc.query.count("source_backend") ? rc.query["source_backend"] : "");
+        q.operatorType = rc.query.count("operatorType") ? rc.query["operatorType"]
+                                                     : (rc.query.count("operator_type") ? rc.query["operator_type"] : "");
+        q.nodeId = rc.query.count("nodeId") ? rc.query["nodeId"] : (rc.query.count("node_id") ? rc.query["node_id"] : "");
+        q.streamId = rc.query.count("streamId") ? rc.query["streamId"] : (rc.query.count("stream_id") ? rc.query["stream_id"] : "");
+        q.label = rc.query.count("label") ? rc.query["label"] : "";
+        q.groupKey = rc.query.count("groupKey") ? rc.query["groupKey"] : (rc.query.count("group_key") ? rc.query["group_key"] : "");
+        q.search = rc.query.count("search") ? rc.query["search"] : (rc.query.count("q") ? rc.query["q"] : "");
+        q.order = rc.query.count("order") ? rc.query["order"] : "desc";
+        int64_t limitVal = 100, offsetVal = 0, fromMsVal = 0, toMsVal = 0;
+        if (!rc.queryInt("limit", 100, 1, 5000, limitVal) ||
+            !rc.queryInt("offset", 0, 0, 100000000, offsetVal) ||
+            !rc.queryInt("fromMs", 0, 0, std::numeric_limits<int64_t>::max(), fromMsVal) ||
+            !rc.queryInt("toMs", 0, 0, std::numeric_limits<int64_t>::max(), toMsVal)) {
+            return true;
+        }
+        double minConf = -1.0;
+        double maxConf = -1.0;
+        if (!rc.queryDouble("minConfidence", -1.0, minConf) ||
+            !rc.queryDouble("maxConfidence", -1.0, maxConf)) {
+            return true;
+        }
+        q.limit = static_cast<int>(limitVal);
+        q.offset = static_cast<int>(offsetVal);
+        q.minConfidence = minConf;
+        q.maxConfidence = maxConf;
+        q.fromMs = fromMsVal;
+        q.toMs = toMsVal;
+        int total = 0;
+        auto events = m_store.listEvents(q, &total);
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"events", events},
+                           {"total", total},
+                           {"count", events.size()},
+                           {"limit", q.limit},
+                           {"offset", q.offset}},
+                          rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/events/stats") {
+        if (!rc.requireScope("events:read")) return true;
+        framedag_cp::EventQuery q;
+        q.deploymentId = rc.query.count("deploymentId") ? rc.query["deploymentId"] : "";
+        q.pipelineId = rc.query.count("pipelineId") ? rc.query["pipelineId"] : "";
+        q.kind = rc.query.count("kind") ? rc.query["kind"] : "";
+        q.eventType = rc.query.count("eventType") ? rc.query["eventType"] : "";
+        q.category = rc.query.count("category") ? rc.query["category"] : "";
+        q.severity = rc.query.count("severity") ? rc.query["severity"] : "";
+        q.sourceRuntime = rc.query.count("sourceRuntime") ? rc.query["sourceRuntime"] : "";
+        q.sourceBackend = rc.query.count("sourceBackend") ? rc.query["sourceBackend"] : "";
+        q.operatorType = rc.query.count("operatorType") ? rc.query["operatorType"] : "";
+        q.nodeId = rc.query.count("nodeId") ? rc.query["nodeId"] : "";
+        q.streamId = rc.query.count("streamId") ? rc.query["streamId"] : "";
+        q.label = rc.query.count("label") ? rc.query["label"] : "";
+        q.search = rc.query.count("search") ? rc.query["search"] : "";
+        int64_t bucketMs = 60000;
+        if (!rc.queryInt("bucketMs", 60000, 1000, 86400000, bucketMs)) return true;
+        auto stats = m_store.queryEventStats(q, bucketMs);
+        rc.send(makeJsonResp(http::status::ok, stats, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/events/export") {
+        if (!rc.requireScope("events:read")) return true;
+        framedag_cp::EventQuery q;
+        q.deploymentId = rc.query.count("deploymentId") ? rc.query["deploymentId"] : "";
+        q.eventType = rc.query.count("eventType") ? rc.query["eventType"] : "";
+        q.kind = rc.query.count("kind") ? rc.query["kind"] : "";
+        q.severity = rc.query.count("severity") ? rc.query["severity"] : "";
+        q.search = rc.query.count("search") ? rc.query["search"] : "";
+        int64_t fromMsVal = 0, toMsVal = 0, limitVal = 1000;
+        if (!rc.queryInt("fromMs", 0, 0, std::numeric_limits<int64_t>::max(), fromMsVal) ||
+            !rc.queryInt("toMs", 0, 0, std::numeric_limits<int64_t>::max(), toMsVal) ||
+            !rc.queryInt("limit", 1000, 1, 5000, limitVal)) {
+            return true;
+        }
+        q.fromMs = fromMsVal;
+        q.toMs = toMsVal;
+        q.limit = static_cast<int>(limitVal);
+        const std::string fmt = rc.query.count("format") ? rc.query["format"] : "jsonl";
+        if (fmt == "json") {
+            int total = 0;
+            auto events = m_store.listEvents(q, &total);
+            rc.send(makeJsonResp(http::status::ok,
+                              {{"events", events}, {"total", total}, {"format", "json"}}, rc.cors));
+            return true;
+        }
+        auto events = m_store.listEvents(q, nullptr);
+        std::ostringstream oss;
+        for (const auto& ev : events) oss << ev.dump() << "\n";
+        rc.send(makeBinaryResp(http::status::ok, "application/x-ndjson", oss.str(), "", rc.cors));
+        return true;
+    }
+    // Event webhook subscriptions CRUD + delivery history
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/events/subscriptions") {
+        if (!rc.requireScope("events:read")) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"subscriptions", m_store.listEventSubscriptions(false)}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/events/subscriptions") {
+        if (!rc.requireScope("events:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string url = body.value("url", "");
+        if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                              {{"error", "invalid_url"},
+                               {"detail", "url must start with http:// or https://"}},
+                              rc.cors));
+            return true;
+        }
+        const std::string id = body.value("id", "sub_" + framedag_auth::randomHex(6));
+        body["id"] = id;
+        if (!m_store.insertEventSubscription(body)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                              {{"error", "insert_failed"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                               "event.subscription_create", id, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created,
+                          *m_store.findEventSubscription(id, false), rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/events/deliveries") {
+        if (!rc.requireScope("events:read")) return true;
+        const std::string evId = rc.query.count("eventId") ? rc.query["eventId"] : "";
+        const std::string epId = rc.query.count("endpointId") ? rc.query["endpointId"] : "";
+        int64_t limit = 100;
+        if (!rc.queryInt("limit", 100, 1, 1000, limit)) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"deliveries",
+                            m_store.listEventDeliveries(evId, epId, static_cast<int>(limit))}},
+                          rc.cors));
+        return true;
+    }
+    {
+        static const std::regex subItemRe("^/v1/events/subscriptions/([^/]+)$");
+        static const std::regex subDeliveriesRe("^/v1/events/subscriptions/([^/]+)/deliveries$");
+        static const std::regex subTestRe("^/v1/events/subscriptions/([^/]+)/test$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, subItemRe)) {
+            if (!rc.requireScope("events:read")) return true;
+            auto sub = m_store.findEventSubscription(m[1].str(), false);
+            if (!sub) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *sub, rc.cors));
+            return true;
+        }
+        if ((rc.req.method() == http::verb::put || rc.req.method() == http::verb::patch) &&
+            std::regex_match(rc.path, m, subItemRe)) {
+            if (!rc.requireScope("events:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            if (body.contains("url") && body["url"].is_string()) {
+                const std::string url = body["url"].get<std::string>();
+                if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+                    rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_url"}},
+                                      rc.cors));
+                    return true;
+                }
+            }
+            if (!m_store.updateEventSubscription(m[1].str(), body)) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                   "event.subscription_update", m[1].str(), "ok")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok,
+                              *m_store.findEventSubscription(m[1].str(), false), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, subItemRe)) {
+            if (!rc.requireScope("events:write")) return true;
+            const bool ok = m_store.deleteEventSubscription(m[1].str());
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
+                              {{"ok", ok}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, subDeliveriesRe)) {
+            if (!rc.requireScope("events:read")) return true;
+            int64_t limit = 100;
+            if (!rc.queryInt("limit", 100, 1, 1000, limit)) return true;
+            rc.send(makeJsonResp(http::status::ok,
+                              {{"deliveries", m_store.listEventDeliveries(
+                                                   "", m[1].str(), static_cast<int>(limit))}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, subTestRe)) {
+            if (!rc.requireScope("events:write")) return true;
+            auto sub = m_store.findEventSubscription(m[1].str(), true);
+            if (!sub) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            const std::string testEvId = "ev_test_" + framedag_auth::randomHex(4);
+            nlohmann::json testEvent = {
+                {"id", testEvId},
+                {"schemaVersion", "1.0"},
+                {"eventType", "system.webhook_test"},
+                {"category", "system"},
+                {"kind", "system.webhook_test"},
+                {"severity", "info"},
+                {"label", "webhook_test"},
+                {"subject", "webhook_test"},
+                {"confidence", 1.0},
+                {"deploymentId", ""},
+                {"pipelineId", ""},
+                {"workerId", ""},
+                {"timestampMs", nowMs()},
+                {"notify", true},
+                {"hasSnapshot", false},
+                {"artifacts", nlohmann::json::array()},
+                {"tags", nlohmann::json::array({"test"})},
+                {"payload", {{"message", "FrameDAG webhook test"}}},
+                {"source", {{"runtime", "system"}, {"operatorType", "event_subscription_test"}}},
+            };
+            const std::string deliveryId = "dl_" + framedag_auth::randomHex(8);
+            const nlohmann::json payload =
+                framedag_cp::buildWebhookPayload(testEvent, deliveryId, 1, nowMs());
+            auto res = framedag_cp::postEventWebhook(
+                sub->value("url", ""), payload.dump(), sub->value("secret", ""),
+                sub->value("headers", nlohmann::json::object()),
+                sub->value("timeoutMs", 3000), testEvId, "system.webhook_test", deliveryId);
+            if (!m_store.insertEventDelivery({
+                    {"id", deliveryId},
+                    {"eventId", testEvId},
+                    {"endpointId", sub->value("id", "")},
+                    {"eventType", "system.webhook_test"},
+                    {"status", res.ok ? "delivered" : "failed"},
+                    {"attempts", 1},
+                    {"httpStatus", res.httpStatus},
+                    {"responseBody", res.responseBody},
+                    {"error", res.error},
+                    {"createdAtMs", nowMs()},
+                    {"deliveredAtMs", res.ok ? nowMs() : 0},
+                })) {
+                spdlog::warn("Failed to persist webhook test delivery {}", deliveryId);
+            }
+            rc.send(makeJsonResp(res.ok ? http::status::ok : http::status::bad_gateway,
+                              {{"ok", res.ok},
+                               {"httpStatus", res.httpStatus},
+                               {"responseBody", res.responseBody},
+                               {"error", res.error}},
+                              rc.cors));
+            return true;
+        }
+    }
+    {
+        static const std::regex evItemRe("^/v1/events/([^/]+)$");
+        static const std::regex evSnapRe("^/v1/events/([^/]+)/snapshot$");
+        static const std::regex evFbRe("^/v1/events/([^/]+)/feedback$");
+        static const std::regex evArtifactRe("^/v1/events/([^/]+)/artifacts/([^/]+)$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, evItemRe)) {
+            if (!rc.requireScope("events:read")) return true;
+            auto ev = m_store.findEvent(m[1].str());
+            if (!ev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, rc.cors));
+                return true;
+            }
+            auto out = *ev;
+            out.erase("snapshotPath");
+            rc.send(makeJsonResp(http::status::ok, out, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, evItemRe)) {
+            if (!rc.requireScope("events:write")) return true;
+            auto ev = m_store.findEvent(m[1].str());
+            if (!ev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, rc.cors));
+                return true;
+            }
+            const std::string sp = ev->value("snapshotPath", "");
+            const bool ok = m_store.deleteEvent(m[1].str());
+            if (ok && !sp.empty()) {
+                std::error_code dec;
+                if (!std::filesystem::remove(sp, dec) && dec) {
+                    spdlog::warn("Failed to remove event snapshot {}: {}", sp, dec.message());
+                }
+            }
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found,
+                              {{"ok", ok}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, evSnapRe)) {
+            if (!rc.requireScope("events:read")) return true;
+            auto ev = m_store.findEvent(m[1].str());
+            if (!ev || ev->value("snapshotPath", "").empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "snapshot_not_found"}},
+                                  rc.cors));
+                return true;
+            }
+            auto bytes = readFileBytes(ev->value("snapshotPath", ""));
+            if (bytes.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "snapshot_missing"}},
+                                  rc.cors));
+                return true;
+            }
+            rc.send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, evArtifactRe)) {
+            if (!rc.requireScope("events:read")) return true;
+            auto ev = m_store.findEvent(m[1].str());
+            if (!ev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}}, rc.cors));
+                return true;
+            }
+            const std::string kind = m[2].str();
+            std::string artifactPath;
+            std::string mime = "application/octet-stream";
+            for (const auto& a : (*ev)["artifacts"]) {
+                if (a.is_object() && a.value("kind", "") == kind) {
+                    artifactPath = a.value("path", "");
+                    if (!a.value("mimeType", "").empty()) mime = a.value("mimeType", "");
+                    break;
+                }
+            }
+            if (artifactPath.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "artifact_not_found"}},
+                                  rc.cors));
+                return true;
+            }
+            std::error_code pe;
+            auto canon = std::filesystem::weakly_canonical(artifactPath, pe);
+            auto rootAllows = [](const std::string& p, const std::string& root) {
+                if (root.empty()) return false;
+                if (p == root) return true;
+                std::string prefix = root;
+                if (prefix.back() != '/') prefix.push_back('/');
+                return p.rfind(prefix, 0) == 0;
+            };
+            const std::string cp = pe ? artifactPath : canon.string();
+            bool allowed = false;
+            auto dataRoot = std::filesystem::weakly_canonical(m_cfg.dataDir, pe);
+            if (!pe && rootAllows(cp, dataRoot.string())) allowed = true;
+            if (!allowed && cp.rfind("/tmp/framedag_", 0) == 0) allowed = true;
+            if (const char* envRoots = std::getenv("FRAMEDAG_ARTIFACT_ROOTS");
+                !allowed && envRoots && *envRoots) {
+                std::string roots = envRoots;
+                size_t pos = 0;
+                while (pos <= roots.size()) {
+                    size_t sep = roots.find(':', pos);
+                    std::string r = roots.substr(
+                        pos, sep == std::string::npos ? std::string::npos : sep - pos);
+                    if (!r.empty()) {
+                        std::error_code re;
+                        auto canonicalRoot = std::filesystem::weakly_canonical(r, re);
+                        if (!re && rootAllows(cp, canonicalRoot.string())) {
+                            allowed = true;
+                            break;
+                        }
+                    }
+                    if (sep == std::string::npos) break;
+                    pos = sep + 1;
+                }
+            }
+            if (!allowed) {
+                rc.send(makeJsonResp(http::status::forbidden,
+                                  {{"error", "artifact_outside_allowed_roots"}}, rc.cors));
+                return true;
+            }
+            auto bytes = readFileBytes(cp);
+            if (bytes.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "artifact_missing"}},
+                                  rc.cors));
+                return true;
+            }
+            rc.send(makeBinaryResp(http::status::ok, mime, std::move(bytes), "", rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, evFbRe)) {
+            if (!rc.requireScope("events:write")) return true;
+            auto ev = m_store.findEvent(m[1].str());
+            if (!ev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "event_not_found"}},
+                                  rc.cors));
+                return true;
+            }
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string fb = body.value("feedback", "confirm");
+            const bool addHard = (fb == "add_hard_example" || body.value("addHardExample", false));
+            if (!m_store.updateEventFeedback(m[1].str(), fb, addHard)) {
+                spdlog::warn("Failed to persist event feedback for {}", m[1].str());
+            }
+            if (addHard && !ev->value("snapshotPath", "").empty()) {
+                const std::string hxId = "hx_" + framedag_auth::randomHex(6);
+                const std::string dstPath =
+                    (std::filesystem::path(m_cfg.dataDir) / "hard_examples" / (hxId + ".jpg"))
+                        .string();
+                std::error_code ec;
+                if (!std::filesystem::copy_file(ev->value("snapshotPath", ""), dstPath,
+                                                std::filesystem::copy_options::overwrite_existing,
+                                                ec)) {
+                    spdlog::warn("Failed to copy hard example snapshot to {}: {}", dstPath,
+                                 ec.message());
+                }
+                if (!m_store.insertHardExample({
+                        {"id", hxId},
+                        {"eventId", m[1].str()},
+                        {"pipelineId", ev->value("pipelineId", "")},
+                        {"deploymentId", ev->value("deploymentId", "")},
+                        {"label", ev->value("label", "unknown")},
+                        {"confidence", ev->value("confidence", 0.0)},
+                        {"imagePath", dstPath},
+                        {"imageWidth", ev->value("imageWidth", 0)},
+                        {"imageHeight", ev->value("imageHeight", 0)},
+                        {"annotations", ev->value("payload", nlohmann::json::object())},
+                        {"status", "curated"},
+                        {"timestampMs", nowMs()},
+                    })) {
+                    spdlog::warn("Failed to persist hard example {}", hxId);
+                }
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findEvent(m[1].str()), rc.cors));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleHardExampleExportRoutes(RequestContext& rc) {
+    // Hard examples & dataset export
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/hard-examples") {
+        if (!rc.requireScope("events:read")) return true;
+        const std::string st = rc.query.count("status") ? rc.query["status"] : "";
+        int64_t limit = 200;
+        if (!rc.queryInt("limit", 200, 1, 1000, limit)) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"items", m_store.listHardExamples(st, static_cast<int>(limit))}},
+                          rc.cors));
+        return true;
+    }
+    {
+        static const std::regex hxImgRe("^/v1/hard-examples/([^/]+)/image$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, hxImgRe)) {
+            if (!rc.requireScope("events:read")) return true;
+            auto hx = m_store.findHardExample(m[1].str());
+            if (!hx) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            auto bytes = readFileBytes(hx->value("imagePath", ""));
+            if (bytes.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "image_missing"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", rc.cors));
+            return true;
+        }
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/hard-examples/export") {
+        if (!rc.requireScope("datasets:export")) return true;
+        const std::string fmt = rc.query.count("format") ? rc.query["format"] : "yolo";
+        auto items = m_store.listHardExamples("", 500);
+        framedag_core::ZipWriter zip;
+
+        if (fmt == "coco") {
+            nlohmann::json images = nlohmann::json::array();
+            nlohmann::json annotations = nlohmann::json::array();
+            std::unordered_map<std::string, int> catMap;
+            nlohmann::json categories = nlohmann::json::array();
+            int imgId = 1;
+            int annId = 1;
+            for (const auto& item : items) {
+                auto full = m_store.findHardExample(item.value("id", ""));
+                if (!full) continue;
+                const std::string imgBytes = readFileBytes(full->value("imagePath", ""));
+                if (imgBytes.empty()) continue;
+                const std::string fname = item.value("id", "") + ".jpg";
+                zip.addFile("images/" + fname,
+                            reinterpret_cast<const uint8_t*>(imgBytes.data()), imgBytes.size());
+                const int w = full->value("imageWidth", 640);
+                const int h = full->value("imageHeight", 360);
+                images.push_back(
+                    {{"id", imgId}, {"file_name", fname}, {"width", w}, {"height", h}});
+                auto anns = framedag_core::FramePacket::toCocoAnnotations(
+                    imgId, (*full)["annotations"], w, h, annId);
+                for (auto& a : anns) {
+                    const std::string lbl = full->value("label", "object");
+                    if (!catMap.count(lbl)) {
+                        int cid = static_cast<int>(catMap.size()) + 1;
+                        catMap[lbl] = cid;
+                        categories.push_back({{"id", cid}, {"name", lbl}});
+                    }
+                    a["category_id"] = catMap[lbl];
+                    annotations.push_back(std::move(a));
+                }
+                ++imgId;
+            }
+            if (categories.empty()) {
+                categories.push_back({{"id", 1}, {"name", "object"}});
+            }
+            nlohmann::json coco = {
+                {"images", images},
+                {"annotations", annotations},
+                {"categories", categories},
+            };
+            zip.addText("annotations/instances.json", coco.dump(2));
+        } else {
+            std::vector<std::string> classes;
+            std::unordered_map<std::string, int> clsIdx;
+            for (const auto& item : items) {
+                auto full = m_store.findHardExample(item.value("id", ""));
+                if (!full) continue;
+                const std::string imgBytes = readFileBytes(full->value("imagePath", ""));
+                if (imgBytes.empty()) continue;
+                const std::string id = item.value("id", "");
+                const std::string lbl = full->value("label", "object");
+                if (!clsIdx.count(lbl)) {
+                    clsIdx[lbl] = static_cast<int>(classes.size());
+                    classes.push_back(lbl);
+                }
+                zip.addFile("images/train/" + id + ".jpg",
+                            reinterpret_cast<const uint8_t*>(imgBytes.data()), imgBytes.size());
+                const std::string txt = framedag_core::FramePacket::toYoloTxt(
+                    (*full)["annotations"], full->value("imageWidth", 640),
+                    full->value("imageHeight", 360));
+                zip.addText("labels/train/" + id + ".txt", txt);
+            }
+            std::ostringstream yaml;
+            yaml << "path: .\ntrain: images/train\nval: images/train\nnames:\n";
+            for (size_t i = 0; i < classes.size(); ++i) {
+                yaml << "  " << i << ": " << classes[i] << "\n";
+            }
+            zip.addText("data.yaml", yaml.str());
+        }
+
+        auto zipBytes = zip.finalize();
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "dataset.export", fmt,
+                               "ok", std::to_string(items.size()) + " items")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        std::string body(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size());
+        rc.send(makeBinaryResp(http::status::ok, "application/zip", std::move(body),
+                            "attachment; filename=\"framedag_" + fmt + ".zip\"", rc.cors));
+        return true;
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleStreamRoutes(RequestContext& rc) {
+    // Streams Management
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/streams") {
+        if (!rc.requireScope("streams:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"streams", m_store.listStreams(false)}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/streams/ingest-hook") {
+        if (!rc.requireScope("streams:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string action = body.value("action", "publish");
+        const std::string sid = body.value("streamId", body.value("stream_id", ""));
+        if (sid.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "missing_stream_id"}}, rc.cors));
+            return true;
+        }
+        if (action == "publish" || action == "online") {
+            if (!m_store.findStream(sid, false)) {
+                if (!m_store.insertStream({
+                    {"id", sid},
+                    {"name", body.value("name", sid)},
+                    {"protocol", body.value("protocol", "rtsp")},
+                    {"uri", body.value("uri", "")},
+                    {"ingestMode", "push"},
+                    {"lifecycleMode", body.value("lifecycleMode", "always_on")},
+                    {"tags", body.value("tags", nlohmann::json::array({"push"}))},
+                })) {
+                    spdlog::warn("Persistence operation failed: {}", "insertStream");
+                }
+            }
+            if (!m_store.updateStreamStatus(sid, "online", body.value("fps", 0.0),
+                                       body.value<int64_t>("bitrateKbps", 0),
+                                       body.value("width", 0), body.value("height", 0),
+                                       body.value("codec", ""), "", nowMs())) {
+                spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+            }
+        } else {
+            if (!m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", "push_disconnected", 0)) {
+                spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+            }
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"ok", true}, {"streamId", sid}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/streams") {
+        if (!rc.requireScope("streams:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(6));
+        body["id"] = sid;
+        if (!m_store.insertStream(body)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "stream_exists"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "stream.create", sid,
+                               "ok", body.value("protocol", "rtsp"))) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created, *m_store.findStream(sid, false), rc.cors));
+        return true;
+    }
+    {
+        static const std::regex strRe("^/v1/streams/([^/]+)$");
+        static const std::regex strProbeRe("^/v1/streams/([^/]+)/probe$");
+        static const std::regex strActRe("^/v1/streams/([^/]+)/(start|stop)$");
+        static const std::regex strSnapRe("^/v1/streams/([^/]+)/snapshot$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, strRe)) {
+            if (!rc.requireScope("streams:read")) return true;
+            auto s = m_store.findStream(m[1].str(), false);
+            if (!s) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *s, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::put && std::regex_match(rc.path, m, strRe)) {
+            if (!rc.requireScope("streams:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            if (!m_store.updateStream(m[1].str(), body)) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "stream.update",
+                                   m[1].str(), "ok")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findStream(m[1].str(), false), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, strRe)) {
+            if (!rc.requireScope("streams:write")) return true;
+            const std::string sid = m[1].str();
+            auto s = m_store.findStream(sid, false);
+            if (s) {
+                auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+                if (!waddr.empty()) {
+                    auto stub = getWorkerStub(waddr);
+                    grpc::ClientContext ctx;
+                    setRpcDeadline(ctx, std::chrono::seconds(5));
+                    framedag::worker::StreamIdRequest sr;
+                    sr.set_stream_id(sid);
+                    framedag::common::StatusReply rep;
+                    stub->StopStream(&ctx, sr, &rep);
+                }
+            }
+            const bool ok = m_store.deleteStream(sid);
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "stream.delete", sid,
+                                   ok ? "ok" : "not_found")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, strProbeRe)) {
+            if (!rc.requireScope("streams:write")) return true;
+            const std::string sid = m[1].str();
+            auto s = m_store.findStream(sid, true);
+            if (!s) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            auto waddr = resolveWorkerAddress(s->value("workerId", ""));
+            if (waddr.empty()) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            auto stub = getWorkerStub(waddr);
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
+            framedag::worker::ProbeStreamRequest preq;
+            preq.set_stream_id(sid);
+            preq.set_protocol(s->value("protocol", "test_pattern"));
+            preq.set_uri(s->value("uri", ""));
+            preq.set_auth_json(s->value("auth", nlohmann::json::object()).dump());
+            preq.set_extra_json(s->value("extra", nlohmann::json::object()).dump());
+            preq.set_timeout_ms(8000);
+            framedag::worker::ProbeStreamReply prep;
+            auto st = stub->ProbeStream(&ctx, preq, &prep);
+            if (!st.ok() || !prep.ok()) {
+                const std::string emsg = st.ok() ? prep.error() : st.error_message();
+                if (!m_store.updateStreamStatus(sid, "error", 0, 0, 0, 0, "", emsg, 0)) {
+                    spdlog::warn("Persistence operation failed: {}", "updateStreamStatus");
+                }
+                rc.send(makeJsonResp(http::status::bad_gateway,
+                                  {{"ok", false}, {"error", "probe_failed"}, {"detail", emsg}},
+                                  rc.cors));
+                return true;
+            }
+            const auto& info = prep.info();
+            if (!info.first_frame_jpeg().empty()) {
+                const auto snapPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" /
+                                       ("stream_" + sid + ".jpg"))
+                                          .string();
+                if (!writeFileBytes(snapPath, info.first_frame_jpeg().data(),
+                                    info.first_frame_jpeg().size())) {
+                    spdlog::warn("Failed to write stream probe snapshot {}", snapPath);
+                }
+            }
+            nlohmann::json pinfo = {
+                {"codec", info.codec()},
+                {"width", info.width()},
+                {"height", info.height()},
+                {"fps", info.fps()},
+                {"bitrateKbps", info.bitrate_kbps()},
+                {"probedAtMs", nowMs()},
+            };
+            if (!m_store.updateStreamProbeInfo(sid, pinfo)) {
+                spdlog::warn("Persistence operation failed: {}", "updateStreamProbeInfo");
+            }
+            rc.send(makeJsonResp(
+                http::status::ok,
+                {{"ok", true},
+                 {"info", pinfo},
+                 {"firstFrameJpegBase64", framedag_auth::base64Encode(info.first_frame_jpeg())},
+                 {"stream", *m_store.findStream(sid, false)}},
+                rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, strActRe)) {
+            if (!rc.requireScope("streams:write")) return true;
+            const std::string sid = m[1].str();
+            const std::string act = m[2].str();
+            auto s = m_store.findStream(sid, true);
+            if (!s) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            std::string aerr;
+            const bool ok = (act == "start") ? startStreamInternal(*s, aerr)
+                                             : stopStreamInternal(sid, aerr);
+            if (!ok) {
+                rc.send(makeJsonResp(http::status::bad_gateway,
+                                  {{"error", act + "_failed"}, {"detail", aerr}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findStream(sid, false), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, strSnapRe)) {
+            if (!rc.requireScope("streams:read")) return true;
+            const auto snapPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" /
+                                   ("stream_" + m[1].str() + ".jpg"))
+                                      .string();
+            auto bytes = readFileBytes(snapPath);
+            if (bytes.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "snapshot_not_found"}},
+                                  rc.cors));
+                return true;
+            }
+            rc.send(makeBinaryResp(http::status::ok, "image/jpeg", std::move(bytes), "", rc.cors));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handlePolicyTriggerRoutes(RequestContext& rc) {
+    // Activation Policies
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/policies") {
+        if (!rc.requireScope("policies:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"policies", m_store.listPolicies()}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/policies") {
+        if (!rc.requireScope("policies:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string pid = body.value("id", "pol_" + framedag_auth::randomHex(6));
+        body["id"] = pid;
+        if (!m_store.insertPolicy(body)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "policy_exists"}}, rc.cors));
+            return true;
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "policy.create", pid,
+                               "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        rc.send(makeJsonResp(http::status::created, *m_store.findPolicy(pid), rc.cors));
+        return true;
+    }
+    {
+        static const std::regex polRe("^/v1/policies/([^/]+)$");
+        static const std::regex polSimRe("^/v1/policies/([^/]+)/simulate$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, polRe)) {
+            if (!rc.requireScope("policies:read")) return true;
+            auto p = m_store.findPolicy(m[1].str());
+            if (!p) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *p, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::put && std::regex_match(rc.path, m, polRe)) {
+            if (!rc.requireScope("policies:write")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            if (!m_store.updatePolicy(m[1].str(), body)) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            // Re-evaluate all running deployments bound to this policy
+            for (const auto& d : m_store.listDeployments()) {
+                if (d.value("status", "") == "running" && d.value("policyId", "") == m[1].str()) {
+                    reconcileDeployment(d, true);
+                }
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "policy.update",
+                                   m[1].str(), "ok")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findPolicy(m[1].str()), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, polRe)) {
+            if (!rc.requireScope("policies:write")) return true;
+            const bool ok = m_store.deletePolicy(m[1].str());
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, polSimRe)) {
+            if (!rc.requireScope("policies:read")) return true;
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            nlohmann::json pol;
+            if (body.contains("policy") && body["policy"].is_object()) {
+                pol = body["policy"];
+            } else {
+                auto found = m_store.findPolicy(m[1].str());
+                if (!found) {
+                    rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                    return true;
+                }
+                pol = *found;
+            }
+            const int64_t ts = body.value<int64_t>("epochMs", nowMs());
+            std::vector<std::string> evTypes;
+            if (body.contains("events") && body["events"].is_array()) {
+                for (const auto& e : body["events"]) {
+                    if (e.is_string()) evTypes.push_back(e.get<std::string>());
+                }
+            }
+            const bool simMotion = body.value("motion", false);
+            auto res = PolicyEngine::simulate(pol, ts, evTypes, simMotion);
+            rc.send(makeJsonResp(http::status::ok,
+                              {{"activationState", res.activationState},
+                               {"active", res.active},
+                               {"targetFps", res.targetFps},
+                               {"alertEnabled", res.alertEnabled},
+                               {"reason", res.reason},
+                               {"matchedRules", res.matchedRules}},
+                              rc.cors));
+            return true;
+        }
+    }
+
+    // Deployment policy binding & manual override
+    {
+        static const std::regex depPolRe("^/v1/deployments/([^/]+)/policy$");
+        static const std::regex depOvRe("^/v1/deployments/([^/]+)/override$");
+        std::smatch m;
+        if (rc.req.method() == http::verb::patch && std::regex_match(rc.path, m, depPolRe)) {
+            if (!rc.requireScope("policies:write")) return true;
+            const std::string depId = m[1].str();
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            if (!m_store.updateDeploymentPolicy(depId, body.value("policyId", ""),
+                                                body.value("streamId", ""))) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
+            rc.send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, depOvRe)) {
+            if (!rc.requireScope("policies:write")) return true;
+            const std::string depId = m[1].str();
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string mode = body.value("mode", "clear"); // force_on | suppress | clear
+            const int durSec = body.value("durationSec", 1800);
+            nlohmann::json ov = nlohmann::json::object();
+            if (mode != "clear") {
+                ov = {
+                    {"mode", mode},
+                    {"expires_at_ms", durSec > 0 ? nowMs() + static_cast<int64_t>(durSec) * 1000 : 0},
+                    {"actor", rc.principal.subject},
+                };
+            }
+            if (!m_store.updateDeploymentOverride(depId, ov)) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                   "deployment.override", depId, "ok", mode)) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok, *m_store.findDeployment(depId), rc.cors));
+            return true;
+        }
+    }
+
+    // External Trigger API & History
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/triggers/fire") {
+        if (!rc.requireScope("triggers:fire")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        ExternalTriggerEvent ev;
+        ev.eventType = body.value("eventType", body.value("event_type", "manual.trigger"));
+        ev.source = body.value("source", "api");
+        ev.streamId = body.value("streamId", body.value("stream_id", ""));
+        ev.deploymentId = body.value("deploymentId", body.value("deployment_id", ""));
+        ev.payload = body.value("payload", nlohmann::json::object());
+        ev.timestampMs = nowMs();
+
+        auto deps = m_store.listDeployments();
+        nlohmann::json polMap = nlohmann::json::object();
+        for (const auto& p : m_store.listPolicies()) polMap[p.value("id", "")] = p;
+        auto matched = m_policyEngine.fireExternalTrigger(ev, deps, polMap, ev.timestampMs);
+        for (const auto& depId : matched) {
+            if (auto d = m_store.findDeployment(depId)) reconcileDeployment(*d, true);
+        }
+        const std::string trgId = "trg_" + framedag_auth::randomHex(6);
+        if (!m_store.insertTriggerLog({
+                {"id", trgId},
+                {"eventType", ev.eventType},
+                {"source", ev.source},
+                {"streamId", ev.streamId},
+                {"deploymentId", ev.deploymentId},
+                {"payload", ev.payload},
+                {"matchedDeployments", matched},
+                {"timestampMs", ev.timestampMs},
+            })) {
+            spdlog::warn("Failed to persist trigger log {}", trgId);
+        }
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"ok", true},
+                           {"id", trgId},
+                           {"eventType", ev.eventType},
+                           {"matchedDeployments", matched}},
+                          rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/triggers/history") {
+        if (!rc.requireScope("policies:read")) return true;
+        int64_t limit = 100;
+        if (!rc.queryInt("limit", 100, 1, 1000, limit)) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"triggers", m_store.listTriggerLogs(static_cast<int>(limit))}},
+                          rc.cors));
+        return true;
+    }
+    return false;
+}
+
+bool ControlPlaneServer::handleDeviceRoutes(RequestContext& rc) {
+    // Device Management APIs
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/devices/gb28181/info") {
+        if (!rc.requireScope("devices:read")) return true;
+        nlohmann::json regArr = nlohmann::json::array();
+        if (m_gbServer) {
+            for (const auto& s : m_gbServer->listRegisteredDevices()) {
+                auto existing = m_store.findDeviceByFingerprint("", "", s.gbDeviceId, false);
+                nlohmann::json chs = nlohmann::json::array();
+                for (const auto& c : s.channels) {
+                    chs.push_back({
+                        {"deviceId", c.deviceId},
+                        {"name", c.name},
+                        {"status", c.status},
+                        {"ptzSupported", c.ptzSupported},
+                    });
+                }
+                regArr.push_back({
+                    {"gbDeviceId", s.gbDeviceId},
+                    {"remoteIp", s.remoteIp},
+                    {"remotePort", s.remotePort},
+                    {"status", s.status},
+                    {"lastRegisterMs", s.lastRegisterMs},
+                    {"lastKeepaliveMs", s.lastKeepaliveMs},
+                    {"channelCount", s.channels.size()},
+                    {"channels", std::move(chs)},
+                    {"adopted", existing.has_value()},
+                    {"matchedDeviceId", existing ? existing->value("id", "") : ""},
+                });
+            }
+        }
+        rc.send(makeJsonResp(http::status::ok,
+                          {{"enabled", m_gbServer != nullptr},
+                           {"sipId", m_cfg.gb28181SipId},
+                           {"realm", m_cfg.gb28181Realm},
+                           {"host", m_cfg.gb28181Host},
+                           {"port", m_gbServer ? m_gbServer->boundPort() : m_cfg.gb28181Port},
+                           {"autoAdopt", m_cfg.gb28181AutoAdopt},
+                           {"registeredDevices", std::move(regArr)}},
+                          rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/devices/scan") {
+        if (!rc.requireScope("devices:read")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string workerId = body.value("workerId", "");
+        const std::string waddr = resolveWorkerAddress(workerId);
+        if (waddr.empty()) {
+            rc.send(makeJsonResp(http::status::service_unavailable,
+                              {{"error", "no_worker_available"}}, rc.cors));
+            return true;
+        }
+        const std::string scanId = "scan_" + framedag_auth::randomHex(5);
+        auto stub = getWorkerStub(waddr);
+        grpc::ClientContext ctx;
+        const int64_t timeoutMs =
+            std::clamp<int64_t>(jInt64(body, "timeoutMs", 2000), 100, 60000);
+        ctx.set_deadline(std::chrono::system_clock::now() +
+                         std::chrono::milliseconds(timeoutMs + 4000));
+        framedag::worker::ScanDevicesRequest sreq;
+        if (body.contains("protocols") && body["protocols"].is_array()) {
+            for (const auto& p : body["protocols"]) {
+                if (p.is_string()) sreq.add_protocols(p.get<std::string>());
+            }
+        }
+        sreq.set_cidr(jStr(body, "cidr", ""));
+        sreq.set_timeout_ms(static_cast<int32_t>(timeoutMs));
+        if (body.contains("extra") && body["extra"].is_object()) {
+            sreq.set_extra_json(body["extra"].dump());
+        }
+
+        nlohmann::json items = nlohmann::json::array();
+        auto reader = stub->ScanDevices(&ctx, sreq);
+        framedag::common::DiscoveredDevice d;
+        while (reader->Read(&d)) {
+            nlohmann::json item = {
+                {"protocol", d.protocol()},
+                {"vendor", d.vendor()},
+                {"model", d.model()},
+                {"serialNumber", d.serial_number()},
+                {"macAddress", d.mac_address()},
+                {"host", d.host()},
+                {"port", d.port()},
+                {"rtspPort", d.rtsp_port()},
+                {"xaddr", d.xaddr()},
+                {"endpointUuid", d.endpoint_uuid()},
+                {"firmwareVersion", d.firmware_version()},
+                {"activated", d.activated()},
+                {"channelCount", d.channel_count()},
+                {"extra", parseJsonSafe(d.extra_json(), nlohmann::json::object())},
+                {"workerId", workerId},
+            };
+            items.push_back(annotateDiscoveredDevice(item));
+        }
+        nlohmann::json session = {
+            {"scanId", scanId},
+            {"workerId", workerId},
+            {"status", "completed"},
+            {"devices", items},
+            {"finishedAtMs", nowMs()},
+        };
+        {
+            std::lock_guard<std::mutex> lock(m_scanMutex);
+            constexpr size_t kMaxScanSessions = 128;
+            while (m_scanSessions.size() >= kMaxScanSessions) {
+                auto oldest = m_scanSessions.begin();
+                for (auto it = m_scanSessions.begin(); it != m_scanSessions.end(); ++it) {
+                    if (jInt64(it->second, "finishedAtMs", 0) <
+                        jInt64(oldest->second, "finishedAtMs", 0)) {
+                        oldest = it;
+                    }
+                }
+                if (oldest == m_scanSessions.end()) break;
+                m_scanSessions.erase(oldest);
+            }
+            m_scanSessions[scanId] = session;
+        }
+        rc.send(makeJsonResp(http::status::ok, session, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/devices") {
+        if (!rc.requireScope("devices:read")) return true;
+        auto list = m_store.listDevices(false);
+        if (rc.query.count("protocol") && !rc.query["protocol"].empty()) {
+            nlohmann::json filtered = nlohmann::json::array();
+            for (auto& d : list) {
+                if (d.value("protocol", "") == rc.query["protocol"]) filtered.push_back(std::move(d));
+            }
+            list = std::move(filtered);
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"devices", std::move(list)}}, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/devices") {
+        if (!rc.requireScope("devices:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string id = body.value("id", "dev_" + framedag_auth::randomHex(5));
+        body["id"] = id;
+        if (!body.contains("name") || body.value("name", "").empty()) {
+            body["name"] = body.value("host", body.value("gbDeviceId", id));
+        }
+        if (!m_store.insertDevice(body)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "device_create_failed"}}, rc.cors));
+            return true;
+        }
+        // Insert initial default channel so device can immediately map to streams
+        const std::string proto = body.value("protocol", "onvif");
+        const std::string host = body.value("host", "");
+        const int rtspPort = body.value("rtspPort", 554);
+        std::string mainUri;
+        std::string subUri;
+        if (proto == "hik_sadp") {
+            mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/101";
+            subUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/102";
+        } else if (proto == "dahua_dhip") {
+            mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0";
+            subUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=1";
+        } else if (proto == "gb28181") {
+            const std::string gid = body.value("gbDeviceId", "");
+            mainUri = "gb28181://" + gid + "/" + gid;
+        } else if (proto == "v4l2") {
+            mainUri = host;
+        } else {
+            mainUri = "rtsp://" + host + ":" + std::to_string(rtspPort) + "/stream1";
+        }
+        nlohmann::json profs = nlohmann::json::array({
+            {{"profile", "main"}, {"token", "main"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25}, {"uri", mainUri}},
+        });
+        if (!subUri.empty()) {
+            profs.push_back({{"profile", "sub"}, {"token", "sub"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15}, {"uri", subUri}});
+        }
+        if (!m_store.replaceDeviceChannels(id, nlohmann::json::array({{
+            {"channelNo", 1},
+            {"externalId", proto == "gb28181" ? body.value("gbDeviceId", "1") : "1"},
+            {"name", body.value("name", id) + " 通道 1"},
+            {"status", "online"},
+            {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
+            {"profiles", profs},
+        }}))) {
+            spdlog::warn("Persistence operation failed: {}", "replaceDeviceChannels");
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "device.create", id, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        auto created = *m_store.findDevice(id, false);
+        created["channels"] = m_store.listDeviceChannels(id);
+        rc.send(makeJsonResp(http::status::created, created, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/devices/batch-adopt") {
+        if (!rc.requireScope("devices:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const auto defaultAuth = body.value("auth", nlohmann::json::object());
+        const bool createMainStream = body.value("createMainStream", true);
+        const std::string workerId = body.value("workerId", "");
+        nlohmann::json adopted = nlohmann::json::array();
+
+        if (body.contains("devices") && body["devices"].is_array()) {
+            for (const auto& item : body["devices"]) {
+                const std::string mac = item.value("macAddress", "");
+                const std::string sn = item.value("serialNumber", "");
+                const std::string gbId = item.value("gbDeviceId", "");
+                auto existing = m_store.findDeviceByFingerprint(mac, sn, gbId, false);
+                std::string devId;
+                if (existing) {
+                    devId = existing->value("id", "");
+                    const std::string oldHost = existing->value("host", "");
+                    const std::string newHost = item.value("host", oldHost);
+                    nlohmann::json patch = {{"host", newHost}, {"port", item.value("port", existing->value("port", 80))}};
+                    if (defaultAuth.is_object() && !defaultAuth.empty()) patch["auth"] = defaultAuth;
+                    if (!m_store.updateDevice(devId, patch)) {
+                        spdlog::warn("Persistence operation failed: {}", "updateDevice");
+                    }
+                    if (!oldHost.empty() && !newHost.empty() && oldHost != newHost) {
+                        m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
+                    }
+                } else {
+                    devId = "dev_" + framedag_auth::randomHex(5);
+                    nlohmann::json doc = item;
+                    doc["id"] = devId;
+                    if (!doc.contains("name") || doc.value("name", "").empty()) {
+                        const std::string mdl = doc.value("model", "");
+                        const std::string h = doc.value("host", "");
+                        doc["name"] = mdl.empty() ? h : (mdl + " (" + h + ")");
+                    }
+                    if (!workerId.empty() && doc.value("workerId", "").empty()) {
+                        doc["workerId"] = workerId;
+                    }
+                    doc["auth"] = item.contains("auth") && item["auth"].is_object() && !item["auth"].empty()
+                                      ? item["auth"]
+                                      : defaultAuth;
+                    if (!m_store.insertDevice(doc)) {
+                        spdlog::warn("Persistence operation failed: {}", "insertDevice");
+                    }
+
+                    const std::string proto = doc.value("protocol", "onvif");
+                    const std::string host = doc.value("host", "");
+                    const int rtspPort = doc.value("rtspPort", 554);
+                    std::string uri = proto == "hik_sadp"
+                                          ? ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/Streaming/Channels/101")
+                                          : proto == "dahua_dhip"
+                                                ? ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/cam/realmonitor?channel=1&subtype=0")
+                                                : proto == "gb28181"
+                                                      ? ("gb28181://" + gbId + "/" + gbId)
+                                                      : proto == "v4l2"
+                                                            ? host
+                                                            : ("rtsp://" + host + ":" + std::to_string(rtspPort) + "/stream1");
+                    if (!m_store.replaceDeviceChannels(devId, nlohmann::json::array({{
+                        {"channelNo", 1},
+                        {"externalId", proto == "gb28181" ? gbId : "1"},
+                        {"name", doc.value("name", devId) + " 通道 1"},
+                        {"status", "online"},
+                        {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
+                        {"profiles", nlohmann::json::array({{
+                            {"profile", "main"}, {"token", "main"}, {"codec", "h264"},
+                            {"width", 1920}, {"height", 1080}, {"fps", 25}, {"uri", uri},
+                        }})},
+                    }}))) {
+                        spdlog::warn("Persistence operation failed: {}", "replaceDeviceChannels");
+                    }
+                }
+
+                if (createMainStream) {
+                    auto chs = m_store.listDeviceChannels(devId);
+                    if (!chs.empty()) {
+                        const auto& ch = chs[0];
+                        if (ch["streams"].empty() && !ch["profiles"].empty()) {
+                            const auto& prof = ch["profiles"][0];
+                            const std::string sid = "str_" + framedag_auth::randomHex(5);
+                            const std::string proto = item.value("protocol", "rtsp");
+                            const std::string sProto = (proto == "v4l2") ? "v4l2"
+                                                       : (proto == "gb28181") ? "gb28181"
+                                                                              : "rtsp";
+                            if (!m_store.insertStream({
+                                {"id", sid},
+                                {"name", ch.value("name", sid) + " (主码流)"},
+                                {"protocol", sProto},
+                                {"uri", prof.value("uri", "")},
+                                {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
+                                {"lifecycleMode", "on_demand"},
+                                {"workerId", workerId},
+                                {"deviceId", devId},
+                                {"channelId", ch.value("id", "")},
+                                {"streamProfile", "main"},
+                                {"inheritDeviceAuth", true},
+                            })) {
+                                spdlog::warn("Persistence operation failed: {}", "insertStream");
+                            }
+                        }
+                    }
+                }
+                if (auto d = m_store.findDevice(devId, false)) adopted.push_back(*d);
+            }
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"adopted", adopted}, {"count", adopted.size()}}, rc.cors));
+        return true;
+    }
+
+    {
+        static const std::regex scanGetRe("^/v1/devices/scan/([^/]+)$");
+        static const std::regex devItemRe("^/v1/devices/([^/]+)$");
+        static const std::regex devSyncChRe("^/v1/devices/([^/]+)/sync-channels$");
+        static const std::regex devSyncStRe("^/v1/devices/([^/]+)/sync-streams$");
+        static const std::regex devChCreateRe("^/v1/devices/([^/]+)/channels/([^/]+)/create-stream$");
+        static const std::regex devPtzRe("^/v1/devices/([^/]+)/ptz$");
+        static const std::regex devMaintRe("^/v1/devices/([^/]+)/maintenance$");
+        std::smatch m;
+
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, scanGetRe)) {
+            if (!rc.requireScope("devices:read")) return true;
+            std::optional<nlohmann::json> session;
+            {
+                std::lock_guard<std::mutex> lock(m_scanMutex);
+                auto it = m_scanSessions.find(m[1].str());
+                if (it != m_scanSessions.end()) session = it->second;
+            }
+            if (!session) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "scan_not_found"}}, rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *session, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, devItemRe)) {
+            if (!rc.requireScope("devices:read")) return true;
+            const std::string devId = m[1].str();
+            auto dev = m_store.findDevice(devId, false);
+            if (!dev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            (*dev)["channels"] = m_store.listDeviceChannels(devId);
+            (*dev)["streams"] = m_store.listStreamsByDevice(devId, false);
+            rc.send(makeJsonResp(http::status::ok, *dev, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::put && std::regex_match(rc.path, m, devItemRe)) {
+            if (!rc.requireScope("devices:write")) return true;
+            const std::string devId = m[1].str();
+            auto existing = m_store.findDevice(devId, false);
+            if (!existing) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string oldHost = existing->value("host", "");
+            if (!m_store.updateDevice(devId, body)) {
+                spdlog::warn("Persistence operation failed: {}", "updateDevice");
+            }
+            const std::string newHost = body.value("host", oldHost);
+            int syncedStreams = 0;
+            if (!oldHost.empty() && !newHost.empty() && oldHost != newHost) {
+                syncedStreams = m_store.syncDeviceHostToStreams(devId, oldHost, newHost);
+            }
+            auto updated = *m_store.findDevice(devId, false);
+            updated["syncedStreams"] = syncedStreams;
+            rc.send(makeJsonResp(http::status::ok, updated, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::delete_ && std::regex_match(rc.path, m, devItemRe)) {
+            if (!rc.requireScope("devices:write")) return true;
+            const std::string devId = m[1].str();
+            const bool cascade = rc.query.count("cascadeStreams") && rc.query["cascadeStreams"] == "true";
+            auto devStreams = m_store.listStreamsByDevice(devId, false);
+            auto deps = m_store.listDeployments();
+            for (const auto& s : devStreams) {
+                for (const auto& d : deps) {
+                    if (d.value("status", "") != "running") continue;
+                    bool bound = false;
+                    for (const auto& [_, depSid] : extractDeploymentInputs(d)) {
+                        if (depSid == s.value("id", "")) {
+                            bound = true;
+                            break;
+                        }
+                    }
+                    if (bound) {
+                        rc.send(makeJsonResp(http::status::conflict,
+                                          {{"error", "device_has_running_deployment"},
+                                           {"deploymentId", d.value("id", "")}},
+                                          rc.cors));
+                        return true;
+                    }
+                }
+            }
+            if (!m_store.deleteDevice(devId, cascade)) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "device.delete", devId, "ok")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(http::status::ok, {{"deleted", true}, {"cascadeStreams", cascade}}, rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, devSyncChRe)) {
+            if (!rc.requireScope("devices:write")) return true;
+            const std::string devId = m[1].str();
+            auto dev = m_store.findDevice(devId, true);
+            if (!dev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            const std::string proto = dev->value("protocol", "onvif");
+            if (proto == "gb28181") {
+                if (!m_gbServer) {
+                    rc.send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "gb28181_disabled"}}, rc.cors));
+                    return true;
+                }
+                std::string err;
+                const bool ok = m_gbServer->queryCatalog(dev->value("gbDeviceId", ""), err);
+                rc.send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                                  {{"ok", ok}, {"error", err}, {"channels", m_store.listDeviceChannels(devId)}},
+                                  rc.cors));
+                return true;
+            }
+            const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
+            if (waddr.empty()) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            auto stub = getWorkerStub(waddr);
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(8));
+            framedag::worker::ProbeDeviceRequest preq;
+            preq.set_protocol(proto);
+            preq.set_host(dev->value("host", ""));
+            preq.set_port(dev->value("port", 80));
+            preq.set_rtsp_port(dev->value("rtspPort", 554));
+            preq.set_xaddr(dev->value("xaddr", ""));
+            preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
+            preq.set_timeout_ms(5000);
+            framedag::worker::ProbeDeviceReply prep;
+            auto st = stub->ProbeDevice(&ctx, preq, &prep);
+            if (!st.ok() || !prep.ok()) {
+                rc.send(makeJsonResp(http::status::bad_gateway,
+                                  {{"ok", false},
+                                   {"error", st.ok() ? prep.error() : st.error_message()}},
+                                  rc.cors));
+                return true;
+            }
+            nlohmann::json chArr = nlohmann::json::array();
+            for (const auto& c : prep.channels()) {
+                chArr.push_back({
+                    {"channelNo", c.channel_no()},
+                    {"externalId", c.external_id()},
+                    {"name", c.name()},
+                    {"status", c.status()},
+                    {"ptzSupported", c.ptz_supported()},
+                    {"profiles", parseJsonSafe(c.profiles_json(), nlohmann::json::array())},
+                    {"extra", parseJsonSafe(c.extra_json(), nlohmann::json::object())},
+                });
+            }
+            if (!m_store.replaceDeviceChannels(devId, chArr)) {
+                spdlog::warn("Persistence operation failed: {}", "replaceDeviceChannels");
+            }
+            if (!m_store.updateDevice(devId, {
+                {"vendor", prep.vendor().empty() ? dev->value("vendor", "") : prep.vendor()},
+                {"model", prep.model().empty() ? dev->value("model", "") : prep.model()},
+                {"serialNumber", prep.serial_number().empty() ? dev->value("serialNumber", "") : prep.serial_number()},
+                {"macAddress", prep.mac_address().empty() ? dev->value("macAddress", "") : prep.mac_address()},
+                {"firmwareVersion", prep.firmware_version().empty() ? dev->value("firmwareVersion", "") : prep.firmware_version()},
+                {"capabilities", parseJsonSafe(prep.capabilities_json(), dev->value("capabilities", nlohmann::json::object()))},
+                {"status", "online"},
+                {"lastError", ""},
+            })) {
+                spdlog::warn("Persistence operation failed: {}", "updateDevice");
+            }
+            rc.send(makeJsonResp(http::status::ok,
+                              {{"ok", true}, {"channels", m_store.listDeviceChannels(devId)}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, devChCreateRe)) {
+            if (!rc.requireScope("streams:write")) return true;
+            const std::string devId = m[1].str();
+            const std::string chId = m[2].str();
+            auto dev = m_store.findDevice(devId, false);
+            auto ch = m_store.findDeviceChannel(devId, chId);
+            if (!dev || !ch) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "device_or_channel_not_found"}}, rc.cors));
+                return true;
+            }
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string wantProfile = body.value("profile", "main");
+            std::string uri;
+            for (const auto& p : ch->value("profiles", nlohmann::json::array())) {
+                if (p.value("profile", "") == wantProfile) {
+                    uri = p.value("uri", "");
+                    break;
+                }
+            }
+            if (uri.empty() && !ch->value("profiles", nlohmann::json::array()).empty()) {
+                uri = (*ch)["profiles"][0].value("uri", "");
+            }
+            const std::string devProto = dev->value("protocol", "rtsp");
+            const std::string sProto = (devProto == "gb28181") ? "gb28181"
+                                       : (devProto == "v4l2") ? "v4l2"
+                                                              : "rtsp";
+            const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(5));
+            const std::string sName = body.value(
+                "name", ch->value("name", sid) + (wantProfile == "sub" ? " (子码流)" : " (主码流)"));
+            if (!m_store.insertStream({
+                {"id", sid},
+                {"name", sName},
+                {"protocol", sProto},
+                {"uri", uri},
+                {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
+                {"lifecycleMode", body.value("lifecycleMode", "on_demand")},
+                {"preRollSec", body.value("preRollSec", 2)},
+                {"workerId", dev->value("workerId", "")},
+                {"deviceId", devId},
+                {"channelId", ch->value("id", "")},
+                {"streamProfile", wantProfile},
+                {"inheritDeviceAuth", true},
+            })) {
+                spdlog::warn("Persistence operation failed: {}", "insertStream");
+            }
+            rc.send(makeJsonResp(http::status::created, *m_store.findStream(sid, false), rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, devPtzRe)) {
+            if (!rc.requireScope("devices:control")) return true;
+            const std::string devId = m[1].str();
+            auto dev = m_store.findDevice(devId, true);
+            if (!dev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string action = body.value("action", "stop");
+            const double speed = body.value("speed", 0.5);
+            const int presetId = body.value("presetId", 1);
+            const std::string proto = dev->value("protocol", "onvif");
+            if (proto == "gb28181") {
+                if (!m_gbServer) {
+                    rc.send(makeJsonResp(http::status::service_unavailable,
+                                      {{"error", "gb28181_disabled"}}, rc.cors));
+                    return true;
+                }
+                std::string err;
+                const bool ok = m_gbServer->sendPtzControl(
+                    dev->value("gbDeviceId", ""), body.value("channelExternalId", ""),
+                    action, speed, presetId, err);
+                rc.send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                                  {{"ok", ok}, {"message", ok ? "sent" : err}}, rc.cors));
+                return true;
+            }
+            const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
+            if (waddr.empty()) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            auto stub = getWorkerStub(waddr);
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(4));
+            framedag::worker::PtzControlRequest preq;
+            preq.set_protocol(proto);
+            preq.set_host(dev->value("host", ""));
+            preq.set_port(dev->value("port", 80));
+            preq.set_xaddr(dev->value("capabilities", nlohmann::json::object()).value("ptzXAddr", dev->value("xaddr", "")));
+            preq.set_channel_external_id(body.value("channelExternalId", "Profile_1"));
+            preq.set_channel_no(body.value("channelNo", 1));
+            preq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
+            preq.set_action(action);
+            preq.set_speed(speed);
+            preq.set_preset_id(presetId);
+            framedag::common::StatusReply rep;
+            auto st = stub->ControlDevicePtz(&ctx, preq, &rep);
+            const bool ok = st.ok() && rep.ok();
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                              {{"ok", ok}, {"message", st.ok() ? rep.message() : st.error_message()}},
+                              rc.cors));
+            return true;
+        }
+        if (rc.req.method() == http::verb::post && std::regex_match(rc.path, m, devMaintRe)) {
+            if (!rc.requireScope("devices:control")) return true;
+            const std::string devId = m[1].str();
+            auto dev = m_store.findDevice(devId, true);
+            if (!dev) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            const std::string action = body.value("action", "test_connection");
+            const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
+            if (waddr.empty()) {
+                rc.send(makeJsonResp(http::status::service_unavailable,
+                                  {{"error", "no_worker_available"}}, rc.cors));
+                return true;
+            }
+            auto stub = getWorkerStub(waddr);
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+            framedag::worker::DeviceMaintenanceRequest mreq;
+            mreq.set_protocol(dev->value("protocol", "onvif"));
+            mreq.set_host(dev->value("host", ""));
+            mreq.set_port(dev->value("port", 80));
+            mreq.set_xaddr(dev->value("xaddr", ""));
+            mreq.set_auth_json(dev->value("auth", nlohmann::json::object()).dump());
+            mreq.set_action(action);
+            framedag::common::StatusReply rep;
+            auto st = stub->DeviceMaintenance(&ctx, mreq, &rep);
+            const bool ok = st.ok() && rep.ok();
+            if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                   "device." + action, devId, ok ? "ok" : "error")) {
+                spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+            }
+            rc.send(makeJsonResp(ok ? http::status::ok : http::status::bad_gateway,
+                              {{"ok", ok}, {"message", st.ok() ? rep.message() : st.error_message()}},
+                              rc.cors));
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace framedag_cp

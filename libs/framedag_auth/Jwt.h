@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_AUTH_JWT_H_
-#define FRAMEDAG_AUTH_JWT_H_
+#pragma once
 
 #include <cstdint>
 #include <optional>
@@ -82,5 +81,3 @@ bool verifyJwtHs256(std::string_view token,
                                                const std::string& alg = "");
 
 } // namespace framedag_auth
-
-#endif // FRAMEDAG_AUTH_JWT_H_

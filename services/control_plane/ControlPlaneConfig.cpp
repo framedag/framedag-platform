@@ -32,6 +32,7 @@ enum CliOverride : uint32_t {
     kCliCredentialKeyPath = 1u << 15,
     kCliGbPassword = 1u << 16,
     kCliGbSipId = 1u << 17,
+    kCliCookieSecure = 1u << 18,
 };
 
 std::optional<std::string_view> getEnv(std::string_view name) {
@@ -85,6 +86,29 @@ void ControlPlaneConfig::finalizeDefaults() {
     if (oidcAudience.empty()) {
         oidcAudience = oidcClientId;
     }
+    if ((m_cliOverrides & kCliCookieSecure) == 0 &&
+        (httpHost == "127.0.0.1" || httpHost == "localhost" || httpHost == "::1")) {
+        // Local HTTP development binds cannot use Secure cookies; production
+        // non-loopback binds keep the secure default.
+        cookieSecure = false;
+    }
+}
+
+bool ControlPlaneConfig::validate(std::string& errorOut) const {
+    if (adminUser.empty()) {
+        errorOut = "Admin user must not be empty";
+        return false;
+    }
+    if (adminPassword.empty()) {
+        errorOut = "Admin password is required (set --admin-password or FRAMEDAG_ADMIN_PASSWORD)";
+        return false;
+    }
+    if (gb28181Enabled && gb28181Password.empty()) {
+        errorOut = "GB28181 is enabled but no password configured "
+                   "(set --gb28181-password / FRAMEDAG_GB28181_PASSWORD or disable it)";
+        return false;
+    }
+    return true;
 }
 
 bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut) {
@@ -187,6 +211,9 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             m_cliOverrides |= kCliStaticJwks;
         } else if (arg == "--cookie-secure") {
             cookieSecure = true;
+            m_cliOverrides |= kCliCookieSecure;
+        } else if (arg == "--gb28181-enable") {
+            gb28181Enabled = true;
         } else if (arg == "--credential-key") {
             const auto v = needVal(arg);
             if (!v) return false;

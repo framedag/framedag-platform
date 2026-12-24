@@ -92,6 +92,10 @@ target_link_libraries(framedag_plugin_tensorrt
 
 get_filename_component(FRAMEDAG_TENSORRT_LIB_DIR "${FRAMEDAG_TENSORRT_NVINFER_LIBRARY}" DIRECTORY)
 get_filename_component(FRAMEDAG_CUDA_LIB_DIR "${FRAMEDAG_CUDART_LIBRARY}" DIRECTORY)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  # TensorRT headers emit deprecation warnings from legacy API declarations.
+  target_compile_options(framedag_plugin_tensorrt PRIVATE -Wno-deprecated-declarations)
+endif()
 set_target_properties(framedag_plugin_tensorrt PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON

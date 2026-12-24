@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_INFER_COMMON_H_
-#define FRAMEDAG_INFER_COMMON_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -74,5 +73,3 @@ void appendInferenceRun(nlohmann::json& ann,
                         const std::string& modelPath = "");
 
 } // namespace framedag_infer
-
-#endif // FRAMEDAG_INFER_COMMON_H_

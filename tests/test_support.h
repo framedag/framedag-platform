@@ -4,8 +4,7 @@
 // Shared C++20 test support: RAII temporary paths/env/fds/plugins, deadline
 // polling, synthetic media/context builders, and a loopback HTTP test server.
 
-#ifndef FRAMEDAG_TESTS_TEST_SUPPORT_H_
-#define FRAMEDAG_TESTS_TEST_SUPPORT_H_
+#pragma once
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -786,5 +785,3 @@ private:
 };
 
 } // namespace framedag_test
-
-#endif // FRAMEDAG_TESTS_TEST_SUPPORT_H_

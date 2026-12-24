@@ -4,8 +4,7 @@
 // Stable C ABI v1 plugin interface isolating dynamic operator plugins (.so)
 // from host STL / OpenCV / compiler ABI differences.
 
-#ifndef FRAMEDAG_SDK_OPERATOR_V1_H_
-#define FRAMEDAG_SDK_OPERATOR_V1_H_
+#pragma once
 
 #include <stddef.h>
 #include <stdint.h>
@@ -131,5 +130,3 @@ static_assert(std::is_standard_layout_v<FrameDAGFrameContext>);
 static_assert(std::is_standard_layout_v<FrameDAGOperatorDescriptorV1>);
 static_assert(std::is_standard_layout_v<FrameDAGOperatorPort>);
 #endif
-
-#endif // FRAMEDAG_SDK_OPERATOR_V1_H_

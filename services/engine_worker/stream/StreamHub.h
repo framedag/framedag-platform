@@ -4,8 +4,7 @@
 // StreamHub: owt-server MediaFrameMulticaster-style 1-to-N zero-copy fan-out,
 // independent subscriber FPS throttling, pre-roll ring buffer, and on_demand idle reaping.
 
-#ifndef FRAMEDAG_STREAM_HUB_H_
-#define FRAMEDAG_STREAM_HUB_H_
+#pragma once
 
 #include <atomic>
 #include <chrono>
@@ -167,5 +166,3 @@ private:
 };
 
 } // namespace framedag_engine
-
-#endif // FRAMEDAG_STREAM_HUB_H_

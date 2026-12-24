@@ -4,8 +4,7 @@
 // Native C++20 WebRTC WHEP (RFC 9725) client using libnice + OpenSSL DTLS + libsrtp2 + FFmpeg.
 // Aligned with owt-server's lightweight WebRtcTransport stack without heavy libwebrtc dependency.
 
-#ifndef FRAMEDAG_STREAM_WHEP_STREAM_IN_H_
-#define FRAMEDAG_STREAM_WHEP_STREAM_IN_H_
+#pragma once
 
 #include <atomic>
 #include <condition_variable>
@@ -83,5 +82,3 @@ private:
 };
 
 } // namespace framedag_engine
-
-#endif // FRAMEDAG_STREAM_WHEP_STREAM_IN_H_

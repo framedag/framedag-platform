@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_DEVICE_TYPES_H_
-#define FRAMEDAG_DEVICE_TYPES_H_
+#pragma once
 
 #include <cstdint>
 #include <string>
@@ -91,5 +90,3 @@ struct MaintenanceRequest {
 };
 
 } // namespace framedag_device
-
-#endif // FRAMEDAG_DEVICE_TYPES_H_

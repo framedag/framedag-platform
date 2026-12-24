@@ -5,7 +5,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${FRAMEDAG_BUILD_DIR:-$ROOT_DIR/build}"
 DATA_DIR="${FRAMEDAG_DATA_DIR:-$ROOT_DIR/framedag_data}"
 ADMIN_USER="${FRAMEDAG_ADMIN_USER:-admin}"
-ADMIN_PASSWORD="${FRAMEDAG_ADMIN_PASSWORD:-framedag-admin-change-me}"
+GENERATED_ADMIN_PASSWORD=0
+if [[ -z "${FRAMEDAG_ADMIN_PASSWORD:-}" ]]; then
+  ADMIN_PASSWORD="$(openssl rand -hex 12 2>/dev/null || date +%s%N | sha256sum | cut -c1-24)"
+  GENERATED_ADMIN_PASSWORD=1
+else
+  ADMIN_PASSWORD="$FRAMEDAG_ADMIN_PASSWORD"
+fi
 
 CP_HTTP_PORT="${FRAMEDAG_HTTP_PORT:-4000}"
 CP_GRPC_PORT="${FRAMEDAG_CTRL_GRPC_PORT:-50081}"
@@ -43,6 +49,10 @@ WORKER_PID=$!
 
 echo "FrameDAG Control Plane: http://127.0.0.1:$CP_HTTP_PORT (gRPC :$CP_GRPC_PORT)"
 echo "FrameDAG Worker:        127.0.0.1:$WORKER_GRPC_PORT"
+if [[ "$GENERATED_ADMIN_PASSWORD" == "1" ]]; then
+  echo "Generated admin password (login as $ADMIN_USER): $ADMIN_PASSWORD"
+  echo "  Set FRAMEDAG_ADMIN_PASSWORD to use a fixed password."
+fi
 echo "To run Studio UI:         npm --prefix studio run dev"
 
 wait

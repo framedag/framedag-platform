@@ -3,8 +3,7 @@
 //
 // Native C++20 GB/T 28181 RTP MPEG-PS receiver implementing IStreamIn -> StreamHub.
 
-#ifndef FRAMEDAG_GB28181_STREAM_IN_H_
-#define FRAMEDAG_GB28181_STREAM_IN_H_
+#pragma once
 
 #include <atomic>
 #include <condition_variable>
@@ -113,5 +112,3 @@ private:
 };
 
 } // namespace framedag_engine
-
-#endif // FRAMEDAG_GB28181_STREAM_IN_H_

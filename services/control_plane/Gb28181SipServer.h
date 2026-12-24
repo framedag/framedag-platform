@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_CONTROL_PLANE_GB28181_SIP_SERVER_H_
-#define FRAMEDAG_CONTROL_PLANE_GB28181_SIP_SERVER_H_
+#pragma once
 
 #include <atomic>
 #include <cstdint>
@@ -165,5 +164,3 @@ private:
 };
 
 } // namespace framedag_cp
-
-#endif // FRAMEDAG_CONTROL_PLANE_GB28181_SIP_SERVER_H_

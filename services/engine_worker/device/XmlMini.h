@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_DEVICE_XML_MINI_H_
-#define FRAMEDAG_DEVICE_XML_MINI_H_
+#pragma once
 
 #include <algorithm>
 #include <cstddef>
@@ -439,5 +438,3 @@ inline std::string findAttr(std::string_view openTagOrXml, std::string_view attr
 }
 
 } // namespace framedag_device::xml_mini
-
-#endif // FRAMEDAG_DEVICE_XML_MINI_H_

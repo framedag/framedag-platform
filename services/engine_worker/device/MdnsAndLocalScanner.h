@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_DEVICE_MDNS_LOCAL_SCANNER_H_
-#define FRAMEDAG_DEVICE_MDNS_LOCAL_SCANNER_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -39,5 +38,3 @@ public:
 };
 
 } // namespace framedag_device
-
-#endif // FRAMEDAG_DEVICE_MDNS_LOCAL_SCANNER_H_

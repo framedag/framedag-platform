@@ -1,9 +1,9 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_CONTROL_PLANE_CONFIG_H_
-#define FRAMEDAG_CONTROL_PLANE_CONFIG_H_
+#pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,25 +21,25 @@ struct ControlPlaneConfig {
     std::string jwtKeyPath;        // defaults to <dataDir>/jwt_ed25519.pem
     std::string credentialKeyPath; // defaults to <dataDir>/device_master.key
 
-    // GB/T 28181 native SIP server
-    bool gb28181Enabled = true;
+    // GB/T 28181 native SIP server (opt-in; requires explicit password when enabled)
+    bool gb28181Enabled = false;
     std::string gb28181Host = "127.0.0.1";
     uint16_t gb28181Port = 5060;
     std::string gb28181SipId = "34020000002000000001";
     std::string gb28181Realm = "3402000000";
-    std::string gb28181Password = "framedag28181";
-    int gb28181KeepaliveTimeoutSec = 180;
+    std::string gb28181Password;
+    std::chrono::seconds gb28181KeepaliveTimeout{180};
     bool gb28181AutoAdopt = false;
     bool gb28181ExplicitPort = false;
 
     std::string jwtIssuer = "framedag-control-plane";
     std::string jwtAudience = "framedag-studio";
-    int accessTokenTtlSec = 900;      // 15m
-    int refreshTokenTtlSec = 604800;  // 7d
-    bool cookieSecure = false;
+    std::chrono::seconds accessTokenTtl{900};     // 15m
+    std::chrono::seconds refreshTokenTtl{604800}; // 7d
+    bool cookieSecure = true; // relaxed automatically for loopback dev binds unless --cookie-secure
 
     std::string adminUser = "admin";
-    std::string adminPassword = "framedag-admin-change-me";
+    std::string adminPassword; // must be set via --admin-password or FRAMEDAG_ADMIN_PASSWORD
 
     std::string oidcIssuer;
     std::string oidcAudience;
@@ -60,6 +60,7 @@ struct ControlPlaneConfig {
     // Applies environment overrides and derived defaults. Values explicitly set
     // through applyArgs (CLI) take precedence over environment variables.
     void finalizeDefaults();
+    [[nodiscard]] bool validate(std::string& errorOut) const;
     bool applyArgs(int argc, char* argv[], std::string& errorOut);
 
 private:
@@ -68,5 +69,3 @@ private:
 };
 
 } // namespace framedag_cp
-
-#endif // FRAMEDAG_CONTROL_PLANE_CONFIG_H_

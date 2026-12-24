@@ -160,10 +160,10 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `FRAMEDAG_ADMIN_USER` | 初始管理员用户名 | `admin` |
-| `FRAMEDAG_ADMIN_PASSWORD` | 初始管理员密码 | `framedag-admin-change-me` |
+| `FRAMEDAG_ADMIN_PASSWORD` | 初始管理员密码（必须显式设置；`scripts/start_framedag.sh` 未设置时会生成随机密码并打印） | — |
 | `FRAMEDAG_DATA_DIR` | SQLite DB、密钥、模型、快照与难例目录 | `./framedag_data` |
 | `FRAMEDAG_CREDENTIAL_KEY` | 可选 `CredentialVault` AES-256-GCM 主密钥（默认自动生成 `<dataDir>/device_master.key`） | — |
 | `FRAMEDAG_OIDC_ISSUER` | 可选 OIDC Issuer URL | — |
 | `FRAMEDAG_OIDC_CLIENT_ID` | 可选 OIDC Client ID | — |
 
-GB/T 28181 SIP 参数可通过控制面 CLI 覆盖：`--gb28181-disable`、`--gb28181-host`、`--gb28181-port`、`--gb28181-sip-id`、`--gb28181-realm`、`--gb28181-password`、`--gb28181-auto-adopt`。
+GB/T 28181 SIP 服务默认关闭，需显式 `--gb28181-enable` 并配置 `--gb28181-password`（或 `FRAMEDAG_GB28181_PASSWORD`）。相关 CLI：`--gb28181-enable`、`--gb28181-disable`、`--gb28181-host`、`--gb28181-port`、`--gb28181-sip-id`、`--gb28181-realm`、`--gb28181-password`、`--gb28181-auto-adopt`。

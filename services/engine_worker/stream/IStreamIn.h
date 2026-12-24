@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_STREAM_ISTREAM_IN_H_
-#define FRAMEDAG_STREAM_ISTREAM_IN_H_
+#pragma once
 
 #include <cstdint>
 #include <functional>
@@ -33,5 +32,3 @@ public:
 };
 
 } // namespace framedag_engine
-
-#endif // FRAMEDAG_STREAM_ISTREAM_IN_H_

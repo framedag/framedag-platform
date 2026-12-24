@@ -3,8 +3,7 @@
 //
 // Modeled after owt-server LiveStreamIn TimeoutHandler for AVFormatContext::interrupt_callback.
 
-#ifndef FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_
-#define FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_
+#pragma once
 
 #include <algorithm>
 #include <atomic>
@@ -61,5 +60,3 @@ private:
 };
 
 } // namespace framedag_engine
-
-#endif // FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_

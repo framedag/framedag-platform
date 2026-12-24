@@ -10,12 +10,15 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <future>
 #include <limits>
 #include <map>
 #include <memory>
 #include <random>
 #include <sstream>
+#include <stop_token>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -44,6 +47,8 @@ namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
 namespace framedag_engine {
+
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -129,6 +134,18 @@ struct X509Deleter {
     }
 };
 
+struct PkeyDeleter {
+    void operator()(EVP_PKEY* key) const noexcept {
+        if (key) EVP_PKEY_free(key);
+    }
+};
+
+struct BioDeleter {
+    void operator()(BIO* bio) const noexcept {
+        if (bio) BIO_free(bio);
+    }
+};
+
 struct SrtpDeleter {
     void operator()(srtp_ctx_t* ctx) const noexcept {
         if (ctx) srtp_dealloc(ctx);
@@ -150,46 +167,71 @@ struct NiceCandidateListGuard {
     }
 };
 
+struct GSourceDeleter {
+    void operator()(GSource* source) const noexcept {
+        if (source) g_source_unref(source);
+    }
+};
+
+struct GMainContextDeleter {
+    void operator()(GMainContext* ctx) const noexcept {
+        if (ctx) g_main_context_unref(ctx);
+    }
+};
+
+struct GMainLoopDeleter {
+    void operator()(GMainLoop* loop) const noexcept {
+        if (loop) g_main_loop_unref(loop);
+    }
+};
+
+struct GFreeDeleter {
+    void operator()(gpointer ptr) const noexcept {
+        if (ptr) g_free(ptr);
+    }
+};
+
 using SslCtxPtr = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
 using SslPtr = std::unique_ptr<SSL, SslDeleter>;
 using X509Ptr = std::unique_ptr<X509, X509Deleter>;
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+using BioPtr = std::unique_ptr<BIO, BioDeleter>;
 using SrtpPtr = std::unique_ptr<srtp_ctx_t, SrtpDeleter>;
 using NiceAgentPtr = std::unique_ptr<NiceAgent, NiceAgentDeleter>;
+using GSourcePtr = std::unique_ptr<GSource, GSourceDeleter>;
+using GMainContextPtr = std::unique_ptr<GMainContext, GMainContextDeleter>;
+using GMainLoopPtr = std::unique_ptr<GMainLoop, GMainLoopDeleter>;
+using GCharPtr = std::unique_ptr<gchar, GFreeDeleter>;
 
 struct LocalCert {
-    X509* x509 = nullptr;
-    EVP_PKEY* pkey = nullptr;
+    X509Ptr x509;
+    PkeyPtr pkey;
     std::string fingerprint;
-
-    ~LocalCert() {
-        if (x509) X509_free(x509);
-        if (pkey) EVP_PKEY_free(pkey);
-    }
 
     static std::shared_ptr<LocalCert> generate() {
         auto c = std::make_shared<LocalCert>();
-        c->pkey = EVP_EC_gen("P-256");
+        c->pkey.reset(EVP_EC_gen("P-256"));
         if (!c->pkey) return nullptr;
-        c->x509 = X509_new();
+        c->x509.reset(X509_new());
         if (!c->x509) return nullptr;
-        if (X509_set_version(c->x509, 2) != 1) return nullptr;
-        if (!ASN1_INTEGER_set(X509_get_serialNumber(c->x509),
+        if (X509_set_version(c->x509.get(), 2) != 1) return nullptr;
+        if (!ASN1_INTEGER_set(X509_get_serialNumber(c->x509.get()),
                               static_cast<long>(randomU32() & 0x7fffffff))) {
             return nullptr;
         }
-        if (!X509_gmtime_adj(X509_get_notBefore(c->x509), -3600)) return nullptr;
-        if (!X509_gmtime_adj(X509_get_notAfter(c->x509), 365L * 86400L)) return nullptr;
-        if (!X509_set_pubkey(c->x509, c->pkey)) return nullptr;
-        X509_NAME* name = X509_get_subject_name(c->x509);
+        if (!X509_gmtime_adj(X509_get_notBefore(c->x509.get()), -3600)) return nullptr;
+        if (!X509_gmtime_adj(X509_get_notAfter(c->x509.get()), 365L * 86400L)) return nullptr;
+        if (!X509_set_pubkey(c->x509.get(), c->pkey.get())) return nullptr;
+        X509_NAME* name = X509_get_subject_name(c->x509.get());
         if (!name) return nullptr;
         if (!X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
                                         reinterpret_cast<const unsigned char*>("framedag-whep"),
                                         -1, -1, 0)) {
             return nullptr;
         }
-        if (!X509_set_issuer_name(c->x509, name)) return nullptr;
-        if (X509_sign(c->x509, c->pkey, EVP_sha256()) <= 0) return nullptr;
-        c->fingerprint = computeCertSha256(c->x509);
+        if (!X509_set_issuer_name(c->x509.get(), name)) return nullptr;
+        if (X509_sign(c->x509.get(), c->pkey.get(), EVP_sha256()) <= 0) return nullptr;
+        c->fingerprint = computeCertSha256(c->x509.get());
         if (c->fingerprint.empty()) return nullptr;
         return c;
     }
@@ -204,7 +246,7 @@ public:
     }
 
     GMainContext* context() {
-        return ensureStarted() ? m_ctx : nullptr;
+        return ensureStarted() ? m_ctx.get() : nullptr;
     }
 
     void runSync(std::function<void()> fn) {
@@ -212,7 +254,7 @@ public:
             fn();
             return;
         }
-        if (g_main_context_is_owner(m_ctx)) {
+        if (g_main_context_is_owner(m_ctx.get())) {
             fn();
             return;
         }
@@ -221,60 +263,84 @@ public:
             std::mutex m;
             std::condition_variable cv;
             bool done = false;
+            std::exception_ptr error;
         };
         struct Holder {
             std::shared_ptr<Job> job;
+
+            // Executes on the GLib loop thread; never let C++ exceptions escape
+            // through GLib's C callback boundary.
+            void run() const {
+                if (!job) return;
+                try {
+                    if (job->fn) job->fn();
+                } catch (...) {
+                    job->error = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(job->m);
+                    job->done = true;
+                }
+                job->cv.notify_all();
+            }
         };
+
         auto job = std::make_shared<Job>();
         job->fn = std::move(fn);
-        GSource* source = g_idle_source_new();
-        if (!source) {
-            job->fn();
+
+        auto runInline = [&] {
+            Holder{job}.run();
+            if (job->error) std::rethrow_exception(job->error);
+        };
+
+        GSource* rawSource = g_idle_source_new();
+        if (!rawSource) {
+            runInline();
             return;
         }
-        auto* holder = new Holder{job};
-        g_source_set_priority(source, G_PRIORITY_HIGH);
+        GSourcePtr source(rawSource);
+        g_source_set_priority(source.get(), G_PRIORITY_HIGH);
+        auto holder = std::make_unique<Holder>(Holder{job});
         g_source_set_callback(
-            source,
+            source.get(),
             [](gpointer data) -> gboolean {
                 auto* h = static_cast<Holder*>(data);
-                if (h && h->job) {
-                    h->job->fn();
-                    {
-                        std::lock_guard<std::mutex> lock(h->job->m);
-                        h->job->done = true;
-                    }
-                    h->job->cv.notify_all();
-                }
+                if (h) h->run();
                 return G_SOURCE_REMOVE;
             },
-            holder,
+            holder.get(),
             [](gpointer data) { delete static_cast<Holder*>(data); });
-        const guint id = g_source_attach(source, m_ctx);
-        g_source_unref(source);
+        // Ownership of Holder transfers to the source's destroy notify. Both the
+        // normal callback path (G_SOURCE_REMOVE -> unref/finalize) and the
+        // attach-failure path (source.reset() below) finalize the source and
+        // invoke that notify exactly once, so there is neither a leak nor a
+        // double free. The waiter keeps a shared_ptr to Job, independent of the
+        // Holder lifetime, so destroy-notify cannot race with the wait.
+        holder.release();
+        const guint id = g_source_attach(source.get(), m_ctx.get());
         if (id == 0) {
-            job->fn();
+            source.reset(); // finalize -> destroy notify deletes Holder
+            runInline();
             return;
         }
-        std::unique_lock<std::mutex> lock(job->m);
-        job->cv.wait(lock, [&] { return job->done; });
+        source.reset(); // attached source is kept alive by the GMainContext
+
+        {
+            std::unique_lock<std::mutex> lock(job->m);
+            job->cv.wait(lock, [&] { return job->done; });
+        }
+        if (job->error) std::rethrow_exception(job->error);
     }
 
     ~NiceLoop() {
         if (m_loop) {
-            g_main_loop_quit(m_loop);
+            g_main_loop_quit(m_loop.get());
         }
         if (m_thread.joinable()) {
             m_thread.join();
         }
-        if (m_loop) {
-            g_main_loop_unref(m_loop);
-            m_loop = nullptr;
-        }
-        if (m_ctx) {
-            g_main_context_unref(m_ctx);
-            m_ctx = nullptr;
-        }
+        m_loop.reset();
+        m_ctx.reset();
     }
 
 private:
@@ -282,33 +348,34 @@ private:
         std::lock_guard<std::mutex> lock(m_initMutex);
         if (m_started) return true;
         if (m_failed) return false;
-        GMainContext* ctx = g_main_context_new();
-        if (!ctx) {
+        GMainContext* rawCtx = g_main_context_new();
+        if (!rawCtx) {
             m_failed = true;
             return false;
         }
-        GMainLoop* loop = g_main_loop_new(ctx, FALSE);
-        if (!loop) {
-            g_main_context_unref(ctx);
+        GMainContextPtr ctx(rawCtx);
+        GMainLoop* rawLoop = g_main_loop_new(ctx.get(), FALSE);
+        if (!rawLoop) {
             m_failed = true;
             return false;
         }
-        m_ctx = ctx;
-        m_loop = loop;
+        GMainLoopPtr loop(rawLoop);
         auto readyPromise = std::make_shared<std::promise<void>>();
         auto readyFuture = readyPromise->get_future();
+        GMainContext* ctxRaw = ctx.get();
+        GMainLoop* loopRaw = loop.get();
+        m_ctx = std::move(ctx);
+        m_loop = std::move(loop);
         try {
-            m_thread = std::jthread([this, readyPromise](std::stop_token) {
-                g_main_context_push_thread_default(m_ctx);
+            m_thread = std::jthread([ctxRaw, loopRaw, readyPromise](std::stop_token) {
+                g_main_context_push_thread_default(ctxRaw);
                 readyPromise->set_value();
-                g_main_loop_run(m_loop);
-                g_main_context_pop_thread_default(m_ctx);
+                g_main_loop_run(loopRaw);
+                g_main_context_pop_thread_default(ctxRaw);
             });
         } catch (...) {
-            m_ctx = nullptr;
-            m_loop = nullptr;
-            g_main_loop_unref(loop);
-            g_main_context_unref(ctx);
+            m_ctx.reset();
+            m_loop.reset();
             m_failed = true;
             return false;
         }
@@ -320,8 +387,8 @@ private:
     std::mutex m_initMutex;
     bool m_started = false;
     bool m_failed = false;
-    GMainContext* m_ctx = nullptr;
-    GMainLoop* m_loop = nullptr;
+    GMainContextPtr m_ctx;
+    GMainLoopPtr m_loop;
     std::jthread m_thread;
 };
 
@@ -379,17 +446,27 @@ HttpReply whepHttpRequest(http::verb method,
                           const std::string& url,
                           const std::string& bearerToken,
                           const std::string& sdpOffer = "",
-                          int timeoutSec = 8) {
+                          int timeoutSec = 8,
+                          std::stop_token stopToken = {}) {
     HttpReply rep;
     ParsedUrl u;
     if (!parseHttpUrl(url, u)) {
         rep.error = "Invalid WHEP URL: " + url;
         return rep;
     }
+    const auto cancelled = [&] { return stopToken.stop_requested(); };
+    if (cancelled()) {
+        rep.error = "WHEP HTTP request cancelled";
+        return rep;
+    }
     try {
         net::io_context ioc;
         tcp::resolver resolver(ioc);
         auto results = resolver.resolve(u.host, u.port);
+        if (cancelled()) {
+            rep.error = "WHEP HTTP request cancelled";
+            return rep;
+        }
 
         http::request<http::string_body> req{method, u.target, 11};
         req.set(http::field::host, u.host + ":" + u.port);
@@ -405,24 +482,45 @@ HttpReply whepHttpRequest(http::verb method,
 
         http::response<http::string_body> res;
         beast::flat_buffer buffer;
+        const auto timeout = std::chrono::seconds(std::max(1, timeoutSec));
 
         if (u.https) {
             net::ssl::context sslCtx(net::ssl::context::tlsv12_client);
             sslCtx.set_default_verify_paths();
             beast::ssl_stream<beast::tcp_stream> stream(ioc, sslCtx);
             SSL_set_tlsext_host_name(stream.native_handle(), u.host.c_str());
-            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(timeoutSec));
+            beast::get_lowest_layer(stream).expires_after(timeout);
             beast::get_lowest_layer(stream).connect(results);
+            if (cancelled()) {
+                rep.error = "WHEP HTTP request cancelled";
+                return rep;
+            }
             stream.handshake(net::ssl::stream_base::client);
+            if (cancelled()) {
+                rep.error = "WHEP HTTP request cancelled";
+                return rep;
+            }
             http::write(stream, req);
+            if (cancelled()) {
+                rep.error = "WHEP HTTP request cancelled";
+                return rep;
+            }
             http::read(stream, buffer, res);
             boost::system::error_code ec;
             stream.shutdown(ec);
         } else {
             beast::tcp_stream stream(ioc);
-            stream.expires_after(std::chrono::seconds(timeoutSec));
+            stream.expires_after(timeout);
             stream.connect(results);
+            if (cancelled()) {
+                rep.error = "WHEP HTTP request cancelled";
+                return rep;
+            }
             http::write(stream, req);
+            if (cancelled()) {
+                rep.error = "WHEP HTTP request cancelled";
+                return rep;
+            }
             http::read(stream, buffer, res);
             boost::system::error_code ec;
             stream.socket().shutdown(tcp::socket::shutdown_both, ec);
@@ -583,6 +681,8 @@ bool appendStartCodeBounded(std::vector<uint8_t>& dst, size_t limit) {
 struct Vp8Depacketizer {
     std::vector<uint8_t> frameBuf;
 
+    void reset() { frameBuf.clear(); }
+
     bool push(const uint8_t* payload, size_t len, bool marker, std::vector<uint8_t>& outFrame) {
         if (!payload || len < 1) return false;
         size_t off = 1;
@@ -713,7 +813,8 @@ struct WhepStreamIn::Impl {
     std::atomic<bool> iceReady{false};
     std::atomic<bool> dtlsReady{false};
     std::atomic<bool> alive{true};
-    std::atomic<bool> cleanedUp{false};
+    std::mutex cleanupMutex;
+    bool cleanedUp = false;
     std::string resourceUrl;
 
     // DTLS & SRTP
@@ -727,7 +828,17 @@ struct WhepStreamIn::Impl {
     bool isDtlsClient = true;
     std::string remoteFingerprint;
 
-    // Media
+    // Media / depacketize + decode worker. RTP is queued from the libnice
+    // GMainLoop thread and processed in FIFO order on this dedicated thread.
+    struct DecodePacket {
+        std::vector<uint8_t> packet;
+        size_t payloadOffset = 0;
+        uint32_t ts = 0;
+        int pt = 0;
+        bool marker = false;
+    };
+    static constexpr size_t kMaxDecodeQueuePackets = 256;
+
     ParsedAnswer answer;
     uint32_t localSsrc = randomU32();
     std::mutex decMutex;
@@ -739,6 +850,14 @@ struct WhepStreamIn::Impl {
     uint64_t framesInWin = 0;
     uint64_t bytesInWin = 0;
     std::chrono::steady_clock::time_point lastStatus = std::chrono::steady_clock::now();
+
+    std::mutex decodeMutex;
+    std::condition_variable_any decodeCv;
+    std::deque<DecodePacket> decodeQueue;
+    bool decodeResetPending = false;
+    bool decodeStopping = false;
+    std::jthread decodeThread;
+    std::string lastDecodeError;
 
     ~Impl() { cleanup(); }
 
@@ -837,15 +956,14 @@ struct WhepStreamIn::Impl {
         polOut.ssrc.type = ssrc_any_outbound;
         polOut.key = outKs.data();
 
-        srtp_t createdIn = nullptr;
-        srtp_t createdOut = nullptr;
-        if (srtp_create(&createdIn, &polIn) != srtp_err_status_ok) return false;
-        if (srtp_create(&createdOut, &polOut) != srtp_err_status_ok) {
-            srtp_dealloc(createdIn);
-            return false;
-        }
-        srtpIn.reset(createdIn);
-        srtpOut.reset(createdOut);
+        srtp_t rawIn = nullptr;
+        if (srtp_create(&rawIn, &polIn) != srtp_err_status_ok) return false;
+        SrtpPtr createdIn(rawIn);
+        srtp_t rawOut = nullptr;
+        if (srtp_create(&rawOut, &polOut) != srtp_err_status_ok) return false;
+        SrtpPtr createdOut(rawOut);
+        srtpIn = std::move(createdIn);
+        srtpOut = std::move(createdOut);
         return true;
     }
 
@@ -858,8 +976,8 @@ struct WhepStreamIn::Impl {
             SslCtxPtr newCtx(SSL_CTX_new(DTLS_method()));
             if (!newCtx) return false;
             SSL_CTX_set_verify(newCtx.get(), SSL_VERIFY_PEER, verifyAlwaysOk);
-            if (SSL_CTX_use_certificate(newCtx.get(), cert->x509) != 1) return false;
-            if (SSL_CTX_use_PrivateKey(newCtx.get(), cert->pkey) != 1) return false;
+            if (SSL_CTX_use_certificate(newCtx.get(), cert->x509.get()) != 1) return false;
+            if (SSL_CTX_use_PrivateKey(newCtx.get(), cert->pkey.get()) != 1) return false;
             if (SSL_CTX_set_tlsext_use_srtp(
                     newCtx.get(), "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80") != 0) {
                 return false;
@@ -868,18 +986,17 @@ struct WhepStreamIn::Impl {
 
             SslPtr newSsl(SSL_new(newCtx.get()));
             if (!newSsl) return false;
-            BIO* newRbio = BIO_new(BIO_s_mem());
+            BioPtr newRbio(BIO_new(BIO_s_mem()));
             if (!newRbio) return false;
-            BIO* newWbio = BIO_new(BIO_s_mem());
-            if (!newWbio) {
-                BIO_free(newRbio);
-                return false;
-            }
-            SSL_set_bio(newSsl.get(), newRbio, newWbio);
+            BioPtr newWbio(BIO_new(BIO_s_mem()));
+            if (!newWbio) return false;
+            BIO* rbioRaw = newRbio.get();
+            BIO* wbioRaw = newWbio.get();
+            SSL_set_bio(newSsl.get(), newRbio.release(), newWbio.release());
             sslCtx = std::move(newCtx);
             ssl = std::move(newSsl);
-            rbio = newRbio;
-            wbio = newWbio;
+            rbio = rbioRaw;
+            wbio = wbioRaw;
             if (isDtlsClient) {
                 SSL_set_connect_state(ssl.get());
             } else {
@@ -905,6 +1022,192 @@ struct WhepStreamIn::Impl {
         if (!peer) return false;
         const std::string got = computeCertSha256(peer.get());
         return normalizeFp(got) == normalizeFp(remoteFingerprint);
+    }
+
+    bool startDecodeWorker() {
+        if (decodeThread.joinable()) return true;
+        {
+            std::lock_guard<std::mutex> lock(decodeMutex);
+            decodeStopping = false;
+            decodeResetPending = false;
+            decodeQueue.clear();
+        }
+        try {
+            decodeThread = std::jthread(
+                [this](std::stop_token stopToken) { decodeLoop(stopToken); });
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    void stopDecodeWorker() {
+        {
+            std::lock_guard<std::mutex> lock(decodeMutex);
+            decodeStopping = true;
+            decodeQueue.clear();
+            decodeResetPending = false;
+        }
+        if (decodeThread.joinable()) {
+            decodeThread.request_stop();
+        }
+        decodeCv.notify_all();
+        if (decodeThread.joinable()) {
+            decodeThread.join();
+        }
+        std::lock_guard<std::mutex> lock(decodeMutex);
+        decodeQueue.clear();
+    }
+
+    void enqueueDecodePacket(DecodePacket&& pkt) {
+        {
+            std::lock_guard<std::mutex> lock(decodeMutex);
+            if (decodeStopping || !alive.load(std::memory_order_acquire)) return;
+            if (decodeQueue.size() >= kMaxDecodeQueuePackets) {
+                // The worker fell behind: discard stale queued packets and
+                // reset depacketizer/decoder state so the freshest packet can
+                // start a clean frame boundary.
+                decodeQueue.clear();
+                decodeResetPending = true;
+            }
+            decodeQueue.push_back(std::move(pkt));
+        }
+        decodeCv.notify_one();
+    }
+
+    void decodeLoop(std::stop_token stopToken) {
+        for (;;) {
+            DecodePacket pkt;
+            bool reset = false;
+            {
+                std::unique_lock<std::mutex> lock(decodeMutex);
+                decodeCv.wait(lock, stopToken, [&] {
+                    return decodeStopping || !decodeQueue.empty();
+                });
+                if (stopToken.stop_requested() || decodeStopping) break;
+                if (decodeQueue.empty()) continue;
+                pkt = std::move(decodeQueue.front());
+                decodeQueue.pop_front();
+                reset = std::exchange(decodeResetPending, false);
+            }
+            if (reset) resetDecoderState();
+            if (!alive.load(std::memory_order_acquire)) break;
+            try {
+                processDecodePacket(pkt);
+            } catch (const std::exception& e) {
+                reportDecodeError(std::string("Video decode error: ") + e.what());
+            } catch (...) {
+                reportDecodeError("Video decode error");
+            }
+        }
+        std::lock_guard<std::mutex> lock(decodeMutex);
+        decodeQueue.clear();
+        decodeResetPending = false;
+    }
+
+    void resetDecoderState() {
+        std::lock_guard<std::mutex> lock(decMutex);
+        h264Dep.reset();
+        vp8Dep.reset();
+        decoder.reset();
+        activeCodec.clear();
+    }
+
+    void reportDecodeError(const std::string& error) {
+        if (lastDecodeError == error) return;
+        lastDecodeError = error;
+        try {
+            owner->emitState("error", 0, 0, 0, 0, "", error);
+        } catch (...) {
+            // Never let a user state callback terminate the decode worker.
+        }
+    }
+
+    void processDecodePacket(const DecodePacket& pkt) {
+        if (!alive.load(std::memory_order_acquire) || pkt.payloadOffset >= pkt.packet.size()) {
+            return;
+        }
+        std::shared_ptr<framedag_core::ImageBuffer> outImg;
+        uint64_t outSeq = 0;
+        bool emitOnline = false;
+        std::string emitCodec;
+        double emitFps = 0.0;
+        int64_t emitKbps = 0;
+        int emitW = 0;
+        int emitH = 0;
+        std::string decodeError;
+
+        {
+            std::lock_guard<std::mutex> dlock(decMutex);
+            bytesInWin += static_cast<uint64_t>(pkt.packet.size());
+            const auto it = answer.ptToCodec.find(pkt.pt);
+            const std::string codec = it != answer.ptToCodec.end() ? it->second : "h264";
+            if (activeCodec != codec) {
+                std::string derr;
+                if (!decoder.init(codec, derr)) {
+                    decodeError = derr.empty()
+                                      ? ("Failed to initialize decoder for " + codec)
+                                      : derr;
+                } else {
+                    activeCodec = codec;
+                    lastDecodeError.clear();
+                }
+            }
+            if (decodeError.empty()) {
+                const uint8_t* payload = pkt.packet.data() + pkt.payloadOffset;
+                const size_t payloadLen = pkt.packet.size() - pkt.payloadOffset;
+                std::vector<uint8_t> au;
+                bool complete = false;
+                if (codec == "vp8") {
+                    complete = vp8Dep.push(payload, payloadLen, pkt.marker, au);
+                } else {
+                    complete = h264Dep.push(payload, payloadLen, pkt.marker, au);
+                }
+                if (complete && !au.empty()) {
+                    auto img = decoder.decodePacket(au.data(), au.size(), pkt.ts);
+                    if (img && !img->empty()) {
+                        lastDecodeError.clear();
+                        owner->m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
+                        ++framesInWin;
+                        ++frameSeq;
+                        outSeq = frameSeq;
+                        outImg = std::move(img);
+                        const auto now = std::chrono::steady_clock::now();
+                        const double winSec =
+                            std::chrono::duration<double>(now - lastStatus).count();
+                        if (winSec >= 2.0) {
+                            emitOnline = true;
+                            emitKbps =
+                                static_cast<int64_t>((bytesInWin * 8.0 / 1000.0) / winSec);
+                            emitFps = framesInWin / winSec;
+                            emitW = outImg->width();
+                            emitH = outImg->height();
+                            emitCodec = codec;
+                            lastStatus = now;
+                            framesInWin = 0;
+                            bytesInWin = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!decodeError.empty()) {
+            reportDecodeError(decodeError);
+            return;
+        }
+        if (!outImg) return;
+
+        // Copy callbacks under m_cbMutex, then invoke them with no decMutex held.
+        FrameCallback frameCb;
+        {
+            std::lock_guard<std::mutex> cblock(owner->m_cbMutex);
+            frameCb = owner->m_onFrame;
+        }
+        if (frameCb) frameCb(outImg, outSeq);
+        if (emitOnline) {
+            owner->emitState("online", emitFps, emitKbps, emitW, emitH, emitCodec, "");
+        }
     }
 
     void handleIncoming(const uint8_t* data, size_t len) {
@@ -941,7 +1244,7 @@ struct WhepStreamIn::Impl {
             if (len > static_cast<size_t>(std::numeric_limits<int>::max())) return;
             std::vector<uint8_t> pkt(data, data + len);
             int pktLen = static_cast<int>(pkt.size());
-            bool rtcpFlag = isRtcp(data, len);
+            const bool rtcpFlag = isRtcp(data, len);
             {
                 std::lock_guard<std::mutex> lock(dtlsMutex);
                 if (!srtpIn) return;
@@ -957,6 +1260,7 @@ struct WhepStreamIn::Impl {
                 }
             }
             if (pktLen < 12) return;
+            pkt.resize(static_cast<size_t>(pktLen));
             const uint8_t cc = pkt[0] & 0x0F;
             const bool ext = (pkt[0] & 0x10) != 0;
             const bool marker = (pkt[1] & 0x80) != 0;
@@ -966,101 +1270,49 @@ struct WhepStreamIn::Impl {
                                 (static_cast<uint32_t>(pkt[6]) << 8) |
                                 static_cast<uint32_t>(pkt[7]);
             size_t hdrLen = 12 + static_cast<size_t>(cc) * 4;
-            if (hdrLen > static_cast<size_t>(pktLen)) return;
+            if (hdrLen > pkt.size()) return;
             if (ext) {
-                if (hdrLen + 4 > static_cast<size_t>(pktLen)) return;
+                if (hdrLen + 4 > pkt.size()) return;
                 const size_t extWords =
                     (static_cast<size_t>(pkt[hdrLen + 2]) << 8) | pkt[hdrLen + 3];
                 hdrLen += 4 + extWords * 4;
-                if (hdrLen > static_cast<size_t>(pktLen)) return;
+                if (hdrLen > pkt.size()) return;
             }
-            const uint8_t* payload = pkt.data() + hdrLen;
-            const size_t payloadLen = static_cast<size_t>(pktLen) - hdrLen;
-            if (payloadLen == 0) return;
+            if (hdrLen >= pkt.size()) return;
 
             owner->m_rtpPackets.fetch_add(1, std::memory_order_relaxed);
 
-            std::shared_ptr<framedag_core::ImageBuffer> outImg;
-            FrameCallback frameCb;
-            uint64_t outSeq = 0;
-            bool emitOnline = false;
-            std::string emitCodec;
-            double emitFps = 0.0;
-            int64_t emitKbps = 0;
-            int emitW = 0;
-            int emitH = 0;
-            {
-                std::lock_guard<std::mutex> dlock(decMutex);
-                bytesInWin += static_cast<uint64_t>(pktLen);
-                auto it = answer.ptToCodec.find(pt);
-                const std::string codec = it != answer.ptToCodec.end() ? it->second : "h264";
-                if (activeCodec != codec) {
-                    std::string derr;
-                    if (!decoder.init(codec, derr)) return;
-                    activeCodec = codec;
-                }
-
-                std::vector<uint8_t> au;
-                bool complete = false;
-                if (codec == "vp8") {
-                    complete = vp8Dep.push(payload, payloadLen, marker, au);
-                } else {
-                    complete = h264Dep.push(payload, payloadLen, marker, au);
-                }
-                if (complete && !au.empty()) {
-                    auto img = decoder.decodePacket(au.data(), au.size(), ts);
-                    if (img && !img->empty()) {
-                        owner->m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
-                        ++framesInWin;
-                        ++frameSeq;
-                        outSeq = frameSeq;
-                        outImg = std::move(img);
-                        {
-                            std::lock_guard<std::mutex> cblock(owner->m_cbMutex);
-                            frameCb = owner->m_onFrame;
-                        }
-                        const auto now = std::chrono::steady_clock::now();
-                        const double winSec =
-                            std::chrono::duration<double>(now - lastStatus).count();
-                        if (winSec >= 2.0) {
-                            emitOnline = true;
-                            emitKbps =
-                                static_cast<int64_t>((bytesInWin * 8.0 / 1000.0) / winSec);
-                            emitFps = framesInWin / winSec;
-                            emitW = outImg->width();
-                            emitH = outImg->height();
-                            emitCodec = codec;
-                            lastStatus = now;
-                            framesInWin = 0;
-                            bytesInWin = 0;
-                        }
-                    }
-                }
-            }
-            if (outImg) {
-                if (frameCb) frameCb(outImg, outSeq);
-                if (emitOnline) {
-                    owner->emitState("online", emitFps, emitKbps, emitW, emitH, emitCodec, "");
-                }
-            }
+            DecodePacket item;
+            item.packet = std::move(pkt);
+            item.payloadOffset = hdrLen;
+            item.ts = ts;
+            item.pt = pt;
+            item.marker = marker;
+            enqueueDecodePacket(std::move(item));
         }
     }
 
     void cleanup() {
-        if (cleanedUp.exchange(true, std::memory_order_acq_rel)) return;
+        std::lock_guard<std::mutex> cleanupLock(cleanupMutex);
+        if (cleanedUp) return;
+        cleanedUp = true;
         alive.store(false, std::memory_order_release);
+        stopDecodeWorker();
+
         std::string url = std::move(resourceUrl);
         resourceUrl.clear();
         if (!url.empty()) {
+            // Keep the DELETE synchronous for WHEP resource teardown and test
+            // expectations, but bounded so stop() cannot block indefinitely.
             whepHttpRequest(http::verb::delete_, url, cfg.auth.value("bearer_token", ""), "", 3);
         }
         if (agent) {
-            const guint sid = streamId;
-            streamId = 0;
             GMainContext* loopCtx = NiceLoop::instance().context();
-            NiceLoop::instance().runSync([this, sid, loopCtx]() {
+            NiceLoop::instance().runSync([this, loopCtx]() {
                 NiceAgent* a = agent.get();
                 if (!a) return;
+                const guint sid = streamId;
+                streamId = 0;
                 if (sid != 0) {
                     nice_agent_attach_recv(a, sid, 1, loopCtx, nullptr, nullptr);
                     nice_agent_remove_stream(a, sid);
@@ -1069,24 +1321,32 @@ struct WhepStreamIn::Impl {
                 agent.reset();
             });
         }
-        std::lock_guard<std::mutex> lock(dtlsMutex);
-        srtpIn.reset();
-        srtpOut.reset();
-        if (ssl) {
-            ssl.reset();
-            rbio = nullptr;
-            wbio = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(dtlsMutex);
+            srtpIn.reset();
+            srtpOut.reset();
+            if (ssl) {
+                ssl.reset();
+                rbio = nullptr;
+                wbio = nullptr;
+            }
+            sslCtx.reset();
         }
-        sslCtx.reset();
+        {
+            std::lock_guard<std::mutex> lock(decMutex);
+            h264Dep.reset();
+            vp8Dep.reset();
+            decoder.reset();
+            activeCodec.clear();
+        }
     }
 
     static void onCandidate(NiceAgent*, NiceCandidate* cand, gpointer ud) {
         auto* self = static_cast<Impl*>(ud);
         if (!self->alive.load() || !self->agent) return;
-        gchar* sdp = nice_agent_generate_local_candidate_sdp(self->agent.get(), cand);
+        GCharPtr sdp(nice_agent_generate_local_candidate_sdp(self->agent.get(), cand));
         if (sdp) {
-            std::string line(sdp);
-            g_free(sdp);
+            std::string line(sdp.get());
             if (line.rfind("a=", 0) == 0) line = line.substr(2);
             std::lock_guard<std::mutex> lock(self->candMutex);
             self->localCandidates.push_back(trim(line));
@@ -1213,20 +1473,19 @@ bool WhepStreamIn::start() {
                 setupErr = "Failed to add libnice stream";
                 return;
             }
-            gchar* u = nullptr;
-            gchar* p = nullptr;
-            if (!nice_agent_get_local_credentials(impl->agent.get(), impl->streamId, &u, &p) ||
-                !u || !p) {
-                g_free(u);
-                g_free(p);
+            gchar* rawU = nullptr;
+            gchar* rawP = nullptr;
+            const gboolean gotCreds = nice_agent_get_local_credentials(
+                impl->agent.get(), impl->streamId, &rawU, &rawP);
+            GCharPtr u(rawU);
+            GCharPtr p(rawP);
+            if (!gotCreds || !u || !p) {
                 setupOk = false;
                 setupErr = "Failed to get libnice ICE credentials";
                 return;
             }
-            localUfrag = u;
-            localPwd = p;
-            g_free(u);
-            g_free(p);
+            localUfrag = u.get();
+            localPwd = p.get();
             g_signal_connect(impl->agent.get(), "new-candidate-full",
                              G_CALLBACK(Impl::onCandidate), impl.get());
             g_signal_connect(impl->agent.get(), "candidate-gathering-done",
@@ -1254,11 +1513,11 @@ bool WhepStreamIn::start() {
         if (!active()) return;
 
         {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
             std::unique_lock<std::mutex> lock(impl->candMutex);
             while (!impl->gatherDone && active() &&
                    std::chrono::steady_clock::now() < deadline) {
-                impl->gatherCv.wait_for(lock, std::chrono::milliseconds(100));
+                impl->gatherCv.wait_for(lock, 100ms);
             }
         }
 
@@ -1272,8 +1531,9 @@ bool WhepStreamIn::start() {
         const std::string offer =
             buildWhepOffer(localUfrag, localPwd, impl->cert->fingerprint, cands);
         const std::string token = m_cfg.auth.value("bearer_token", "");
-        auto reply = whepHttpRequest(http::verb::post, m_cfg.uri, token, offer, 8);
+        auto reply = whepHttpRequest(http::verb::post, m_cfg.uri, token, offer, 8, stopToken);
         if (!reply.error.empty() || (reply.status != 200 && reply.status != 201)) {
+            if (!active()) return;
             emitState("error", 0, 0, 0, 0, "",
                       !reply.error.empty()
                           ? reply.error
@@ -1281,6 +1541,7 @@ bool WhepStreamIn::start() {
             m_running.store(false, std::memory_order_release);
             return;
         }
+        if (!active()) return;
 
         impl->resourceUrl = resolveLocation(m_cfg.uri, reply.location);
         ParsedAnswer parsedAnswer;
@@ -1298,6 +1559,12 @@ bool WhepStreamIn::start() {
         impl->answer = std::move(parsedAnswer);
         impl->remoteFingerprint = impl->answer.fingerprint;
         impl->isDtlsClient = (impl->answer.setup != "active");
+
+        if (!impl->startDecodeWorker()) {
+            emitState("error", 0, 0, 0, 0, "", "Failed to start video decode worker");
+            m_running.store(false, std::memory_order_release);
+            return;
+        }
 
         NiceLoop::instance().runSync([&]() {
             NiceAgent* a = impl->agent.get();
@@ -1326,13 +1593,11 @@ bool WhepStreamIn::start() {
         {
             std::unique_lock<std::mutex> stopLock(m_stopMutex);
             while (active()) {
-                m_stopCv.wait_for(stopLock, std::chrono::milliseconds(100), [&] {
-                    return !active();
-                });
+                m_stopCv.wait_for(stopLock, 100ms, [&] { return !active(); });
                 if (!active()) break;
                 const auto now = std::chrono::steady_clock::now();
                 if (impl->dtlsReady.load() && m_decodedFrames.load() == 0 &&
-                    now - lastPli > std::chrono::seconds(1)) {
+                    now - lastPli > 1s) {
                     impl->sendPli();
                     lastPli = now;
                 }
@@ -1391,6 +1656,10 @@ bool WhepStreamIn::probe(const StreamConfig& cfg,
                     [&] { return gotFrame || !lastErr.empty(); });
     }
     client.stop();
+    // Worker is joined; detach callbacks that capture probe locals before they
+    // go out of scope.
+    client.setFrameCallback({});
+    client.setStateCallback({});
     if (!gotFrame) {
         errorOut = lastErr.empty() ? "WHEP probe timed out waiting for video frame" : lastErr;
         return false;

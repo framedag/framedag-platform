@@ -3,8 +3,7 @@
 //
 // Multi-protocol FFmpeg pull ingest modeled after owt-server LiveStreamIn & StreamingDemuxer.
 
-#ifndef FRAMEDAG_STREAM_LIVE_STREAM_IN_H_
-#define FRAMEDAG_STREAM_LIVE_STREAM_IN_H_
+#pragma once
 
 #include <atomic>
 #include <cstdint>
@@ -67,5 +66,3 @@ private:
 };
 
 } // namespace framedag_engine
-
-#endif // FRAMEDAG_STREAM_LIVE_STREAM_IN_H_

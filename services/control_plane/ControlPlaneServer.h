@@ -1,8 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef FRAMEDAG_CONTROL_PLANE_SERVER_H_
-#define FRAMEDAG_CONTROL_PLANE_SERVER_H_
+#pragma once
 
 #include <atomic>
 #include <condition_variable>
@@ -96,6 +95,18 @@ private:
     nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);
     void handleDeviceOfflineCascade(const std::string& deviceId, const std::string& reason);
     void handleConnection(boost::asio::ip::tcp::socket socket);
+    struct RequestContext;
+    bool handlePublicRoutes(RequestContext& rc);
+    bool handleAccountAdminRoutes(RequestContext& rc);
+    bool handleModelRoutes(RequestContext& rc);
+    bool handlePipelineRoutes(RequestContext& rc);
+    bool handleDeploymentRoutes(RequestContext& rc);
+    bool handleEventRoutes(RequestContext& rc);
+    bool handleHardExampleExportRoutes(RequestContext& rc);
+    bool handleStreamRoutes(RequestContext& rc);
+    bool handlePolicyTriggerRoutes(RequestContext& rc);
+    bool handleDeviceRoutes(RequestContext& rc);
+
     void handleWsEventsUpgrade(boost::asio::ip::tcp::socket socket,
                                boost::beast::http::request<boost::beast::http::string_body>& req,
                                const QueryMap& query,
@@ -205,5 +216,3 @@ private:
 };
 
 } // namespace framedag_cp
-
-#endif // FRAMEDAG_CONTROL_PLANE_SERVER_H_
