@@ -1,0 +1,122 @@
+# 推理工作流与训练工作流（LibTorch 后端）设计
+
+本文档描述 FrameDAG 的训练/推理工作流设计，以及使用 LibTorch 做训练和推理验证的实现方案。
+服务仍处于开发阶段，只保留最新设计，不引入 DAG/插件格式的版本兼容层。
+
+## 1. 目标
+
+- 推理工作流：帧驱动 DAG，支持实时视频流部署和数据集批量推理/评估。
+- 训练工作流：离线长任务 DAG，完成数据集、模型、损失、优化器、训练、评估、导出、注册。
+- 两种工作流共享类型化节点模型、节点组、插件机制、模型注册表和 Studio。
+- 使用本机 LibTorch（`/home/laplaceliu/Source/libtorch`）做真实训练和推理验证。
+
+## 2. 工作流模型
+
+统一 `Workflow`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` / `name` / `description` | 工作流信息 |
+| `kind` | `inference` 或 `training` |
+| `nodes` / `edges` / `groups` | 类型化节点图 |
+
+- `inference` 由视频流或数据集触发，走实时/批量推理执行器。
+- `training` 由训练任务触发，节点是离线阶段，输出 `Dataset`、`ModelSpec`、`LossSpec`、
+  `OptimizerSpec`、`TrainedModel`、`MetricsReport`、`ModelArtifact` 等资源。
+- 训练工作流采用**阶段级 DAG**，不暴露逐张量自动求导图；训练循环由 LibTorch 训练节点内部执行。
+
+训练工作流示例：
+
+```text
+dataset.version → dataset.split → train.fit → torch.evaluate
+                                    │
+torch.classifier ─┐                 ├→ trained_model → torch.export → model.register
+torch.cross_entropy ┤               └→ metrics
+torch.adamw ──────┘
+```
+
+## 3. 推理工作流
+
+- 现有实时 DAG 继续使用 `Frame/Mask/标量/Json/Color/Transform2D` socket。
+- 新增 LibTorch 推理节点：
+  - `torch.classifier`：分类推理，输出分类 annotations 与事件。
+  - 后续：`torch.detector`、`torch.segmenter`、`torch.module`、`torch.infer`。
+- 支持两种模型产物：
+  - **TorchScript**：`torch::jit::save` / `torch::jit::load`，跨语言通用。
+  - **LibTorch 原生模型**：C++ `torch::nn::Module` 使用 `torch::save` / `torch::load`，
+    由已注册架构 ID + 配置文件加载。C++ 训练器直接产出该格式。
+- 模型注册表扩展 `runtime=libtorch`、`framework=libtorch`，
+  `backendOptions` 记录架构、输入尺寸、任务和预处理参数。
+- 推理节点的模型、标签、输入尺寸可从模型注册表自动补齐，也可用端口覆盖。
+
+## 4. 训练工作流与 LibTorch 训练
+
+### 4.1 数据集
+
+- 数据集是不可变快照：标签列表 + 样本（图像路径/内容引用 + 标签）。
+- 初始版本支持分类数据集（图像 + 标签），支持从上传图像创建；后续增加从事件/难例自动构建、
+  检测/分割标注。
+- 数据集保存在控制面数据目录与 SQLite，训练任务通过共享数据目录或后续 Trainer Worker 获取。
+
+### 4.2 训练节点
+
+- `dataset.split`：按配置比例/随机种子划分训练/验证集。
+- `torch.classifier`：声明模型架构配置（当前提供 C++ `small_cnn_classifier`）。
+- `torch.cross_entropy`：交叉熵损失。
+- `torch.adamw`：AdamW 优化器配置。
+- `train.fit`：LibTorch 训练核心节点，执行 epoch/batch 循环、反向传播、优化器更新、
+  验证指标计算，输出模型与指标，并保存到作业目录。
+- `torch.evaluate`：在验证/测试集上评估模型，输出准确率/loss。
+- `model.register`：由控制面把训练产物写入模型注册表。
+
+### 4.3 训练任务生命周期
+
+```text
+queued → running → succeeded
+               └→ failed / cancelled
+```
+
+- 每个训练任务对应独立作业目录：
+  `<dataDir>/training_jobs/<job_id>/{job.json,progress.json,metrics.json,log.txt,model.pt,model-manifest.json,result.json}`。
+- 训练进程与实时推理 Worker 隔离，避免 CUDA/内存互相影响。当前版本由控制面启动独立
+  `framedag_trainer` 进程执行；后续扩展远程 Trainer Worker 调度。
+- 支持进度上报、日志/指标查询、取消；检查点和暂停/恢复作为后续增量。
+
+## 5. LibTorch 构建与验证
+
+- CMake 选项：
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DFRAMEDAG_ENABLE_LIBTORCH=ON \
+  -DFRAMEDAG_LIBTORCH_DIR=/home/laplaceliu/Source/libtorch
+```
+
+- 独立库 `framedag_torch` 封装 LibTorch，仅在内部头文件使用 Torch/ATen 类型，
+  不暴露到公共插件 C ABI。
+- 训练器可执行程序 `framedag_trainer` 链接 `framedag_torch`。
+- 插件 `framedag_plugin_torch` 提供 `torch.classifier` 推理节点。
+- LibTorch 缺失时跳过相关目标，Worker 不广告 `libtorch_cpu` / `libtorch_cuda` 能力。
+- 测试 `libtorch_workflow`：
+  - 在合成图像分类数据集上使用 LibTorch 训练若干 epoch，断言 loss 下降、验证准确率达标；
+  - 保存/加载模型权重，验证推理输出一致；
+  - 运行 `torch.classifier` 推理路径并校验分类结果；
+  - 通过控制面/训练器/Worker 完成“数据集 → 训练任务 → 模型注册 → 推理部署 → 事件”的端到端验证。
+
+## 6. API 与 Studio
+
+- 数据集：`GET/POST /v1/datasets`、`GET/DELETE /v1/datasets/:id`。
+- 训练任务：`POST/GET /v1/training-jobs`、`GET /v1/training-jobs/:id`、
+  `POST /v1/training-jobs/:id/cancel`，详情包含状态、进度、指标、日志、模型 ID。
+- 训练任务输入包含训练工作流 DAG 或默认分类训练配置；控制面负责写作业目录并启动训练进程。
+- Studio 新增「训练」页面：数据集创建/浏览、训练任务提交与状态/指标展示、取消任务；
+  训练完成后的模型自动进入模型库，可被 `torch.classifier` 推理节点使用。
+
+## 7. 分期
+
+1. LibTorch 构建接入、`framedag_torch`、分类训练/推理库、单元与集成验证。
+2. 数据集/训练任务存储与 API、`framedag_trainer` 训练进程、模型自动注册。
+3. `torch.classifier` 推理插件、控制面模型元数据注入、部署链路。
+4. Studio 训练页面与端到端验证。
+5. 后续：检测/分割训练、数据增强、事件/难例数据集导入、远程 Trainer 调度、
+   检查点暂停恢复、TorchScript/ONNX 导出。
