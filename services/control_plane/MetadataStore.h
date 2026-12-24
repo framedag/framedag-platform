@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -15,8 +16,78 @@
 #include "CredentialVault.h"
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace framedag_cp {
+
+// Non-copyable, movable RAII wrapper around a sqlite3 connection.
+class SqliteDb {
+public:
+    SqliteDb() = default;
+    ~SqliteDb();
+
+    SqliteDb(const SqliteDb&) = delete;
+    SqliteDb& operator=(const SqliteDb&) = delete;
+    SqliteDb(SqliteDb&& other) noexcept;
+    SqliteDb& operator=(SqliteDb&& other) noexcept;
+
+    bool open(const std::string& path, std::string& errorOut);
+    void close() noexcept;
+    sqlite3* get() const noexcept { return m_db; }
+    operator sqlite3*() const noexcept { return m_db; }
+    explicit operator bool() const noexcept { return m_db != nullptr; }
+
+private:
+    sqlite3* m_db = nullptr;
+};
+
+// Non-copyable, movable RAII wrapper around a prepared sqlite3 statement.
+class SqliteStmt {
+public:
+    SqliteStmt() = default;
+    explicit SqliteStmt(sqlite3_stmt* stmt) noexcept;
+    ~SqliteStmt();
+
+    SqliteStmt(const SqliteStmt&) = delete;
+    SqliteStmt& operator=(const SqliteStmt&) = delete;
+    SqliteStmt(SqliteStmt&& other) noexcept;
+    SqliteStmt& operator=(SqliteStmt&& other) noexcept;
+
+    bool prepare(sqlite3* db, std::string_view sql);
+    bool bindText(int idx, std::string_view value);
+    bool bindInt(int idx, int value);
+    bool bindInt64(int idx, int64_t value);
+    bool bindDouble(int idx, double value);
+    int step() noexcept;
+    bool exec() noexcept; // returns true when step() yields SQLITE_DONE
+    sqlite3_stmt* get() const noexcept { return m_stmt; }
+    explicit operator bool() const noexcept { return m_stmt != nullptr; }
+    operator sqlite3_stmt*() const noexcept { return m_stmt; }
+    void reset() noexcept;
+
+private:
+    sqlite3_stmt* m_stmt = nullptr;
+};
+
+// RAII transaction: rolls back automatically unless commit() succeeds.
+class SqliteTransaction {
+public:
+    explicit SqliteTransaction(sqlite3* db, bool immediate = true);
+    ~SqliteTransaction();
+
+    SqliteTransaction(const SqliteTransaction&) = delete;
+    SqliteTransaction& operator=(const SqliteTransaction&) = delete;
+
+    bool begin();
+    bool commit();
+    void rollback() noexcept;
+    explicit operator bool() const noexcept { return m_active; }
+
+private:
+    sqlite3* m_db = nullptr;
+    bool m_immediate = true;
+    bool m_active = false;
+};
 
 struct AdminUserRecord {
     std::string id;
@@ -278,11 +349,13 @@ private:
     void seedDemoPipelinesIfEmpty();
     void seedDemoStreamsAndPoliciesIfEmpty();
     void seedDemoDevicesIfEmpty();
-    std::string encryptJsonAuth(const nlohmann::json& authObj) const;
-    nlohmann::json decryptJsonAuth(const std::string& stored) const;
+    std::optional<std::string> encryptJsonAuth(const nlohmann::json& authObj) const;
+    nlohmann::json decryptJsonAuth(const std::string& stored,
+                                   std::string_view context = {}) const;
+    std::optional<nlohmann::json> findDeviceLocked(const std::string& id, bool includeSecrets);
 
     std::string m_dbPath;
-    sqlite3* m_db = nullptr;
+    SqliteDb m_db;
     framedag_auth::CredentialVault m_vault;
     mutable std::mutex m_mutex;
 };

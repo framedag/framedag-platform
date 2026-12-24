@@ -1,16 +1,16 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
-#include <thread>
-
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/http.hpp>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <openssl/bn.h>
 #include <openssl/ec.h>
@@ -28,6 +28,25 @@
 #include "JwksClient.h"
 #include "Jwt.h"
 #include "ZipWriter.h"
+#include "test_support.h"
+
+namespace {
+
+using namespace framedag_test;
+
+std::string tamperJwtSignature(std::string token) {
+    const auto sigStart = token.rfind('.');
+    const auto lastData = token.find_last_not_of('=');
+    if (sigStart == std::string::npos || lastData == std::string::npos ||
+        lastData <= sigStart + 3) {
+        return token;
+    }
+    const size_t pos = lastData - 2;
+    token[pos] = (token[pos] == 'A') ? 'B' : 'A';
+    return token;
+}
+
+} // namespace
 
 TEST(FrameDAGAuthTest, ScryptAndApiKey) {
     const std::string hash = framedag_auth::hashPasswordScrypt("S3cret!Pass");
@@ -138,81 +157,6 @@ TEST(FrameDAGCoreTest, DagSpecTopoSortAndCycleReject) {
 }
 
 
-namespace {
-
-namespace beast = boost::beast;
-namespace http = beast::http;
-namespace net = boost::asio;
-using tcp = net::ip::tcp;
-
-class LocalJsonHttpServer {
-public:
-    using Handler = std::function<std::pair<int, std::string>(const std::string&, const std::string&)>;
-
-    explicit LocalJsonHttpServer(Handler handler) : m_handler(std::move(handler)) {
-        tcp::endpoint ep(net::ip::make_address("127.0.0.1"), 0);
-        m_acceptor.open(ep.protocol());
-        m_acceptor.set_option(net::socket_base::reuse_address(true));
-        m_acceptor.bind(ep);
-        m_acceptor.listen();
-        m_acceptor.non_blocking(true);
-        m_port = m_acceptor.local_endpoint().port();
-        m_thread = std::thread([this] { run(); });
-    }
-
-    ~LocalJsonHttpServer() { stop(); }
-
-    void stop() {
-        if (!m_stop.exchange(true)) {
-            boost::system::error_code ec;
-            m_acceptor.close(ec);
-            if (m_thread.joinable()) m_thread.join();
-        }
-    }
-
-    uint16_t port() const { return m_port; }
-    std::string baseUrl() const { return "http://127.0.0.1:" + std::to_string(m_port); }
-
-private:
-    void run() {
-        while (!m_stop.load()) {
-            tcp::socket socket(m_ioc);
-            boost::system::error_code ec;
-            m_acceptor.accept(socket, ec);
-            if (ec) {
-                if (m_stop.load()) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                continue;
-            }
-            beast::tcp_stream stream(std::move(socket));
-            stream.expires_after(std::chrono::seconds(2));
-            beast::flat_buffer buffer;
-            http::request<http::string_body> req;
-            http::read(stream, buffer, req, ec);
-            if (ec) continue;
-            auto [status, body] = m_handler(std::string(req.target()), req.body());
-            http::response<http::string_body> res{static_cast<http::status>(status), 11};
-            res.set(http::field::content_type,
-                    (status == 200 && body == "not_json") ? "text/plain" : "application/json");
-            res.set(http::field::server, "framedag-test");
-            res.set(http::field::connection, "close");
-            res.body() = body;
-            res.prepare_payload();
-            http::write(stream, res, ec);
-            stream.socket().shutdown(tcp::socket::shutdown_both, ec);
-        }
-    }
-
-    Handler m_handler;
-    net::io_context m_ioc;
-    tcp::acceptor m_acceptor{m_ioc};
-    uint16_t m_port = 0;
-    std::thread m_thread;
-    std::atomic<bool> m_stop{false};
-};
-
-} // namespace
-
 TEST(FrameDAGAuthJwtEdgeTest, ClaimsAlgorithmsAndPemHelpers) {
     auto kp = framedag_auth::Ed25519KeyPair::generate("edge-kid");
     framedag_auth::JwtVerifyOptions opts;
@@ -249,7 +193,6 @@ TEST(FrameDAGAuthJwtEdgeTest, ClaimsAlgorithmsAndPemHelpers) {
     // Claim validation branches.
     auto checkBadClaims = [&](nlohmann::json claims, const std::string& needle) {
         std::string msg;
-        nlohmann::json ignored;
         EXPECT_FALSE(framedag_auth::validateJwtClaims(claims, opts, msg));
         EXPECT_NE(msg.find(needle), std::string::npos) << msg;
     };
@@ -304,7 +247,7 @@ TEST(FrameDAGAuthJwtEdgeTest, ClaimsAlgorithmsAndPemHelpers) {
     wrongKid["kid"] = "other";
     EXPECT_FALSE(framedag_auth::verifyJwtWithJwks(token, {{"keys", nlohmann::json::array({wrongKid})}}, opts, out, err));
     // Matching kid but tampered signature.
-    auto badToken = token.substr(0, token.size() - 4) + "AAAA";
+    const auto badToken = tamperJwtSignature(token);
     EXPECT_FALSE(framedag_auth::verifyJwtWithJwks(badToken, jwks, opts, out, err));
     EXPECT_NE(err.find("signature"), std::string::npos);
 
@@ -320,14 +263,13 @@ TEST(FrameDAGAuthJwtEdgeTest, ClaimsAlgorithmsAndPemHelpers) {
     EXPECT_FALSE(framedag_auth::publicJwkFromPem("not a pem", "x").has_value());
     EXPECT_FALSE(framedag_auth::Ed25519KeyPair::fromPrivatePem("not a pem").has_value());
 
-    const auto keyPath = std::filesystem::temp_directory_path() /
-                         ("framedag_key_test_" + framedag_auth::randomHex(4) + ".pem");
+    TempDir keyDir("framedag_key_test");
+    ASSERT_TRUE(keyDir.valid());
+    const auto keyPath = keyDir / "key.pem";
     auto created = framedag_auth::Ed25519KeyPair::loadOrGenerate(keyPath.string());
     EXPECT_FALSE(created.publicRaw32.empty());
     auto loaded = framedag_auth::Ed25519KeyPair::loadOrGenerate(keyPath.string());
     EXPECT_EQ(loaded.publicRaw32, created.publicRaw32);
-    std::error_code ec;
-    std::filesystem::remove(keyPath, ec);
 }
 
 TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
@@ -338,9 +280,8 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
     EXPECT_FALSE(badUrl.ok);
     EXPECT_NE(badUrl.error.find("invalid URL"), std::string::npos);
 
-    auto tmpDir = std::filesystem::temp_directory_path() /
-                  ("framedag_jwks_test_" + framedag_auth::randomHex(4));
-    std::filesystem::create_directories(tmpDir);
+    TempDir tmpDir("framedag_jwks_test");
+    ASSERT_TRUE(tmpDir.valid());
     const std::string goodFile = (tmpDir / "jwks.json").string();
     const std::string badFile = (tmpDir / "bad.json").string();
     {
@@ -361,7 +302,7 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
     auto staticKey = framedag_auth::Ed25519KeyPair::generate("static-kid");
     nlohmann::json staticJwksDoc = {{"keys", nlohmann::json::array({staticKey.toPublicJwk()})}};
     framedag_auth::JwksClient staticClient(
-        framedag_auth::JwksClient::Options{.staticJwksJson = staticJwksDoc.dump()});
+        framedag_auth::JwksClient::Options{.jwksUri = "", .oidcIssuer = "", .staticJwksJson = staticJwksDoc.dump()});
     EXPECT_TRUE(staticClient.refresh(false, err));
     auto staticGot = staticClient.getJwks(err);
     ASSERT_TRUE(staticGot.has_value());
@@ -384,7 +325,7 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
     EXPECT_NE(err.find("JWKS URI not configured"), std::string::npos);
     EXPECT_FALSE(unconfiguredClient.getJwks(err).has_value());
     framedag_auth::JwksClient invalidStatic(
-        framedag_auth::JwksClient::Options{.staticJwksJson = R"({"no_keys":1})"});
+        framedag_auth::JwksClient::Options{.jwksUri = "", .oidcIssuer = "", .staticJwksJson = R"({"no_keys":1})"});
     EXPECT_FALSE(invalidStatic.refresh(false, err));
 
     // Local HTTP server with discovery, JWKS, token exchange, non-JSON and error responses.
@@ -393,40 +334,50 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
     std::atomic<int> jwksRequests{0};
     std::atomic<int> discoveryRequests{0};
     std::atomic<int> tokenRequests{0};
-    LocalJsonHttpServer server([&](const std::string& target, const std::string& body) -> std::pair<int, std::string> {
+    uint16_t serverPort = 0;
+    LoopbackHttpServer server([&](const HttpRequestView& req) -> HttpResponseSpec {
         std::lock_guard<std::mutex> lock(stateMtx);
+        const std::string& target = req.target;
         if (target == "/.well-known/openid-configuration") {
             discoveryRequests.fetch_add(1);
-            return std::pair<int, std::string>{200, nlohmann::json{
+            return makeJsonResponse(200, nlohmann::json{
                 {"issuer", "http://issuer.test"},
-                {"jwks_uri", "http://127.0.0.1:" + std::to_string(server.port()) + "/jwks"},
+                {"jwks_uri", "http://127.0.0.1:" + std::to_string(serverPort) + "/jwks"},
                 {"authorization_endpoint", "http://auth.test/authorize"},
-                {"token_endpoint", "http://127.0.0.1:" + std::to_string(server.port()) + "/token"},
+                {"token_endpoint", "http://127.0.0.1:" + std::to_string(serverPort) + "/token"},
                 {"userinfo_endpoint", "http://auth.test/userinfo"},
-            }.dump()};
+            }.dump());
         }
         if (target == "/discovery-no-jwks/.well-known/openid-configuration") {
-            return {200, nlohmann::json{{"issuer", "x"}}.dump()};
+            return makeJsonResponse(200, nlohmann::json{{"issuer", "x"}}.dump());
         }
         if (target == "/jwks") {
             jwksRequests.fetch_add(1);
-            return {200, nlohmann::json{{"keys", nlohmann::json::array({activeKey.toPublicJwk()})}}.dump()};
+            return makeJsonResponse(
+                200,
+                nlohmann::json{{"keys", nlohmann::json::array({activeKey.toPublicJwk()})}}
+                    .dump());
         }
         if (target == "/invalid-jwks") {
-            return {200, nlohmann::json{{"not_keys", true}}.dump()};
+            return makeJsonResponse(200, nlohmann::json{{"not_keys", true}}.dump());
         }
         if (target == "/bad-json") {
-            return {200, "not_json"};
+            return makeTextResponse(200, "not_json");
         }
         if (target == "/error") {
-            return {401, nlohmann::json{{"error_description", "denied"}}.dump()};
+            return makeJsonResponse(
+                401, nlohmann::json{{"error_description", "denied"}}.dump());
         }
         if (target == "/token") {
             tokenRequests.fetch_add(1);
-            return {200, nlohmann::json{{"id_token", "test-id-token"}, {"body", body}}.dump()};
+            return makeJsonResponse(
+                200,
+                nlohmann::json{{"id_token", "test-id-token"}, {"body", req.body}}.dump());
         }
-        return {404, nlohmann::json{{"error", "not_found"}}.dump()};
+        return makeJsonResponse(404, nlohmann::json{{"error", "not_found"}}.dump());
     });
+    ASSERT_TRUE(server.valid());
+    serverPort = server.port();
 
     const std::string base = server.baseUrl();
     auto postRes = framedag_auth::httpPostFormJson(base + "/token",
@@ -456,17 +407,19 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
     EXPECT_FALSE(framedag_auth::fetchOidcDiscovery(base + "/missing", 1000, false, &derr).has_value());
 
     // Discovery updates an empty jwksUri from doc->jwksUri.
-    LocalJsonHttpServer discServer([](const std::string& target, const std::string&) -> std::pair<int, std::string> {
-        if (target == "/.well-known/openid-configuration") {
-            return std::pair<int, std::string>{200, nlohmann::json{
+    LoopbackHttpServer discServer([](const HttpRequestView& req) -> HttpResponseSpec {
+        if (req.target == "/.well-known/openid-configuration") {
+            return makeJsonResponse(200, nlohmann::json{
                 {"issuer", "http://issuer.test"}, {"jwks_uri", "http://127.0.0.1:1/jwks"},
                 {"token_endpoint", "http://127.0.0.1:1/token"},
-            }.dump()};
+            }.dump());
         }
-        return std::pair<int, std::string>{404, nlohmann::json{{"error", "missing"}}.dump()};
+        return makeJsonResponse(404, nlohmann::json{{"error", "missing"}}.dump());
     });
+    ASSERT_TRUE(discServer.valid());
     framedag_auth::JwksClient discClient(framedag_auth::JwksClient::Options{
-        .oidcIssuer = discServer.baseUrl(), .cacheTtlSec = 60,
+        .jwksUri = "", .oidcIssuer = discServer.baseUrl(), .staticJwksJson = "",
+        .cacheTtlSec = 60,
         .refreshCooldownSec = 0, .httpTimeoutMs = 800, .tlsVerify = false});
     auto doc = discClient.discovery(derr);
     ASSERT_TRUE(doc.has_value());
@@ -475,7 +428,8 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
 
     // Full client with issuer discovery; first JWKS request works.
     framedag_auth::JwksClient client(framedag_auth::JwksClient::Options{
-        .oidcIssuer = base, .cacheTtlSec = 300, .refreshCooldownSec = 0,
+        .jwksUri = "", .oidcIssuer = base, .staticJwksJson = "",
+        .cacheTtlSec = 300, .refreshCooldownSec = 0,
         .httpTimeoutMs = 2000, .tlsVerify = false});
     auto clientDoc = client.discovery(derr);
     ASSERT_TRUE(clientDoc.has_value()) << derr;
@@ -509,17 +463,16 @@ TEST(FrameDAGAuthJwksClientTest, FileHttpDiscoveryCacheRotationAndErrors) {
 
     // Invalid JWKS response fails with a meaningful error.
     framedag_auth::JwksClient invalidClient(framedag_auth::JwksClient::Options{
-        .jwksUri = base + "/invalid-jwks", .httpTimeoutMs = 2000, .tlsVerify = false});
+        .jwksUri = base + "/invalid-jwks", .oidcIssuer = "", .staticJwksJson = "",
+        .httpTimeoutMs = 2000, .tlsVerify = false});
     EXPECT_FALSE(invalidClient.refresh(true, derr));
     EXPECT_NE(derr.find("invalid JWKS"), std::string::npos);
 
     // verifyJwt returns false with deterministic error when JWKS unavailable.
     framedag_auth::JwksClient missingClient(framedag_auth::JwksClient::Options{
-        .jwksUri = base + "/missing", .httpTimeoutMs = 2000, .tlsVerify = false});
+        .jwksUri = base + "/missing", .oidcIssuer = "", .staticJwksJson = "",
+        .httpTimeoutMs = 2000, .tlsVerify = false});
     EXPECT_FALSE(missingClient.verifyJwt(token1, vopts, out, derr));
-
-    std::error_code ec;
-    std::filesystem::remove_all(tmpDir, ec);
 }
 
 TEST(FrameDAGAuthJwtEdgeTest, RsaAndEcJwksRoundTrip) {
@@ -557,17 +510,17 @@ TEST(FrameDAGAuthJwtEdgeTest, RsaAndEcJwksRoundTrip) {
         std::vector<uint8_t> raw;
         if (der.empty()) return raw;
         const unsigned char* p = der.data();
-        ECDSA_SIG* es = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size()));
+        std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)> es(
+            d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size())), &ECDSA_SIG_free);
         if (!es) return raw;
         const BIGNUM* r = nullptr;
         const BIGNUM* s = nullptr;
-        ECDSA_SIG_get0(es, &r, &s);
+        ECDSA_SIG_get0(es.get(), &r, &s);
         raw.assign(64, 0);
         if (!r || !s || BN_bn2binpad(r, raw.data(), 32) != 32 ||
             BN_bn2binpad(s, raw.data() + 32, 32) != 32) {
             raw.clear();
         }
-        ECDSA_SIG_free(es);
         return raw;
     };
 
@@ -628,13 +581,13 @@ TEST(FrameDAGAuthJwtEdgeTest, RsaAndEcJwksRoundTrip) {
     EXPECT_TRUE(framedag_auth::verifyJwtWithJwk(ecToken, *ecJwk, opts, out, err)) << err;
 
     // Tampered signatures fail in RSA/EC verification paths.
-    std::string badRsa = rsaToken;
-    badRsa[badRsa.size() - 6] = badRsa[badRsa.size() - 6] == 'A' ? 'B' : 'A';
+    const std::string badRsa = tamperJwtSignature(rsaToken);
+    EXPECT_NE(badRsa, rsaToken);
     EXPECT_FALSE(framedag_auth::verifyJwtWithJwk(badRsa, *rsaJwk, opts, out, err));
     EXPECT_NE(err.find("signature"), std::string::npos);
 
-    std::string badEc = ecToken;
-    badEc[badEc.size() - 6] = badEc[badEc.size() - 6] == 'A' ? 'B' : 'A';
+    const std::string badEc = tamperJwtSignature(ecToken);
+    EXPECT_NE(badEc, ecToken);
     EXPECT_FALSE(framedag_auth::verifyJwtWithJwk(badEc, *ecJwk, opts, out, err));
 
     // Invalid JWK parameter objects hit parser error branches.
@@ -684,7 +637,7 @@ TEST(EventEnvelopeTest, NormalizesLegacyAndCanonicalInferenceEvents) {
         {"tags", {"segmentation", "sam"}},
         {"source", {{"runtime", "onnxruntime"}, {"backend", "CPUExecutionProvider"},
                     {"operatorType", "sam_segment_py"}}},
-        {"artifacts", {{{"kind", "mask"}, {"path", "/tmp/mask.png"}, {"mimeType", "image/png"}}}},
+        {"artifacts", {{{"kind", "mask"}, {"path", "/virtual/mask.png"}, {"mimeType", "image/png"}}}},
         {"payload", {{"bbox", {1, 2, 3, 4}}, {"area", 12345}}},
     };
     auto cenv = framedag_core::normalizeEventJson(canonical, src, "inference");
@@ -696,7 +649,7 @@ TEST(EventEnvelopeTest, NormalizesLegacyAndCanonicalInferenceEvents) {
     EXPECT_EQ(cenv.source.operatorType, "sam_segment_py");
     ASSERT_EQ(cenv.artifacts.size(), 1u);
     EXPECT_EQ(cenv.artifacts[0].kind, "mask");
-    EXPECT_EQ(cenv.artifacts[0].path, "/tmp/mask.png");
+    EXPECT_EQ(cenv.artifacts[0].path, "/virtual/mask.png");
     EXPECT_EQ(cenv.tags.size(), 2u);
     EXPECT_TRUE(cenv.hasValue);
 

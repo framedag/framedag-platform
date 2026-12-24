@@ -4,6 +4,8 @@
 #ifndef FRAMEDAG_DEVICE_MDNS_LOCAL_SCANNER_H_
 #define FRAMEDAG_DEVICE_MDNS_LOCAL_SCANNER_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>

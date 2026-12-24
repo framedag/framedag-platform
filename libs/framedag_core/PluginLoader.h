@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -14,7 +15,13 @@
 
 namespace framedag_core {
 
+struct DlHandleDeleter {
+    void operator()(void* handle) const noexcept;
+};
+using DlHandle = std::unique_ptr<void, DlHandleDeleter>;
+
 struct LoadedOperator {
+    // Non-owning: descriptor memory is owned by the loaded plugin library.
     const FrameDAGOperatorDescriptorV1* descriptor = nullptr;
     std::string sourcePath;
 };
@@ -26,17 +33,19 @@ public:
 
     PluginLoader(const PluginLoader&) = delete;
     PluginLoader& operator=(const PluginLoader&) = delete;
+    PluginLoader(PluginLoader&&) noexcept = default;
+    PluginLoader& operator=(PluginLoader&&) noexcept = default;
 
-    bool loadPluginFile(const std::string& soPath, std::string& errorOut);
+    [[nodiscard]] bool loadPluginFile(const std::string& soPath, std::string& errorOut);
     int loadPluginsFromDir(const std::string& dirPath, std::vector<std::string>& errorsOut);
 
-    const FrameDAGOperatorDescriptorV1* findOperator(const std::string& typeId) const;
+    const FrameDAGOperatorDescriptorV1* findOperator(std::string_view typeId) const;
     std::vector<LoadedOperator> listOperators() const;
 
 private:
     mutable std::mutex m_mutex;
-    std::vector<void*> m_handles;
     std::unordered_map<std::string, LoadedOperator> m_operators;
+    std::vector<DlHandle> m_handles;
 };
 
 } // namespace framedag_core

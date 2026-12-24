@@ -11,6 +11,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -132,8 +133,11 @@ public:
 private:
     void fillOperators(google::protobuf::RepeatedPtrField<framedag::common::OperatorDescriptor>* out) const;
     void reportEventAsync(const framedag::common::FrameDAGEvent& ev);
-    void eventSenderLoop();
+    void eventSenderLoop(std::stop_token stop);
     void reportStreamStatusAsync(const StreamStatusUpdate& st);
+    void heartbeatLoop(std::stop_token st);
+    std::shared_ptr<framedag::worker::FrameDAGControlService::Stub> controlStub() const;
+    bool hasControlStub() const;
 
     WorkerConfig m_config;
     framedag_core::PluginLoader m_plugins;
@@ -142,16 +146,19 @@ private:
     uint16_t m_boundPort = 0;
 
     std::atomic<bool> m_running{true};
-    std::thread m_hbThread;
+    std::mutex m_hbMutex;
+    std::condition_variable m_hbCv;
+    std::jthread m_hbThread;
 
-    // Asynchronous event reporting queue keeps the DAG frame loop non-blocking.
+    // Asynchronous event/status reporting queues keep ingest/frame loops non-blocking.
     std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
     std::deque<framedag::common::FrameDAGEvent> m_eventQueue;
-    std::thread m_eventThread;
+    std::deque<framedag::common::StreamStatusEvent> m_statusQueue;
+    std::jthread m_eventThread;
 
-    std::mutex m_ctrlMutex;
-    std::unique_ptr<framedag::worker::FrameDAGControlService::Stub> m_ctrlStub;
+    mutable std::mutex m_ctrlMutex;
+    std::shared_ptr<framedag::worker::FrameDAGControlService::Stub> m_ctrlStub;
 
     std::mutex m_deployMutex;
     std::unordered_map<std::string, std::shared_ptr<DagExecutor>> m_deployments;

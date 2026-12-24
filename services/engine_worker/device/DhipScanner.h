@@ -4,6 +4,7 @@
 #ifndef FRAMEDAG_DEVICE_DHIP_SCANNER_H_
 #define FRAMEDAG_DEVICE_DHIP_SCANNER_H_
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>

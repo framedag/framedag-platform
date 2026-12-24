@@ -12,16 +12,16 @@
 
 namespace framedag_ort {
 
-bool normalizeBackend(const std::string& backend,
-                      std::string& canonicalOut,
-                      std::string& providerNameOut,
-                      std::string& errorOut);
+[[nodiscard]] bool normalizeBackend(const std::string& backend,
+                                    std::string& canonicalOut,
+                                    std::string& providerNameOut,
+                                    std::string& errorOut);
 
-std::string canonicalBackendFromConfig(const nlohmann::json& nodeConfig);
+[[nodiscard]] std::string canonicalBackendFromConfig(const nlohmann::json& nodeConfig);
 
-std::vector<std::string> availableProviders();
+[[nodiscard]] std::vector<std::string> availableProviders();
 
-bool configureSessionOptions(Ort::SessionOptions& opts,
+[[nodiscard]] bool configureSessionOptions(Ort::SessionOptions& opts,
                              const nlohmann::json& nodeConfig,
                              std::string& resolvedBackendOut,
                              std::string& warningOut,

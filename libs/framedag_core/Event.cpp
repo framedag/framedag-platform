@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <string_view>
 
 namespace framedag_core {
 
@@ -12,29 +16,35 @@ using json = nlohmann::json;
 
 namespace {
 
-std::string lower(std::string s)
+std::string lower(std::string_view input)
 {
+    std::string s(input);
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
-std::string objString(const json& j, const char* key, const std::string& fallback = "")
+std::string objString(const json& j, const char* key, std::string_view fallback = "")
 {
-    if (!j.is_object() || !j.contains(key)) return fallback;
+    if (!j.is_object() || !j.contains(key)) return std::string(fallback);
     const auto& v = j[key];
     if (v.is_string()) return v.get<std::string>();
-    return fallback;
+    return std::string(fallback);
 }
 
 std::string firstObjString(const json& j, std::initializer_list<const char*> keys,
-                           const std::string& fallback = "")
+                           std::string_view fallback = "")
 {
+    if (!j.is_object()) return std::string(fallback);
     for (const char* k : keys) {
-        const std::string v = objString(j, k);
-        if (!v.empty()) return v;
+        if (!j.contains(k)) continue;
+        const auto& v = j[k];
+        if (v.is_string()) {
+            const auto& sv = v.get_ref<const std::string&>();
+            if (!sv.empty()) return sv;
+        }
     }
-    return fallback;
+    return std::string(fallback);
 }
 
 double objNumber(const json& j, const char* key, double fallback = 0.0)
@@ -43,10 +53,11 @@ double objNumber(const json& j, const char* key, double fallback = 0.0)
     const auto& v = j[key];
     if (v.is_number()) return v.get<double>();
     if (v.is_string()) {
-        try {
-            return std::stod(v.get<std::string>());
-        } catch (...) {
-            return fallback;
+        const std::string& s = v.get_ref<const std::string&>();
+        double parsed = 0.0;
+        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
+        if (ec == std::errc{} && ptr == s.data() + s.size() && std::isfinite(parsed)) {
+            return parsed;
         }
     }
     return fallback;
@@ -57,14 +68,24 @@ int64_t objInt(const json& j, const char* key, int64_t fallback = 0)
     if (!j.is_object() || !j.contains(key)) return fallback;
     const auto& v = j[key];
     if (v.is_number_integer()) return v.get<int64_t>();
-    if (v.is_number_unsigned()) return static_cast<int64_t>(v.get<uint64_t>());
-    if (v.is_number_float()) return static_cast<int64_t>(v.get<double>());
-    if (v.is_string()) {
-        try {
-            return std::stoll(v.get<std::string>());
-        } catch (...) {
+    if (v.is_number_unsigned()) {
+        const auto u = v.get<uint64_t>();
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return fallback;
+        return static_cast<int64_t>(u);
+    }
+    if (v.is_number_float()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d) || d < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
+            d > static_cast<double>(std::numeric_limits<int64_t>::max())) {
             return fallback;
         }
+        return static_cast<int64_t>(d);
+    }
+    if (v.is_string()) {
+        const std::string& s = v.get_ref<const std::string&>();
+        int64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
+        if (ec == std::errc{} && ptr == s.data() + s.size()) return parsed;
     }
     return fallback;
 }
@@ -96,6 +117,28 @@ std::vector<std::string> objStringArray(const json& j, const char* key)
         if (!s.empty()) out.push_back(s);
     }
     return out;
+}
+
+int clampInt(int64_t v, int lo = std::numeric_limits<int>::min(),
+             int hi = std::numeric_limits<int>::max())
+{
+    return static_cast<int>(std::clamp<int64_t>(v, lo, hi));
+}
+
+uint64_t clampU64(int64_t v)
+{
+    return v <= 0 ? 0 : static_cast<uint64_t>(v);
+}
+
+void mergeSourceFallback(EventSource& source, const EventSource& fallback)
+{
+    if (source.runtime.empty()) source.runtime = fallback.runtime;
+    if (source.backend.empty()) source.backend = fallback.backend;
+    if (source.precision.empty()) source.precision = fallback.precision;
+    if (source.operatorType.empty()) source.operatorType = fallback.operatorType;
+    if (source.nodeId.empty()) source.nodeId = fallback.nodeId;
+    if (source.modelId.empty()) source.modelId = fallback.modelId;
+    if (source.plugin.empty()) source.plugin = fallback.plugin;
 }
 
 } // namespace
@@ -213,7 +256,7 @@ EventEnvelope EventEnvelope::fromJson(const json& j)
     e.label = objString(j, "label");
     e.subject = objString(j, "subject");
     e.confidence = objNumber(j, "confidence", 0.0);
-    e.objectCount = static_cast<int>(objInt(j, "objectCount", objInt(j, "object_count", 0)));
+    e.objectCount = clampInt(objInt(j, "objectCount", objInt(j, "object_count", 0)), 0, std::numeric_limits<int>::max());
     if (j.contains("value") && j["value"].is_number()) {
         e.hasValue = true;
         e.value = j["value"].get<double>();
@@ -224,7 +267,7 @@ EventEnvelope EventEnvelope::fromJson(const json& j)
     e.pipelineId = firstObjString(j, {"pipelineId", "pipeline_id"});
     e.pipelineVersion = firstObjString(j, {"pipelineVersion", "pipeline_version"});
     e.workerId = firstObjString(j, {"workerId", "worker_id"});
-    e.frameId = static_cast<uint64_t>(objInt(j, "frameId", objInt(j, "frame_id", 0)));
+    e.frameId = clampU64(objInt(j, "frameId", objInt(j, "frame_id", 0)));
     e.streamId = firstObjString(j, {"streamId", "stream_id"});
     e.nodeId = firstObjString(j, {"nodeId", "node_id"});
     e.traceId = firstObjString(j, {"traceId", "trace_id"});
@@ -232,18 +275,12 @@ EventEnvelope EventEnvelope::fromJson(const json& j)
     e.durationUs = objInt(j, "durationUs", objInt(j, "duration_us", 0));
     e.notify = objBool(j, "notify", true);
     e.isHardExample = objBool(j, "isHardExample", objBool(j, "is_hard_example", false));
-    e.imageWidth = static_cast<int>(objInt(j, "imageWidth", objInt(j, "image_width", 0)));
-    e.imageHeight = static_cast<int>(objInt(j, "imageHeight", objInt(j, "image_height", 0)));
+    e.imageWidth = clampInt(objInt(j, "imageWidth", objInt(j, "image_width", 0)), 0, std::numeric_limits<int>::max());
+    e.imageHeight = clampInt(objInt(j, "imageHeight", objInt(j, "image_height", 0)), 0, std::numeric_limits<int>::max());
     e.source = EventSource::fromJson(j);
     if (j.contains("source") && j["source"].is_object()) {
         EventSource nested = EventSource::fromJson(j["source"]);
-        if (nested.runtime.empty()) nested.runtime = e.source.runtime;
-        if (nested.backend.empty()) nested.backend = e.source.backend;
-        if (nested.precision.empty()) nested.precision = e.source.precision;
-        if (nested.operatorType.empty()) nested.operatorType = e.source.operatorType;
-        if (nested.nodeId.empty()) nested.nodeId = e.source.nodeId;
-        if (nested.modelId.empty()) nested.modelId = e.source.modelId;
-        if (nested.plugin.empty()) nested.plugin = e.source.plugin;
+        mergeSourceFallback(nested, e.source);
         e.source = std::move(nested);
     }
     if (e.nodeId.empty()) e.nodeId = e.source.nodeId;
@@ -274,17 +311,17 @@ EventEnvelope EventEnvelope::fromJson(const json& j)
     return e;
 }
 
-std::string normalizeEventSeverity(const std::string& raw, const std::string& fallback)
+std::string normalizeEventSeverity(std::string_view raw, std::string_view fallback)
 {
     const std::string s = lower(raw);
     if (s == "info" || s == "warning" || s == "critical") return s;
     if (s == "warn" || s == "medium" || s == "major") return "warning";
     if (s == "error" || s == "fatal" || s == "high" || s == "emergency") return "critical";
     if (s == "debug" || s == "notice" || s == "low" || s == "ok") return "info";
-    return fallback.empty() ? "info" : fallback;
+    return fallback.empty() ? std::string("info") : std::string(fallback);
 }
 
-int severityRank(const std::string& severity)
+int severityRank(std::string_view severity)
 {
     const std::string s = normalizeEventSeverity(severity);
     if (s == "critical") return 3;
@@ -292,7 +329,7 @@ int severityRank(const std::string& severity)
     return 1;
 }
 
-std::string inferEventCategory(const std::string& eventType, const std::string& fallback)
+std::string inferEventCategory(std::string_view eventType, std::string_view fallback)
 {
     const std::string s = lower(eventType);
     if (s.rfind("inference.", 0) == 0 || s.rfind("infer.", 0) == 0) return "inference";
@@ -303,10 +340,10 @@ std::string inferEventCategory(const std::string& eventType, const std::string& 
     if (s.rfind("quality.", 0) == 0) return "quality";
     if (s.rfind("rule.", 0) == 0) return "rule";
     if (s.rfind("system.", 0) == 0) return "system";
-    return fallback.empty() ? "custom" : fallback;
+    return fallback.empty() ? std::string("custom") : std::string(fallback);
 }
 
-std::string canonicalEventTypeFromKind(const std::string& kind, const std::string& fallbackCategory)
+std::string canonicalEventTypeFromKind(std::string_view kind, std::string_view fallbackCategory)
 {
     const std::string k = lower(kind);
     if (k.find('.') != std::string::npos) return k;
@@ -329,12 +366,12 @@ std::string canonicalEventTypeFromKind(const std::string& kind, const std::strin
 
 EventEnvelope normalizeEventJson(const json& eventJson,
                                  const EventSource& sourceFallback,
-                                 const std::string& defaultCategory)
+                                 std::string_view defaultCategory)
 {
     EventEnvelope e;
     if (!eventJson.is_object()) {
         e.eventType = "custom";
-        e.category = defaultCategory.empty() ? "custom" : defaultCategory;
+        e.category = defaultCategory.empty() ? "custom" : std::string(defaultCategory);
         e.kind = "custom";
         e.severity = "info";
         e.source = sourceFallback;
@@ -349,13 +386,7 @@ EventEnvelope normalizeEventJson(const json& eventJson,
         if (defaultCategory.empty()) e.category = inferEventCategory(e.eventType, e.category);
     }
     // Merge source fallbacks (node/operator/runtime) into explicit event source.
-    if (e.source.runtime.empty()) e.source.runtime = sourceFallback.runtime;
-    if (e.source.backend.empty()) e.source.backend = sourceFallback.backend;
-    if (e.source.precision.empty()) e.source.precision = sourceFallback.precision;
-    if (e.source.operatorType.empty()) e.source.operatorType = sourceFallback.operatorType;
-    if (e.source.nodeId.empty()) e.source.nodeId = sourceFallback.nodeId;
-    if (e.source.modelId.empty()) e.source.modelId = sourceFallback.modelId;
-    if (e.source.plugin.empty()) e.source.plugin = sourceFallback.plugin;
+    mergeSourceFallback(e.source, sourceFallback);
     if (e.nodeId.empty()) e.nodeId = e.source.nodeId;
     if (e.subject.empty()) e.subject = e.label;
     if (e.groupKey.empty()) {
@@ -370,14 +401,14 @@ EventEnvelope normalizeEventJson(const json& eventJson,
     return e;
 }
 
-json makeEventJson(const std::string& eventType,
-                   const std::string& label,
+json makeEventJson(std::string_view eventType,
+                   std::string_view label,
                    double confidence,
                    const EventSource& source,
                    json payload,
-                   const std::string& severity,
+                   std::string_view severity,
                    int objectCount,
-                   const std::string& subject)
+                   std::string_view subject)
 {
     EventEnvelope e;
     e.eventType = eventType;
@@ -385,14 +416,14 @@ json makeEventJson(const std::string& eventType,
     e.kind = eventType;
     e.severity = normalizeEventSeverity(severity);
     e.label = label;
-    e.subject = subject.empty() ? label : subject;
+    e.subject = subject.empty() ? std::string(label) : std::string(subject);
     e.confidence = confidence;
     e.objectCount = objectCount;
     e.source = source;
     e.nodeId = source.nodeId;
     e.payload = std::move(payload);
-    e.groupKey = (source.nodeId.empty() ? source.operatorType : source.nodeId) + ":" + eventType +
-                 ":" + e.subject;
+    e.groupKey = (source.nodeId.empty() ? source.operatorType : source.nodeId) + ":" +
+                 std::string(eventType) + ":" + e.subject;
     return e.toJson();
 }
 

@@ -11,6 +11,7 @@
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
@@ -164,7 +165,14 @@ HttpJsonResult performHttpRequest(const std::string& url,
                 sslCtx.set_verify_mode(ssl::verify_none);
             }
             beast::ssl_stream<beast::tcp_stream> stream(ioc, sslCtx);
-            SSL_set_tlsext_host_name(stream.native_handle(), parsed->host.c_str());
+            if (SSL_set_tlsext_host_name(stream.native_handle(), parsed->host.c_str()) != 1) {
+                result.error = "failed to set TLS SNI hostname";
+                return result;
+            }
+            if (tlsVerify) {
+                stream.set_verify_callback(
+                    ssl::host_name_verification(parsed->host));
+            }
             beast::get_lowest_layer(stream).expires_after(timeout);
             beast::get_lowest_layer(stream).connect(endpoints);
             stream.handshake(ssl::stream_base::client);
@@ -191,9 +199,16 @@ HttpJsonResult performHttpRequest(const std::string& url,
         result.body = std::move(parsedJson);
         result.ok = (result.statusCode >= 200 && result.statusCode < 300);
         if (!result.ok) {
-            result.error = result.body.value("error_description",
-                                             result.body.value("error",
-                                                               "HTTP " + std::to_string(result.statusCode)));
+            std::string err = "HTTP " + std::to_string(result.statusCode);
+            if (result.body.is_object()) {
+                if (result.body.contains("error_description") &&
+                    result.body["error_description"].is_string()) {
+                    err = result.body["error_description"].get<std::string>();
+                } else if (result.body.contains("error") && result.body["error"].is_string()) {
+                    err = result.body["error"].get<std::string>();
+                }
+            }
+            result.error = std::move(err);
         }
         return result;
     } catch (const std::exception& ex) {
@@ -247,12 +262,16 @@ std::optional<OidcDiscoveryDoc> fetchOidcDiscovery(const std::string& issuer,
         if (errorOut) *errorOut = res.error.empty() ? "OIDC discovery failed" : res.error;
         return std::nullopt;
     }
+    auto getString = [&](const char* key, const std::string& fallback = "") {
+        if (!res.body.contains(key) || !res.body[key].is_string()) return fallback;
+        return res.body[key].get<std::string>();
+    };
     OidcDiscoveryDoc doc;
-    doc.issuer = res.body.value("issuer", issuer);
-    doc.jwksUri = res.body.value("jwks_uri", "");
-    doc.authorizationEndpoint = res.body.value("authorization_endpoint", "");
-    doc.tokenEndpoint = res.body.value("token_endpoint", "");
-    doc.userinfoEndpoint = res.body.value("userinfo_endpoint", "");
+    doc.issuer = getString("issuer", issuer);
+    doc.jwksUri = getString("jwks_uri");
+    doc.authorizationEndpoint = getString("authorization_endpoint");
+    doc.tokenEndpoint = getString("token_endpoint");
+    doc.userinfoEndpoint = getString("userinfo_endpoint");
     if (doc.jwksUri.empty()) {
         if (errorOut) *errorOut = "OIDC discovery missing jwks_uri";
         return std::nullopt;
@@ -275,50 +294,61 @@ JwksClient::JwksClient(Options opts)
 
 std::optional<OidcDiscoveryDoc> JwksClient::discovery(std::string& errorOut)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_discovery) {
-        return m_discovery;
+    std::string issuer;
+    int timeoutMs = 0;
+    bool tlsVerify = true;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_discovery) return m_discovery;
+        issuer = m_opts.oidcIssuer;
+        timeoutMs = m_opts.httpTimeoutMs;
+        tlsVerify = m_opts.tlsVerify;
     }
-    if (m_opts.oidcIssuer.empty()) {
+    if (issuer.empty()) {
         errorOut = "OIDC issuer not configured";
         return std::nullopt;
     }
-    auto doc = fetchOidcDiscovery(m_opts.oidcIssuer, m_opts.httpTimeoutMs, m_opts.tlsVerify, &errorOut);
+    auto doc = fetchOidcDiscovery(issuer, timeoutMs, tlsVerify, &errorOut);
     if (doc) {
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_discovery = *doc;
-        if (m_opts.jwksUri.empty()) {
-            m_opts.jwksUri = doc->jwksUri;
-        }
+        if (m_opts.jwksUri.empty()) m_opts.jwksUri = doc->jwksUri;
     }
     return doc;
 }
 
 bool JwksClient::refresh(bool force, std::string& errorOut)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_opts.staticJwksJson.empty() && m_cachedJwks) {
-        return true;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (m_hasFetched) {
-        const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - m_lastFetch).count();
-        if (!force && age < m_opts.cacheTtlSec) {
-            return m_cachedJwks.has_value();
+    std::string jwksUri;
+    std::string oidcIssuer;
+    int timeoutMs = 0;
+    bool tlsVerify = true;
+    std::optional<OidcDiscoveryDoc> discovery;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_opts.staticJwksJson.empty() && m_cachedJwks) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (m_hasFetched) {
+            const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - m_lastFetch).count();
+            if (!force && age < m_opts.cacheTtlSec) return m_cachedJwks.has_value();
+            if (force && age < m_opts.refreshCooldownSec && m_cachedJwks.has_value()) return true;
         }
-        if (force && age < m_opts.refreshCooldownSec && m_cachedJwks.has_value()) {
-            return true;
-        }
+        jwksUri = m_opts.jwksUri;
+        oidcIssuer = m_opts.oidcIssuer;
+        timeoutMs = m_opts.httpTimeoutMs;
+        tlsVerify = m_opts.tlsVerify;
+        discovery = m_discovery;
     }
 
-    std::string uri = m_opts.jwksUri;
-    if (uri.empty() && !m_opts.oidcIssuer.empty()) {
-        auto doc = fetchOidcDiscovery(
-            m_opts.oidcIssuer, m_opts.httpTimeoutMs, m_opts.tlsVerify, &errorOut);
-        if (!doc) {
-            return false;
+    std::string uri = jwksUri;
+    if (uri.empty() && !oidcIssuer.empty()) {
+        auto doc = fetchOidcDiscovery(oidcIssuer, timeoutMs, tlsVerify, &errorOut);
+        if (!doc) return false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_discovery = *doc;
+            m_opts.jwksUri = doc->jwksUri;
         }
-        m_discovery = *doc;
-        m_opts.jwksUri = doc->jwksUri;
         uri = doc->jwksUri;
     }
     if (uri.empty()) {
@@ -326,14 +356,17 @@ bool JwksClient::refresh(bool force, std::string& errorOut)
         return false;
     }
 
-    auto res = httpGetJson(uri, m_opts.httpTimeoutMs, m_opts.tlsVerify);
+    auto res = httpGetJson(uri, timeoutMs, tlsVerify);
     if (!res.ok || !res.body.is_object() || !res.body.contains("keys") || !res.body["keys"].is_array()) {
         errorOut = res.error.empty() ? "invalid JWKS response" : res.error;
         return false;
     }
-    m_cachedJwks = std::move(res.body);
-    m_lastFetch = now;
-    m_hasFetched = true;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cachedJwks = std::move(res.body);
+        m_lastFetch = std::chrono::steady_clock::now();
+        m_hasFetched = true;
+    }
     return true;
 }
 
@@ -342,15 +375,11 @@ std::optional<nlohmann::json> JwksClient::getJwks(std::string& errorOut)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_cachedJwks) {
-            if (!m_opts.staticJwksJson.empty()) {
-                return m_cachedJwks;
-            }
+            if (!m_opts.staticJwksJson.empty()) return m_cachedJwks;
             const auto age = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::steady_clock::now() - m_lastFetch)
                                  .count();
-            if (age < m_opts.cacheTtlSec) {
-                return m_cachedJwks;
-            }
+            if (age < m_opts.cacheTtlSec) return m_cachedJwks;
         }
     }
     if (!refresh(false, errorOut)) {

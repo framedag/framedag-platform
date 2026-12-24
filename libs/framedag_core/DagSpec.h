@@ -4,7 +4,9 @@
 #ifndef FRAMEDAG_CORE_DAG_SPEC_H_
 #define FRAMEDAG_CORE_DAG_SPEC_H_
 
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -39,13 +41,14 @@ struct DagSpec {
     // Populated by validateAndSort():
     std::vector<std::string> topoOrder;
     std::unordered_map<std::string, std::vector<std::string>> predecessors;
+    std::unordered_map<std::string, std::size_t> nodeIndex;
 
-    static bool parseAndValidate(const std::string& jsonStr,
-                                 DagSpec& outSpec,
-                                 std::string& errorOut);
-    static bool parseAndValidate(const nlohmann::json& j,
-                                 DagSpec& outSpec,
-                                 std::string& errorOut);
+    [[nodiscard]] static bool parseAndValidate(std::string_view jsonStr,
+                                               DagSpec& outSpec,
+                                               std::string& errorOut);
+    [[nodiscard]] static bool parseAndValidate(const nlohmann::json& j,
+                                               DagSpec& outSpec,
+                                               std::string& errorOut);
 
     const DagNodeSpec* findNode(const std::string& nodeId) const;
 };

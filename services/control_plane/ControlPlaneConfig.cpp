@@ -3,51 +3,84 @@
 
 #include "ControlPlaneConfig.h"
 
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
+#include <string_view>
 
 namespace framedag_cp {
 
 namespace {
-const char* getEnv(const char* name) {
-    const char* v = std::getenv(name);
-    return (v && *v) ? v : nullptr;
+
+enum CliOverride : uint32_t {
+    kCliHttpHost = 1u << 0,
+    kCliHttpPort = 1u << 1,
+    kCliGrpcHost = 1u << 2,
+    kCliGrpcPort = 1u << 3,
+    kCliDataDir = 1u << 4,
+    kCliDbPath = 1u << 5,
+    kCliJwtKeyPath = 1u << 6,
+    kCliAdminUser = 1u << 7,
+    kCliAdminPassword = 1u << 8,
+    kCliOidcIssuer = 1u << 9,
+    kCliOidcAudience = 1u << 10,
+    kCliOidcClientId = 1u << 11,
+    kCliOidcClientSecret = 1u << 12,
+    kCliOidcJwksUri = 1u << 13,
+    kCliStaticJwks = 1u << 14,
+    kCliCredentialKeyPath = 1u << 15,
+    kCliGbPassword = 1u << 16,
+    kCliGbSipId = 1u << 17,
+};
+
+std::optional<std::string_view> getEnv(std::string_view name) {
+    const std::string key(name);
+    const char* v = std::getenv(key.c_str());
+    if (!v || !*v) return std::nullopt;
+    return std::string_view(v);
 }
+
+// Parses a full TCP/UDP port in [0, 65535] with std::from_chars.
+std::optional<uint16_t> parsePort(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    uint32_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value > 65535u) {
+        return std::nullopt;
+    }
+    return static_cast<uint16_t>(value);
+}
+
+std::string derivePath(std::string_view dataDir, std::string_view fileName) {
+    return (std::filesystem::path(dataDir) / fileName).string();
+}
+
 } // namespace
 
 void ControlPlaneConfig::finalizeDefaults() {
-    if (const char* envData = getEnv("FRAMEDAG_DATA_DIR")) {
-        dataDir = envData;
-    }
-    if (const char* envPwd = getEnv("FRAMEDAG_ADMIN_PASSWORD")) {
-        adminPassword = envPwd;
-    }
-    if (const char* envUser = getEnv("FRAMEDAG_ADMIN_USER")) {
-        adminUser = envUser;
-    }
-    if (const char* envIssuer = getEnv("FRAMEDAG_OIDC_ISSUER")) {
-        oidcIssuer = envIssuer;
-    }
-    if (const char* envClientId = getEnv("FRAMEDAG_OIDC_CLIENT_ID")) {
-        oidcClientId = envClientId;
-    }
-    if (const char* envClientSecret = getEnv("FRAMEDAG_OIDC_CLIENT_SECRET")) {
-        oidcClientSecret = envClientSecret;
-    }
+    auto applyEnv = [this](uint32_t flag, std::string_view name, std::string& target) {
+        if ((m_cliOverrides & flag) != 0) return;
+        if (auto env = getEnv(name)) target.assign(*env);
+    };
+
+    applyEnv(kCliDataDir, "FRAMEDAG_DATA_DIR", dataDir);
+    applyEnv(kCliAdminPassword, "FRAMEDAG_ADMIN_PASSWORD", adminPassword);
+    applyEnv(kCliAdminUser, "FRAMEDAG_ADMIN_USER", adminUser);
+    applyEnv(kCliOidcIssuer, "FRAMEDAG_OIDC_ISSUER", oidcIssuer);
+    applyEnv(kCliOidcClientId, "FRAMEDAG_OIDC_CLIENT_ID", oidcClientId);
+    applyEnv(kCliOidcClientSecret, "FRAMEDAG_OIDC_CLIENT_SECRET", oidcClientSecret);
+    applyEnv(kCliGbPassword, "FRAMEDAG_GB28181_PASSWORD", gb28181Password);
+    applyEnv(kCliGbSipId, "FRAMEDAG_GB28181_SIP_ID", gb28181SipId);
+
     if (dbPath.empty()) {
-        dbPath = (std::filesystem::path(dataDir) / "framedag.db").string();
+        dbPath = derivePath(dataDir, "framedag.db");
     }
     if (jwtKeyPath.empty()) {
-        jwtKeyPath = (std::filesystem::path(dataDir) / "jwt_ed25519.pem").string();
+        jwtKeyPath = derivePath(dataDir, "jwt_ed25519.pem");
     }
     if (credentialKeyPath.empty()) {
-        credentialKeyPath = (std::filesystem::path(dataDir) / "device_master.key").string();
-    }
-    if (const char* envGbPwd = getEnv("FRAMEDAG_GB28181_PASSWORD")) {
-        gb28181Password = envGbPwd;
-    }
-    if (const char* envGbId = getEnv("FRAMEDAG_GB28181_SIP_ID")) {
-        gb28181SipId = envGbId;
+        credentialKeyPath = derivePath(dataDir, "device_master.key");
     }
     if (oidcAudience.empty()) {
         oidcAudience = oidcClientId;
@@ -56,108 +89,136 @@ void ControlPlaneConfig::finalizeDefaults() {
 
 bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut) {
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        auto needVal = [&](const std::string& flag) -> const char* {
-            if (i + 1 >= argc) {
-                errorOut = "Missing value for " + flag;
-                return nullptr;
+        const std::string_view arg = argv[i] ? std::string_view(argv[i]) : std::string_view{};
+        auto needVal = [&](std::string_view flag) -> std::optional<std::string_view> {
+            if (i + 1 >= argc || !argv[i + 1]) {
+                errorOut = "Missing value for " + std::string(flag);
+                return std::nullopt;
             }
-            return argv[++i];
+            return std::string_view(argv[++i]);
+        };
+        auto parsePortFlag = [&](uint32_t flag, uint16_t& target) -> bool {
+            const auto v = needVal(arg);
+            if (!v) return false;
+            const auto port = parsePort(*v);
+            if (!port) {
+                errorOut = "Invalid port for " + std::string(arg) + ": " + std::string(*v) +
+                           " (expected 0-65535)";
+                return false;
+            }
+            target = *port;
+            m_cliOverrides |= flag;
+            return true;
         };
 
         if (arg == "--host") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            httpHost = v;
+            httpHost.assign(*v);
+            m_cliOverrides |= kCliHttpHost;
         } else if (arg == "--port") {
-            const char* v = needVal(arg);
-            if (!v) return false;
-            httpPort = static_cast<uint16_t>(std::stoi(v));
+            if (!parsePortFlag(kCliHttpPort, httpPort)) return false;
         } else if (arg == "--grpc-host") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            grpcHost = v;
+            grpcHost.assign(*v);
+            m_cliOverrides |= kCliGrpcHost;
         } else if (arg == "--grpc-port") {
-            const char* v = needVal(arg);
-            if (!v) return false;
-            grpcPort = static_cast<uint16_t>(std::stoi(v));
+            if (!parsePortFlag(kCliGrpcPort, grpcPort)) return false;
         } else if (arg == "--data-dir") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            dataDir = v;
+            dataDir.assign(*v);
+            m_cliOverrides |= kCliDataDir;
+            // Re-derive generated paths from the CLI data directory unless
+            // explicitly provided via --db/--jwt-key/--credential-key.
+            if ((m_cliOverrides & kCliDbPath) == 0) dbPath.clear();
+            if ((m_cliOverrides & kCliJwtKeyPath) == 0) jwtKeyPath.clear();
+            if ((m_cliOverrides & kCliCredentialKeyPath) == 0) credentialKeyPath.clear();
         } else if (arg == "--db") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            dbPath = v;
+            dbPath.assign(*v);
+            m_cliOverrides |= kCliDbPath;
         } else if (arg == "--jwt-key") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            jwtKeyPath = v;
+            jwtKeyPath.assign(*v);
+            m_cliOverrides |= kCliJwtKeyPath;
         } else if (arg == "--admin-user") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            adminUser = v;
+            adminUser.assign(*v);
+            m_cliOverrides |= kCliAdminUser;
         } else if (arg == "--admin-password") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            adminPassword = v;
+            adminPassword.assign(*v);
+            m_cliOverrides |= kCliAdminPassword;
         } else if (arg == "--oidc-issuer") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            oidcIssuer = v;
+            oidcIssuer.assign(*v);
+            m_cliOverrides |= kCliOidcIssuer;
         } else if (arg == "--oidc-audience") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            oidcAudience = v;
+            oidcAudience.assign(*v);
+            m_cliOverrides |= kCliOidcAudience;
         } else if (arg == "--oidc-client-id") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            oidcClientId = v;
+            oidcClientId.assign(*v);
+            m_cliOverrides |= kCliOidcClientId;
         } else if (arg == "--oidc-client-secret") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            oidcClientSecret = v;
+            oidcClientSecret.assign(*v);
+            m_cliOverrides |= kCliOidcClientSecret;
         } else if (arg == "--oidc-jwks-uri") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            oidcJwksUri = v;
+            oidcJwksUri.assign(*v);
+            m_cliOverrides |= kCliOidcJwksUri;
         } else if (arg == "--static-jwks") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            staticJwksJson = v;
+            staticJwksJson.assign(*v);
+            m_cliOverrides |= kCliStaticJwks;
         } else if (arg == "--cookie-secure") {
             cookieSecure = true;
         } else if (arg == "--credential-key") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            credentialKeyPath = v;
+            credentialKeyPath.assign(*v);
+            m_cliOverrides |= kCliCredentialKeyPath;
         } else if (arg == "--gb28181-disable") {
             gb28181Enabled = false;
         } else if (arg == "--gb28181-host") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            gb28181Host = v;
+            gb28181Host.assign(*v);
         } else if (arg == "--gb28181-port") {
-            const char* v = needVal(arg);
-            if (!v) return false;
-            gb28181Port = static_cast<uint16_t>(std::stoi(v));
+            if (!parsePortFlag(0, gb28181Port)) return false;
             gb28181ExplicitPort = true;
         } else if (arg == "--gb28181-sip-id") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            gb28181SipId = v;
+            gb28181SipId.assign(*v);
+            m_cliOverrides |= kCliGbSipId;
         } else if (arg == "--gb28181-realm") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            gb28181Realm = v;
+            gb28181Realm.assign(*v);
         } else if (arg == "--gb28181-password") {
-            const char* v = needVal(arg);
+            const auto v = needVal(arg);
             if (!v) return false;
-            gb28181Password = v;
+            gb28181Password.assign(*v);
+            m_cliOverrides |= kCliGbPassword;
         } else if (arg == "--gb28181-auto-adopt") {
             gb28181AutoAdopt = true;
         } else {
-            errorOut = "Unknown argument: " + arg;
+            errorOut = "Unknown argument: " + std::string(arg);
             return false;
         }
     }

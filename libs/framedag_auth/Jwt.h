@@ -20,12 +20,14 @@ struct Ed25519KeyPair {
     std::string publicPem;
     std::string publicRaw32;
 
-    nlohmann::json toPublicJwk() const;
+    [[nodiscard]] nlohmann::json toPublicJwk() const;
 
-    static Ed25519KeyPair generate(const std::string& kid = "");
-    static std::optional<Ed25519KeyPair> fromPrivatePem(const std::string& pem,
-                                                        const std::string& kid = "");
-    static Ed25519KeyPair loadOrGenerate(const std::string& path);
+    [[nodiscard]] static Ed25519KeyPair generate(const std::string& kid = "");
+    [[nodiscard]] static std::optional<Ed25519KeyPair> fromPrivatePem(
+        const std::string& pem, const std::string& kid = "");
+    // Loads an existing key file or atomically writes a new 0600 key file.
+    // Throws on unreadable/invalid existing key or write failure (never overwrites).
+    [[nodiscard]] static Ed25519KeyPair loadOrGenerate(const std::string& path);
 };
 
 struct DecodedJwt {
@@ -41,7 +43,8 @@ struct JwtVerifyOptions {
     std::string expectedType;
     int64_t clockSkewSec = 30;
     bool requireExp = true;
-    int64_t nowEpochSec = 0; // 0 = current wall clock
+    // 0 means current wall clock (kept for API compatibility; tests inject epochs).
+    int64_t nowEpochSec = 0;
 };
 
 std::string signJwtEd25519(const nlohmann::json& payload, const Ed25519KeyPair& keyPair);
@@ -49,7 +52,7 @@ std::string signJwtHs256(const nlohmann::json& payload,
                          std::string_view secret,
                          const std::string& kid = "");
 
-std::optional<DecodedJwt> decodeJwtUnverified(std::string_view token);
+[[nodiscard]] std::optional<DecodedJwt> decodeJwtUnverified(std::string_view token);
 
 bool validateJwtClaims(const nlohmann::json& payload,
                        const JwtVerifyOptions& opts,
@@ -74,7 +77,7 @@ bool verifyJwtHs256(std::string_view token,
                     std::string& errorOut);
 
 // Helper for tests to extract RSA/EC JWK from generated PEM/EVP keys.
-std::optional<nlohmann::json> publicJwkFromPem(const std::string& pem,
+[[nodiscard]] std::optional<nlohmann::json> publicJwkFromPem(const std::string& pem,
                                                const std::string& kid = "",
                                                const std::string& alg = "");
 

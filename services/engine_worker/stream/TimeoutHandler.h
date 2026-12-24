@@ -6,6 +6,7 @@
 #ifndef FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_
 #define FRAMEDAG_STREAM_TIMEOUT_HANDLER_H_
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -16,12 +17,20 @@ class TimeoutHandler {
 public:
     TimeoutHandler() = default;
 
-    void reset(int timeoutMs) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               deadline.time_since_epoch())
-                               .count();
+    void reset(std::chrono::milliseconds timeout) {
+        // A reset starts a new operation: any previous stop request must not
+        // immediately interrupt the new blocking call.
+        m_stopped.store(false, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::max(timeout, std::chrono::milliseconds::zero());
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            deadline.time_since_epoch())
+                            .count();
         m_deadlineNs.store(ns, std::memory_order_release);
+    }
+
+    void reset(int timeoutMs) {
+        reset(std::chrono::milliseconds(timeoutMs));
     }
 
     void stop() {
@@ -38,12 +47,12 @@ public:
         if (self->m_stopped.load(std::memory_order_acquire)) {
             return 1;
         }
-        const int64_t deadline = self->m_deadlineNs.load(std::memory_order_acquire);
-        if (deadline <= 0) return 0;
-        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch())
-                                .count();
-        return now > deadline ? 1 : 0;
+        const int64_t deadlineNs = self->m_deadlineNs.load(std::memory_order_acquire);
+        if (deadlineNs <= 0) return 0;
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        return nowNs > deadlineNs ? 1 : 0;
     }
 
 private:

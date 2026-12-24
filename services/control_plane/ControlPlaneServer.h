@@ -10,13 +10,16 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/http.hpp>
 #include <grpcpp/grpcpp.h>
 #include <nlohmann/json.hpp>
 
@@ -29,6 +32,8 @@
 #include "framedag_worker.grpc.pb.h"
 
 namespace framedag_cp {
+
+using QueryMap = std::unordered_map<std::string, std::string>;
 
 struct AuthPrincipal {
     bool authenticated = false;
@@ -79,8 +84,8 @@ private:
         ControlPlaneServer* m_owner;
     };
 
-    void acceptLoop();
-    void policyLoop();
+    void acceptLoop(std::stop_token stopToken);
+    void policyLoop(std::stop_token stopToken);
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,
                                framedag::worker::StreamConfigRequest* out);
@@ -91,11 +96,24 @@ private:
     nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);
     void handleDeviceOfflineCascade(const std::string& deviceId, const std::string& reason);
     void handleConnection(boost::asio::ip::tcp::socket socket);
-    void handleWsOverlay(boost::asio::ip::tcp::socket socket,
-                         const std::string& deploymentId,
-                         const std::string& rawTarget,
-                         const std::string& authHeader,
-                         const std::string& cookieHeader);
+    void handleWsEventsUpgrade(boost::asio::ip::tcp::socket socket,
+                               boost::beast::http::request<boost::beast::http::string_body>& req,
+                               const QueryMap& query,
+                               const std::string& authHeader,
+                               const std::string& cors);
+    void handleWsOverlayUpgrade(boost::asio::ip::tcp::socket socket,
+                                boost::beast::http::request<boost::beast::http::string_body>& req,
+                                const std::string& deploymentId,
+                                const QueryMap& query,
+                                const std::string& authHeader,
+                                const std::string& cors);
+    void handleWsStreamPreviewUpgrade(
+        boost::asio::ip::tcp::socket socket,
+        boost::beast::http::request<boost::beast::http::string_body>& req,
+        const std::string& streamId,
+        const QueryMap& query,
+        const std::string& authHeader,
+        const std::string& cors);
 
     std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> getWorkerStub(
         const std::string& address);
@@ -112,7 +130,7 @@ private:
     std::string buildSetRefreshCookie(const std::string& rawToken, int maxAgeSec) const;
 
     void handleReportEvent(const framedag::common::FrameDAGEvent& ev);
-    void notifyLoop();
+    void notifyLoop(std::stop_token stopToken);
     void broadcastEvent(const nlohmann::json& event);
     void enqueueNotification(const nlohmann::json& event);
 
@@ -137,10 +155,10 @@ private:
     std::unique_ptr<boost::asio::io_context> m_ioc;
     std::unique_ptr<boost::asio::ip::tcp::acceptor> m_acceptor;
     std::atomic<bool> m_running{false};
-    std::thread m_acceptThread;
-    std::thread m_policyThread;
+    std::jthread m_acceptThread;
+    std::jthread m_policyThread;
     struct ConnectionWorker {
-        std::thread thread;
+        std::jthread thread;
         std::shared_ptr<std::atomic<bool>> done;
     };
     std::mutex m_connMutex;
@@ -154,6 +172,7 @@ private:
     std::mutex m_stubMutex;
     std::unordered_map<std::string, std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub>>
         m_workerStubs;
+    std::deque<std::string> m_workerStubOrder;
 
     std::mutex m_gbMutex;
     std::unordered_map<std::string, std::string> m_streamGbCallIds; // streamId -> callId
@@ -170,7 +189,15 @@ private:
     std::mutex m_notifyMutex;
     std::condition_variable m_notifyCv;
     std::deque<nlohmann::json> m_notifyQueue;
-    std::thread m_notifyThread;
+    std::jthread m_notifyThread;
+
+    // Loop stop notification (policy/notify/accept)
+    std::mutex m_stopMutex;
+    std::condition_variable m_stopCv;
+
+    // Active streaming gRPC contexts (overlay/preview) cancelled during stop.
+    std::mutex m_streamRpcMutex;
+    std::unordered_set<grpc::ClientContext*> m_streamRpcContexts;
 
     // Live WebSocket event subscribers
     std::mutex m_eventSubsMutex;

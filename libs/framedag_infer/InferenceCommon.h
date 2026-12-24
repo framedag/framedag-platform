@@ -6,7 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -17,9 +19,11 @@
 
 namespace framedag_infer {
 
-void copyErr(char* errBuf, size_t len, const std::string& msg);
-char* dupCString(const std::string& s);
+void copyErr(char* errBuf, size_t len, std::string_view msg);
+char* dupCString(std::string_view s);
 void releaseOutput(FrameDAGFrameContext* ctx);
+[[nodiscard]] bool validateImageView(const FrameDAGImageView& image,
+                                     std::string* errorOut = nullptr);
 
 nlohmann::json parseAnnotations(const char* jsonStr);
 nlohmann::json parseBackendOptions(const nlohmann::json& value);
@@ -52,6 +56,9 @@ void appendYoloDetections(nlohmann::json& ann,
 void appendTop1Classification(nlohmann::json& ann,
                               const float* data,
                               size_t total,
+                              const std::vector<std::string>& labels);
+void appendTop1Classification(nlohmann::json& ann,
+                              std::span<const float> data,
                               const std::vector<std::string>& labels);
 
 // Records structured inference provenance (runtime/backend/precision/operator/

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -79,34 +80,34 @@ struct EventEnvelope {
 };
 
 // Normalizes severity to info|warning|critical (defaults to info).
-std::string normalizeEventSeverity(const std::string& raw,
-                                   const std::string& fallback = "info");
-int severityRank(const std::string& severity);
+[[nodiscard]] std::string normalizeEventSeverity(std::string_view raw,
+                                                 std::string_view fallback = "info");
+[[nodiscard]] int severityRank(std::string_view severity);
 
 // Infers category from an event type prefix (inference.*, algorithm.*, ...).
-std::string inferEventCategory(const std::string& eventType,
-                               const std::string& fallback = "custom");
+[[nodiscard]] std::string inferEventCategory(std::string_view eventType,
+                                             std::string_view fallback = "custom");
 
 // Maps legacy event kind values to canonical dotted event_type values.
-std::string canonicalEventTypeFromKind(const std::string& kind,
-                                       const std::string& fallbackCategory = "");
+[[nodiscard]] std::string canonicalEventTypeFromKind(
+    std::string_view kind, std::string_view fallbackCategory = "");
 
 // Normalizes an event object from annotations["events"] / Python SDK / API
 // into the canonical envelope. Legacy {kind, severity, label, confidence,
 // payload} objects are accepted.
 EventEnvelope normalizeEventJson(const nlohmann::json& eventJson,
                                  const EventSource& sourceFallback = {},
-                                 const std::string& defaultCategory = "");
+                                 std::string_view defaultCategory = "");
 
 // Convenience constructor for operator/algorithm derived events.
-nlohmann::json makeEventJson(const std::string& eventType,
-                             const std::string& label,
+nlohmann::json makeEventJson(std::string_view eventType,
+                             std::string_view label,
                              double confidence,
                              const EventSource& source = {},
                              nlohmann::json payload = nlohmann::json::object(),
-                             const std::string& severity = "info",
+                             std::string_view severity = "info",
                              int objectCount = 0,
-                             const std::string& subject = "");
+                             std::string_view subject = "");
 
 } // namespace framedag_core
 

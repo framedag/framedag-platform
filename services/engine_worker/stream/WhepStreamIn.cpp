@@ -6,13 +6,19 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <iomanip>
+#include <future>
+#include <limits>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
+#include <string_view>
+#include <system_error>
+#include <utility>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -29,6 +35,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <srtp2/srtp.h>
+
+#include "FFmpegVideoDecoder.h"
 
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -55,21 +63,28 @@ uint32_t randomU32() {
     return rd();
 }
 
-std::string toLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
+std::string toLower(std::string_view s) {
+    std::string out;
+    out.resize(s.size());
+    std::transform(s.begin(), s.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
+    return out;
 }
 
-std::string trim(std::string s) {
+std::string_view trimView(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return {};
+    if (first == std::string_view::npos) return {};
     const auto last = s.find_last_not_of(" \t\r\n");
     return s.substr(first, last - first + 1);
 }
 
-std::string normalizeFp(const std::string& fp) {
+std::string trim(std::string_view s) {
+    return std::string(trimView(s));
+}
+
+std::string normalizeFp(std::string_view fp) {
     std::string out;
+    out.reserve(fp.size());
     for (unsigned char c : fp) {
         if (std::isxdigit(c)) out.push_back(static_cast<char>(std::toupper(c)));
     }
@@ -77,22 +92,69 @@ std::string normalizeFp(const std::string& fp) {
 }
 
 std::string computeCertSha256(const X509* cert) {
-    unsigned char digest[EVP_MAX_MD_SIZE];
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int len = 0;
-    if (!cert || X509_digest(cert, EVP_sha256(), digest, &len) != 1 || len == 0) return {};
-    std::ostringstream oss;
-    oss << std::uppercase << std::hex << std::setfill('0');
+    if (!cert || X509_digest(cert, EVP_sha256(), digest.data(), &len) != 1 || len == 0) return {};
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(static_cast<size_t>(len) * 3 - 1);
     for (unsigned int i = 0; i < len; ++i) {
-        if (i > 0) oss << ':';
-        oss << std::setw(2) << static_cast<unsigned int>(digest[i]);
+        if (i > 0) out.push_back(':');
+        out.push_back(kHex[(digest[i] >> 4) & 0x0F]);
+        out.push_back(kHex[digest[i] & 0x0F]);
     }
-    return oss.str();
+    return out;
 }
 
 int verifyAlwaysOk(int, X509_STORE_CTX*) {
     // Peer authenticity is verified against SDP SHA-256 fingerprint.
     return 1;
 }
+
+struct SslCtxDeleter {
+    void operator()(SSL_CTX* ctx) const noexcept {
+        if (ctx) SSL_CTX_free(ctx);
+    }
+};
+
+struct SslDeleter {
+    void operator()(SSL* ssl) const noexcept {
+        if (ssl) SSL_free(ssl);
+    }
+};
+
+struct X509Deleter {
+    void operator()(X509* x) const noexcept {
+        if (x) X509_free(x);
+    }
+};
+
+struct SrtpDeleter {
+    void operator()(srtp_ctx_t* ctx) const noexcept {
+        if (ctx) srtp_dealloc(ctx);
+    }
+};
+
+struct NiceAgentDeleter {
+    void operator()(NiceAgent* agent) const noexcept {
+        if (agent) g_object_unref(agent);
+    }
+};
+
+struct NiceCandidateListGuard {
+    GSList* list = nullptr;
+    ~NiceCandidateListGuard() {
+        if (list) {
+            g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+        }
+    }
+};
+
+using SslCtxPtr = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
+using SslPtr = std::unique_ptr<SSL, SslDeleter>;
+using X509Ptr = std::unique_ptr<X509, X509Deleter>;
+using SrtpPtr = std::unique_ptr<srtp_ctx_t, SrtpDeleter>;
+using NiceAgentPtr = std::unique_ptr<NiceAgent, NiceAgentDeleter>;
 
 struct LocalCert {
     X509* x509 = nullptr;
@@ -110,18 +172,25 @@ struct LocalCert {
         if (!c->pkey) return nullptr;
         c->x509 = X509_new();
         if (!c->x509) return nullptr;
-        X509_set_version(c->x509, 2);
-        ASN1_INTEGER_set(X509_get_serialNumber(c->x509), static_cast<long>(randomU32() & 0x7fffffff));
-        X509_gmtime_adj(X509_get_notBefore(c->x509), -3600);
-        X509_gmtime_adj(X509_get_notAfter(c->x509), 365L * 86400L);
-        X509_set_pubkey(c->x509, c->pkey);
+        if (X509_set_version(c->x509, 2) != 1) return nullptr;
+        if (!ASN1_INTEGER_set(X509_get_serialNumber(c->x509),
+                              static_cast<long>(randomU32() & 0x7fffffff))) {
+            return nullptr;
+        }
+        if (!X509_gmtime_adj(X509_get_notBefore(c->x509), -3600)) return nullptr;
+        if (!X509_gmtime_adj(X509_get_notAfter(c->x509), 365L * 86400L)) return nullptr;
+        if (!X509_set_pubkey(c->x509, c->pkey)) return nullptr;
         X509_NAME* name = X509_get_subject_name(c->x509);
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                   reinterpret_cast<const unsigned char*>("framedag-whep"),
-                                   -1, -1, 0);
-        X509_set_issuer_name(c->x509, name);
+        if (!name) return nullptr;
+        if (!X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                        reinterpret_cast<const unsigned char*>("framedag-whep"),
+                                        -1, -1, 0)) {
+            return nullptr;
+        }
+        if (!X509_set_issuer_name(c->x509, name)) return nullptr;
         if (X509_sign(c->x509, c->pkey, EVP_sha256()) <= 0) return nullptr;
         c->fingerprint = computeCertSha256(c->x509);
+        if (c->fingerprint.empty()) return nullptr;
         return c;
     }
 };
@@ -135,12 +204,14 @@ public:
     }
 
     GMainContext* context() {
-        ensureStarted();
-        return m_ctx;
+        return ensureStarted() ? m_ctx : nullptr;
     }
 
     void runSync(std::function<void()> fn) {
-        ensureStarted();
+        if (!ensureStarted()) {
+            fn();
+            return;
+        }
         if (g_main_context_is_owner(m_ctx)) {
             fn();
             return;
@@ -151,29 +222,40 @@ public:
             std::condition_variable cv;
             bool done = false;
         };
+        struct Holder {
+            std::shared_ptr<Job> job;
+        };
         auto job = std::make_shared<Job>();
         job->fn = std::move(fn);
-        auto* raw = new std::shared_ptr<Job>(job);
         GSource* source = g_idle_source_new();
+        if (!source) {
+            job->fn();
+            return;
+        }
+        auto* holder = new Holder{job};
         g_source_set_priority(source, G_PRIORITY_HIGH);
         g_source_set_callback(
             source,
             [](gpointer data) -> gboolean {
-                auto* holder = static_cast<std::shared_ptr<Job>*>(data);
-                auto j = *holder;
-                delete holder;
-                j->fn();
-                {
-                    std::lock_guard<std::mutex> lock(j->m);
-                    j->done = true;
+                auto* h = static_cast<Holder*>(data);
+                if (h && h->job) {
+                    h->job->fn();
+                    {
+                        std::lock_guard<std::mutex> lock(h->job->m);
+                        h->job->done = true;
+                    }
+                    h->job->cv.notify_all();
                 }
-                j->cv.notify_all();
                 return G_SOURCE_REMOVE;
             },
-            raw,
-            nullptr);
-        g_source_attach(source, m_ctx);
+            holder,
+            [](gpointer data) { delete static_cast<Holder*>(data); });
+        const guint id = g_source_attach(source, m_ctx);
         g_source_unref(source);
+        if (id == 0) {
+            job->fn();
+            return;
+        }
         std::unique_lock<std::mutex> lock(job->m);
         job->cv.wait(lock, [&] { return job->done; });
     }
@@ -196,34 +278,51 @@ public:
     }
 
 private:
-    void ensureStarted() {
+    bool ensureStarted() {
         std::lock_guard<std::mutex> lock(m_initMutex);
-        if (m_started) return;
-        m_ctx = g_main_context_new();
-        m_loop = g_main_loop_new(m_ctx, FALSE);
-        std::mutex readyMtx;
-        std::condition_variable readyCv;
-        bool ready = false;
-        m_thread = std::thread([this, &readyMtx, &readyCv, &ready] {
-            g_main_context_push_thread_default(m_ctx);
-            {
-                std::lock_guard<std::mutex> rl(readyMtx);
-                ready = true;
-            }
-            readyCv.notify_one();
-            g_main_loop_run(m_loop);
-            g_main_context_pop_thread_default(m_ctx);
-        });
-        std::unique_lock<std::mutex> rl(readyMtx);
-        readyCv.wait(rl, [&] { return ready; });
+        if (m_started) return true;
+        if (m_failed) return false;
+        GMainContext* ctx = g_main_context_new();
+        if (!ctx) {
+            m_failed = true;
+            return false;
+        }
+        GMainLoop* loop = g_main_loop_new(ctx, FALSE);
+        if (!loop) {
+            g_main_context_unref(ctx);
+            m_failed = true;
+            return false;
+        }
+        m_ctx = ctx;
+        m_loop = loop;
+        auto readyPromise = std::make_shared<std::promise<void>>();
+        auto readyFuture = readyPromise->get_future();
+        try {
+            m_thread = std::jthread([this, readyPromise](std::stop_token) {
+                g_main_context_push_thread_default(m_ctx);
+                readyPromise->set_value();
+                g_main_loop_run(m_loop);
+                g_main_context_pop_thread_default(m_ctx);
+            });
+        } catch (...) {
+            m_ctx = nullptr;
+            m_loop = nullptr;
+            g_main_loop_unref(loop);
+            g_main_context_unref(ctx);
+            m_failed = true;
+            return false;
+        }
+        readyFuture.wait();
         m_started = true;
+        return true;
     }
 
     std::mutex m_initMutex;
     bool m_started = false;
+    bool m_failed = false;
     GMainContext* m_ctx = nullptr;
     GMainLoop* m_loop = nullptr;
-    std::thread m_thread;
+    std::jthread m_thread;
 };
 
 struct ParsedUrl {
@@ -350,53 +449,68 @@ struct ParsedAnswer {
     uint32_t remoteVideoSsrc = 0;
 };
 
-ParsedAnswer parseSdpAnswer(const std::string& sdp) {
-    ParsedAnswer a;
-    std::istringstream iss(sdp);
-    std::string line;
+bool parseSdpAnswer(std::string_view sdp, ParsedAnswer& a, std::string& errorOut) {
+    a = ParsedAnswer{};
+    errorOut.clear();
     bool inVideo = false;
-    while (std::getline(iss, line)) {
-        line = trim(line);
-        if (line.rfind("m=video", 0) == 0) {
+    size_t start = 0;
+    while (start < sdp.size()) {
+        const size_t nl = sdp.find('\n', start);
+        const size_t lineLen = (nl == std::string_view::npos) ? sdp.size() - start : nl - start;
+        const std::string_view line = trimView(sdp.substr(start, lineLen));
+        if (line.starts_with("m=video")) {
             inVideo = true;
-        } else if (line.rfind("m=", 0) == 0) {
+        } else if (line.starts_with("m=")) {
             inVideo = false;
-        } else if (line.rfind("a=ice-ufrag:", 0) == 0) {
+        } else if (line.starts_with("a=ice-ufrag:")) {
             if (a.iceUfrag.empty() || inVideo) a.iceUfrag = trim(line.substr(12));
-        } else if (line.rfind("a=ice-pwd:", 0) == 0) {
+        } else if (line.starts_with("a=ice-pwd:")) {
             if (a.icePwd.empty() || inVideo) a.icePwd = trim(line.substr(10));
-        } else if (line.rfind("a=fingerprint:", 0) == 0) {
-            const std::string rest = trim(line.substr(14));
+        } else if (line.starts_with("a=fingerprint:")) {
+            const std::string_view rest = trimView(line.substr(14));
             const size_t sp = rest.find(' ');
-            if (sp != std::string::npos) {
+            if (sp != std::string_view::npos) {
                 a.fingerprint = trim(rest.substr(sp + 1));
             }
-        } else if (line.rfind("a=setup:", 0) == 0) {
-            a.setup = toLower(trim(line.substr(8)));
-        } else if (line.rfind("a=candidate:", 0) == 0) {
-            a.candidates.push_back(line.substr(2)); // "candidate:..."
-        } else if (inVideo && line.rfind("a=rtpmap:", 0) == 0) {
+        } else if (line.starts_with("a=setup:")) {
+            a.setup = toLower(trimView(line.substr(8)));
+        } else if (line.starts_with("a=candidate:")) {
+            a.candidates.emplace_back(trimView(line.substr(2))); // "candidate:..."
+        } else if (inVideo && line.starts_with("a=rtpmap:")) {
             // a=rtpmap:96 H264/90000
-            const std::string rest = trim(line.substr(9));
+            const std::string_view rest = trimView(line.substr(9));
             const size_t sp = rest.find(' ');
-            if (sp != std::string::npos) {
-                const int pt = std::stoi(rest.substr(0, sp));
-                const std::string enc = rest.substr(sp + 1);
+            if (sp != std::string_view::npos) {
+                const std::string_view ptStr = rest.substr(0, sp);
+                int pt = 0;
+                const auto [ptr, ec] =
+                    std::from_chars(ptStr.data(), ptStr.data() + ptStr.size(), pt);
+                if (ec != std::errc{} || ptr != ptStr.data() + ptStr.size() || pt < 0 ||
+                    pt > 127) {
+                    errorOut = "Invalid SDP rtpmap payload type: " + std::string(ptStr);
+                    return false;
+                }
+                const std::string_view enc = rest.substr(sp + 1);
                 const size_t slash = enc.find('/');
-                const std::string name = toLower(slash == std::string::npos ? enc : enc.substr(0, slash));
-                a.ptToCodec[pt] = name;
+                a.ptToCodec[pt] =
+                    toLower(slash == std::string_view::npos ? enc : enc.substr(0, slash));
             }
-        } else if (inVideo && line.rfind("a=ssrc:", 0) == 0 && a.remoteVideoSsrc == 0) {
-            const std::string rest = trim(line.substr(7));
+        } else if (inVideo && line.starts_with("a=ssrc:") && a.remoteVideoSsrc == 0) {
+            const std::string_view rest = trimView(line.substr(7));
             const size_t sp = rest.find(' ');
-            const std::string numStr = sp == std::string::npos ? rest : rest.substr(0, sp);
-            try {
-                a.remoteVideoSsrc = static_cast<uint32_t>(std::stoul(numStr));
-            } catch (...) {
+            const std::string_view numStr =
+                sp == std::string_view::npos ? rest : rest.substr(0, sp);
+            uint32_t ssrc = 0;
+            const auto [ptr, ec] =
+                std::from_chars(numStr.data(), numStr.data() + numStr.size(), ssrc);
+            if (ec == std::errc{} && ptr == numStr.data() + numStr.size()) {
+                a.remoteVideoSsrc = ssrc;
             }
         }
+        if (nl == std::string_view::npos) break;
+        start = nl + 1;
     }
-    return a;
+    return true;
 }
 
 std::string buildWhepOffer(const std::string& ufrag,
@@ -449,11 +563,20 @@ bool isRtcp(const uint8_t* data, size_t len) {
     return pt >= 192 && pt <= 223;
 }
 
-void appendStartCode(std::vector<uint8_t>& dst) {
-    dst.push_back(0x00);
-    dst.push_back(0x00);
-    dst.push_back(0x00);
-    dst.push_back(0x01);
+constexpr std::array<uint8_t, 4> kAnnexBStartCode{0x00, 0x00, 0x00, 0x01};
+constexpr size_t kMaxDepacketizerFrameBytes = 4 * 1024 * 1024;
+
+bool appendBounded(std::vector<uint8_t>& dst,
+                   const uint8_t* data,
+                   size_t len,
+                   size_t limit) {
+    if (len > limit || dst.size() > limit - len) return false;
+    if (len > 0) dst.insert(dst.end(), data, data + len);
+    return true;
+}
+
+bool appendStartCodeBounded(std::vector<uint8_t>& dst, size_t limit) {
+    return appendBounded(dst, kAnnexBStartCode.data(), kAnnexBStartCode.size(), limit);
 }
 
 // RFC 7741 VP8 RTP payload descriptor stripper + frame aggregator
@@ -487,7 +610,10 @@ struct Vp8Depacketizer {
         if (s && partId == 0) {
             frameBuf.clear();
         }
-        frameBuf.insert(frameBuf.end(), payload + off, payload + len);
+        if (!appendBounded(frameBuf, payload + off, len - off, kMaxDepacketizerFrameBytes)) {
+            frameBuf.clear();
+            return false;
+        }
         if (marker && !frameBuf.empty()) {
             outFrame = std::move(frameBuf);
             frameBuf.clear();
@@ -504,12 +630,21 @@ bool WhepStreamIn::H264Depacketizer::push(const uint8_t* payload,
                                           bool marker,
                                           std::vector<uint8_t>& outAu) {
     if (!payload || len < 1) return false;
+    auto fail = [&] {
+        reset();
+        return false;
+    };
+    auto appendFua = [&](const uint8_t* data, size_t n) {
+        return appendBounded(fuaBuf, data, n, kMaxFrameBytes);
+    };
     const uint8_t nalType = payload[0] & 0x1F;
 
     if (nalType >= 1 && nalType <= 23) {
         // Single NAL unit
-        appendStartCode(frameBuf);
-        frameBuf.insert(frameBuf.end(), payload, payload + len);
+        if (!appendStartCodeBounded(frameBuf, kMaxFrameBytes) ||
+            !appendBounded(frameBuf, payload, len, kMaxFrameBytes)) {
+            return fail();
+        }
     } else if (nalType == 24) {
         // STAP-A
         size_t off = 1;
@@ -517,9 +652,11 @@ bool WhepStreamIn::H264Depacketizer::push(const uint8_t* payload,
             const uint16_t naluSize =
                 static_cast<uint16_t>((payload[off] << 8) | payload[off + 1]);
             off += 2;
-            if (naluSize == 0 || off + naluSize > len) break;
-            appendStartCode(frameBuf);
-            frameBuf.insert(frameBuf.end(), payload + off, payload + off + naluSize);
+            if (naluSize == 0 || naluSize > len - off) break;
+            if (!appendStartCodeBounded(frameBuf, kMaxFrameBytes) ||
+                !appendBounded(frameBuf, payload + off, naluSize, kMaxFrameBytes)) {
+                return fail();
+            }
             off += naluSize;
         }
     } else if (nalType == 28 && len >= 2) {
@@ -531,15 +668,17 @@ bool WhepStreamIn::H264Depacketizer::push(const uint8_t* payload,
         const uint8_t origType = fuHeader & 0x1F;
         if (start) {
             fuaBuf.clear();
-            appendStartCode(fuaBuf);
-            fuaBuf.push_back(static_cast<uint8_t>((fuIndicator & 0xE0) | origType));
-            fuaBuf.insert(fuaBuf.end(), payload + 2, payload + len);
+            if (!appendStartCodeBounded(fuaBuf, kMaxFrameBytes)) return fail();
+            const uint8_t nalHeader = static_cast<uint8_t>((fuIndicator & 0xE0) | origType);
+            if (!appendFua(&nalHeader, 1) || !appendFua(payload + 2, len - 2)) return fail();
             inFua = true;
         } else if (inFua) {
-            fuaBuf.insert(fuaBuf.end(), payload + 2, payload + len);
+            if (!appendFua(payload + 2, len - 2)) return fail();
         }
         if (end && inFua) {
-            frameBuf.insert(frameBuf.end(), fuaBuf.begin(), fuaBuf.end());
+            if (!appendBounded(frameBuf, fuaBuf.data(), fuaBuf.size(), kMaxFrameBytes)) {
+                return fail();
+            }
             fuaBuf.clear();
             inFua = false;
         }
@@ -564,7 +703,7 @@ struct WhepStreamIn::Impl {
     StreamConfig cfg;
     std::shared_ptr<LocalCert> cert;
 
-    NiceAgent* agent = nullptr;
+    NiceAgentPtr agent;
     guint streamId = 0;
     std::mutex candMutex;
     std::vector<std::string> localCandidates;
@@ -574,16 +713,17 @@ struct WhepStreamIn::Impl {
     std::atomic<bool> iceReady{false};
     std::atomic<bool> dtlsReady{false};
     std::atomic<bool> alive{true};
+    std::atomic<bool> cleanedUp{false};
     std::string resourceUrl;
 
     // DTLS & SRTP
     std::mutex dtlsMutex;
-    SSL_CTX* sslCtx = nullptr;
-    SSL* ssl = nullptr;
-    BIO* rbio = nullptr;
-    BIO* wbio = nullptr;
-    srtp_t srtpIn = nullptr;
-    srtp_t srtpOut = nullptr;
+    SslCtxPtr sslCtx;
+    SslPtr ssl;
+    BIO* rbio = nullptr; // owned by ssl
+    BIO* wbio = nullptr; // owned by ssl
+    SrtpPtr srtpIn;
+    SrtpPtr srtpOut;
     bool isDtlsClient = true;
     std::string remoteFingerprint;
 
@@ -604,14 +744,14 @@ struct WhepStreamIn::Impl {
 
     void sendRawIce(const uint8_t* data, size_t len) {
         if (!alive.load(std::memory_order_acquire) || !agent || streamId == 0) return;
-        nice_agent_send(agent, streamId, 1, static_cast<guint>(len),
+        nice_agent_send(agent.get(), streamId, 1, static_cast<guint>(len),
                         reinterpret_cast<const gchar*>(data));
     }
 
     void sendPli() {
         std::lock_guard<std::mutex> lock(dtlsMutex);
         if (!dtlsReady.load() || !srtpOut || answer.remoteVideoSsrc == 0) return;
-        uint8_t buf[12 + SRTP_MAX_TRAILER_LEN] = {};
+        std::array<uint8_t, 12 + SRTP_MAX_TRAILER_LEN> buf{};
         buf[0] = 0x81; // V=2, P=0, FMT=1 (PLI)
         buf[1] = 206;  // PSFB
         buf[2] = 0x00;
@@ -627,8 +767,8 @@ struct WhepStreamIn::Impl {
         buf[10] = static_cast<uint8_t>((ms >> 8) & 0xFF);
         buf[11] = static_cast<uint8_t>(ms & 0xFF);
         int len = 12;
-        if (srtp_protect_rtcp(srtpOut, buf, &len) == srtp_err_status_ok) {
-            sendRawIce(buf, static_cast<size_t>(len));
+        if (srtp_protect_rtcp(srtpOut.get(), buf.data(), &len) == srtp_err_status_ok) {
+            sendRawIce(buf.data(), static_cast<size_t>(len));
         }
     }
 
@@ -646,15 +786,16 @@ struct WhepStreamIn::Impl {
     }
 
     bool initSrtpFromSslLocked() {
-        SRTP_PROTECTION_PROFILE* profile = SSL_get_selected_srtp_profile(ssl);
+        if (!ssl) return false;
+        SRTP_PROTECTION_PROFILE* profile = SSL_get_selected_srtp_profile(ssl.get());
         if (!profile) return false;
-        size_t keyLen = 16;
-        size_t saltLen = (profile->id == SRTP_AEAD_AES_128_GCM) ? 12 : 14;
         const bool useGcm = (profile->id == SRTP_AEAD_AES_128_GCM);
+        constexpr size_t keyLen = 16;
+        const size_t saltLen = useGcm ? 12 : 14;
 
         std::vector<uint8_t> mat(2 * (keyLen + saltLen), 0);
         constexpr const char kLabel[] = "EXTRACTOR-dtls_srtp";
-        if (SSL_export_keying_material(ssl, mat.data(), mat.size(), kLabel,
+        if (SSL_export_keying_material(ssl.get(), mat.data(), mat.size(), kLabel,
                                        sizeof(kLabel) - 1, nullptr, 0, 0) != 1) {
             return false;
         }
@@ -696,12 +837,15 @@ struct WhepStreamIn::Impl {
         polOut.ssrc.type = ssrc_any_outbound;
         polOut.key = outKs.data();
 
-        if (srtp_create(&srtpIn, &polIn) != srtp_err_status_ok) return false;
-        if (srtp_create(&srtpOut, &polOut) != srtp_err_status_ok) {
-            srtp_dealloc(srtpIn);
-            srtpIn = nullptr;
+        srtp_t createdIn = nullptr;
+        srtp_t createdOut = nullptr;
+        if (srtp_create(&createdIn, &polIn) != srtp_err_status_ok) return false;
+        if (srtp_create(&createdOut, &polOut) != srtp_err_status_ok) {
+            srtp_dealloc(createdIn);
             return false;
         }
+        srtpIn.reset(createdIn);
+        srtpOut.reset(createdOut);
         return true;
     }
 
@@ -710,24 +854,38 @@ struct WhepStreamIn::Impl {
         {
             std::lock_guard<std::mutex> lock(dtlsMutex);
             if (ssl) return true;
-            sslCtx = SSL_CTX_new(DTLS_method());
-            if (!sslCtx) return false;
-            SSL_CTX_set_verify(sslCtx, SSL_VERIFY_PEER, verifyAlwaysOk);
-            SSL_CTX_use_certificate(sslCtx, cert->x509);
-            SSL_CTX_use_PrivateKey(sslCtx, cert->pkey);
-            SSL_CTX_set_tlsext_use_srtp(sslCtx, "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80");
-            SSL_CTX_set_read_ahead(sslCtx, 1);
-
-            ssl = SSL_new(sslCtx);
-            rbio = BIO_new(BIO_s_mem());
-            wbio = BIO_new(BIO_s_mem());
-            SSL_set_bio(ssl, rbio, wbio);
-            if (isDtlsClient) {
-                SSL_set_connect_state(ssl);
-            } else {
-                SSL_set_accept_state(ssl);
+            if (!cert || !cert->x509 || !cert->pkey) return false;
+            SslCtxPtr newCtx(SSL_CTX_new(DTLS_method()));
+            if (!newCtx) return false;
+            SSL_CTX_set_verify(newCtx.get(), SSL_VERIFY_PEER, verifyAlwaysOk);
+            if (SSL_CTX_use_certificate(newCtx.get(), cert->x509) != 1) return false;
+            if (SSL_CTX_use_PrivateKey(newCtx.get(), cert->pkey) != 1) return false;
+            if (SSL_CTX_set_tlsext_use_srtp(
+                    newCtx.get(), "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80") != 0) {
+                return false;
             }
-            const int r = SSL_do_handshake(ssl);
+            SSL_CTX_set_read_ahead(newCtx.get(), 1);
+
+            SslPtr newSsl(SSL_new(newCtx.get()));
+            if (!newSsl) return false;
+            BIO* newRbio = BIO_new(BIO_s_mem());
+            if (!newRbio) return false;
+            BIO* newWbio = BIO_new(BIO_s_mem());
+            if (!newWbio) {
+                BIO_free(newRbio);
+                return false;
+            }
+            SSL_set_bio(newSsl.get(), newRbio, newWbio);
+            sslCtx = std::move(newCtx);
+            ssl = std::move(newSsl);
+            rbio = newRbio;
+            wbio = newWbio;
+            if (isDtlsClient) {
+                SSL_set_connect_state(ssl.get());
+            } else {
+                SSL_set_accept_state(ssl.get());
+            }
+            const int r = SSL_do_handshake(ssl.get());
             flushWbioLocked(out);
             if (r == 1) {
                 if (verifyPeerLocked() && initSrtpFromSslLocked()) {
@@ -741,11 +899,11 @@ struct WhepStreamIn::Impl {
     }
 
     bool verifyPeerLocked() const {
-        if (remoteFingerprint.empty()) return true;
-        X509* peer = SSL_get_peer_certificate(ssl);
+        if (remoteFingerprint.empty()) return false;
+        if (!ssl) return false;
+        X509Ptr peer(SSL_get1_peer_certificate(ssl.get()));
         if (!peer) return false;
-        const std::string got = computeCertSha256(peer);
-        X509_free(peer);
+        const std::string got = computeCertSha256(peer.get());
         return normalizeFp(got) == normalizeFp(remoteFingerprint);
     }
 
@@ -753,22 +911,24 @@ struct WhepStreamIn::Impl {
         if (!alive.load(std::memory_order_acquire) || len == 0) return;
 
         if (isDtlsPacket(data, len)) {
+            if (len > static_cast<size_t>(std::numeric_limits<int>::max())) return;
             std::vector<std::vector<uint8_t>> out;
             bool justReady = false;
             {
                 std::lock_guard<std::mutex> lock(dtlsMutex);
                 if (!ssl || !rbio) return;
-                BIO_write(rbio, data, static_cast<int>(len));
+                const int written = BIO_write(rbio, data, static_cast<int>(len));
+                if (written != static_cast<int>(len)) return;
                 if (!dtlsReady.load()) {
-                    const int r = SSL_do_handshake(ssl);
+                    const int r = SSL_do_handshake(ssl.get());
                     flushWbioLocked(out);
                     if (r == 1 && verifyPeerLocked() && initSrtpFromSslLocked()) {
                         dtlsReady.store(true);
                         justReady = true;
                     }
                 } else {
-                    uint8_t scratch[1500];
-                    SSL_read(ssl, scratch, sizeof(scratch));
+                    std::array<uint8_t, 1500> scratch{};
+                    SSL_read(ssl.get(), scratch.data(), static_cast<int>(scratch.size()));
                     flushWbioLocked(out);
                 }
             }
@@ -778,6 +938,7 @@ struct WhepStreamIn::Impl {
         }
 
         if (dtlsReady.load() && isRtpOrRtcp(data, len)) {
+            if (len > static_cast<size_t>(std::numeric_limits<int>::max())) return;
             std::vector<uint8_t> pkt(data, data + len);
             int pktLen = static_cast<int>(pkt.size());
             bool rtcpFlag = isRtcp(data, len);
@@ -785,12 +946,13 @@ struct WhepStreamIn::Impl {
                 std::lock_guard<std::mutex> lock(dtlsMutex);
                 if (!srtpIn) return;
                 if (rtcpFlag) {
-                    if (srtp_unprotect_rtcp(srtpIn, pkt.data(), &pktLen) != srtp_err_status_ok) {
+                    if (srtp_unprotect_rtcp(srtpIn.get(), pkt.data(), &pktLen) !=
+                        srtp_err_status_ok) {
                         return;
                     }
                     return; // RTCP handled
                 }
-                if (srtp_unprotect(srtpIn, pkt.data(), &pktLen) != srtp_err_status_ok) {
+                if (srtp_unprotect(srtpIn.get(), pkt.data(), &pktLen) != srtp_err_status_ok) {
                     return;
                 }
             }
@@ -818,99 +980,110 @@ struct WhepStreamIn::Impl {
 
             owner->m_rtpPackets.fetch_add(1, std::memory_order_relaxed);
 
-            std::lock_guard<std::mutex> dlock(decMutex);
-            bytesInWin += static_cast<uint64_t>(pktLen);
-            auto it = answer.ptToCodec.find(pt);
-            const std::string codec = it != answer.ptToCodec.end() ? it->second : "h264";
-            if (activeCodec != codec) {
-                std::string derr;
-                if (!decoder.init(codec, derr)) return;
-                activeCodec = codec;
-            }
+            std::shared_ptr<framedag_core::ImageBuffer> outImg;
+            FrameCallback frameCb;
+            uint64_t outSeq = 0;
+            bool emitOnline = false;
+            std::string emitCodec;
+            double emitFps = 0.0;
+            int64_t emitKbps = 0;
+            int emitW = 0;
+            int emitH = 0;
+            {
+                std::lock_guard<std::mutex> dlock(decMutex);
+                bytesInWin += static_cast<uint64_t>(pktLen);
+                auto it = answer.ptToCodec.find(pt);
+                const std::string codec = it != answer.ptToCodec.end() ? it->second : "h264";
+                if (activeCodec != codec) {
+                    std::string derr;
+                    if (!decoder.init(codec, derr)) return;
+                    activeCodec = codec;
+                }
 
-            std::vector<uint8_t> au;
-            bool complete = false;
-            if (codec == "vp8") {
-                complete = vp8Dep.push(payload, payloadLen, marker, au);
-            } else {
-                complete = h264Dep.push(payload, payloadLen, marker, au);
+                std::vector<uint8_t> au;
+                bool complete = false;
+                if (codec == "vp8") {
+                    complete = vp8Dep.push(payload, payloadLen, marker, au);
+                } else {
+                    complete = h264Dep.push(payload, payloadLen, marker, au);
+                }
+                if (complete && !au.empty()) {
+                    auto img = decoder.decodePacket(au.data(), au.size(), ts);
+                    if (img && !img->empty()) {
+                        owner->m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
+                        ++framesInWin;
+                        ++frameSeq;
+                        outSeq = frameSeq;
+                        outImg = std::move(img);
+                        {
+                            std::lock_guard<std::mutex> cblock(owner->m_cbMutex);
+                            frameCb = owner->m_onFrame;
+                        }
+                        const auto now = std::chrono::steady_clock::now();
+                        const double winSec =
+                            std::chrono::duration<double>(now - lastStatus).count();
+                        if (winSec >= 2.0) {
+                            emitOnline = true;
+                            emitKbps =
+                                static_cast<int64_t>((bytesInWin * 8.0 / 1000.0) / winSec);
+                            emitFps = framesInWin / winSec;
+                            emitW = outImg->width();
+                            emitH = outImg->height();
+                            emitCodec = codec;
+                            lastStatus = now;
+                            framesInWin = 0;
+                            bytesInWin = 0;
+                        }
+                    }
+                }
             }
-            if (complete && !au.empty()) {
-                auto img = decoder.decodePacket(au.data(), au.size(), ts);
-                if (img && !img->empty()) {
-                    owner->m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
-                    ++framesInWin;
-                    ++frameSeq;
-                    FrameCallback cb;
-                    {
-                        std::lock_guard<std::mutex> cblock(owner->m_cbMutex);
-                        cb = owner->m_onFrame;
-                    }
-                    if (cb) cb(img, frameSeq);
-
-                    const auto now = std::chrono::steady_clock::now();
-                    const double winSec = std::chrono::duration<double>(now - lastStatus).count();
-                    if (winSec >= 2.0) {
-                        const int64_t kbps =
-                            static_cast<int64_t>((bytesInWin * 8.0 / 1000.0) / winSec);
-                        owner->emitState("online", framesInWin / winSec, kbps, img->width(),
-                                         img->height(), codec, "");
-                        lastStatus = now;
-                        framesInWin = 0;
-                        bytesInWin = 0;
-                    }
+            if (outImg) {
+                if (frameCb) frameCb(outImg, outSeq);
+                if (emitOnline) {
+                    owner->emitState("online", emitFps, emitKbps, emitW, emitH, emitCodec, "");
                 }
             }
         }
     }
 
     void cleanup() {
+        if (cleanedUp.exchange(true, std::memory_order_acq_rel)) return;
         alive.store(false, std::memory_order_release);
-        if (!resourceUrl.empty()) {
-            whepHttpRequest(http::verb::delete_, resourceUrl,
-                            cfg.auth.value("bearer_token", ""), "", 3);
-            resourceUrl.clear();
+        std::string url = std::move(resourceUrl);
+        resourceUrl.clear();
+        if (!url.empty()) {
+            whepHttpRequest(http::verb::delete_, url, cfg.auth.value("bearer_token", ""), "", 3);
         }
         if (agent) {
-            NiceAgent* a = agent;
-            guint sid = streamId;
-            agent = nullptr;
+            const guint sid = streamId;
             streamId = 0;
-            NiceLoop::instance().runSync([this, a, sid]() {
+            GMainContext* loopCtx = NiceLoop::instance().context();
+            NiceLoop::instance().runSync([this, sid, loopCtx]() {
+                NiceAgent* a = agent.get();
+                if (!a) return;
                 if (sid != 0) {
-                    nice_agent_attach_recv(a, sid, 1, NiceLoop::instance().context(), nullptr,
-                                           nullptr);
+                    nice_agent_attach_recv(a, sid, 1, loopCtx, nullptr, nullptr);
                     nice_agent_remove_stream(a, sid);
                 }
                 g_signal_handlers_disconnect_by_data(a, this);
-                g_object_unref(a);
+                agent.reset();
             });
         }
         std::lock_guard<std::mutex> lock(dtlsMutex);
-        if (srtpIn) {
-            srtp_dealloc(srtpIn);
-            srtpIn = nullptr;
-        }
-        if (srtpOut) {
-            srtp_dealloc(srtpOut);
-            srtpOut = nullptr;
-        }
+        srtpIn.reset();
+        srtpOut.reset();
         if (ssl) {
-            SSL_free(ssl);
-            ssl = nullptr;
+            ssl.reset();
             rbio = nullptr;
             wbio = nullptr;
         }
-        if (sslCtx) {
-            SSL_CTX_free(sslCtx);
-            sslCtx = nullptr;
-        }
+        sslCtx.reset();
     }
 
     static void onCandidate(NiceAgent*, NiceCandidate* cand, gpointer ud) {
         auto* self = static_cast<Impl*>(ud);
-        if (!self->alive.load()) return;
-        gchar* sdp = nice_agent_generate_local_candidate_sdp(self->agent, cand);
+        if (!self->alive.load() || !self->agent) return;
+        gchar* sdp = nice_agent_generate_local_candidate_sdp(self->agent.get(), cand);
         if (sdp) {
             std::string line(sdp);
             g_free(sdp);
@@ -982,10 +1155,14 @@ void WhepStreamIn::emitState(const std::string& status,
 
 bool WhepStreamIn::start() {
     if (m_running.exchange(true, std::memory_order_acq_rel)) return true;
+    if (m_thread.joinable()) m_thread.join();
     m_decodedFrames.store(0, std::memory_order_release);
     m_rtpPackets.store(0, std::memory_order_release);
 
-    m_thread = std::thread([this] {
+    m_thread = std::jthread([this](std::stop_token stopToken) {
+        const auto active = [&] {
+            return !stopToken.stop_requested() && m_running.load(std::memory_order_acquire);
+        };
         emitState("connecting");
         auto impl = std::make_unique<Impl>();
         impl->owner = this;
@@ -993,58 +1170,99 @@ bool WhepStreamIn::start() {
         impl->cert = LocalCert::generate();
         if (!impl->cert) {
             emitState("error", 0, 0, 0, 0, "", "Failed to generate DTLS certificate");
-            m_running.store(false);
+            m_running.store(false, std::memory_order_release);
             return;
         }
 
-        std::string localUfrag, localPwd;
+        GMainContext* loopCtx = NiceLoop::instance().context();
+        if (!loopCtx) {
+            emitState("error", 0, 0, 0, 0, "", "Failed to initialize GLib main loop");
+            m_running.store(false, std::memory_order_release);
+            return;
+        }
+
+        std::string localUfrag;
+        std::string localPwd;
+        bool setupOk = true;
+        std::string setupErr;
         NiceLoop::instance().runSync([&]() {
-            impl->agent = nice_agent_new(NiceLoop::instance().context(), NICE_COMPATIBILITY_RFC5245);
-            g_object_set(G_OBJECT(impl->agent), "controlling-mode", TRUE, "upnp", FALSE,
+            impl->agent.reset(nice_agent_new(loopCtx, NICE_COMPATIBILITY_RFC5245));
+            if (!impl->agent) {
+                setupOk = false;
+                setupErr = "Failed to create libnice agent";
+                return;
+            }
+            g_object_set(G_OBJECT(impl->agent.get()), "controlling-mode", TRUE, "upnp", FALSE,
                          "ice-trickle", TRUE, nullptr);
             if (m_cfg.extra.contains("stun_server") && m_cfg.extra.value("stun_port", 0) > 0) {
-                g_object_set(G_OBJECT(impl->agent),
+                g_object_set(G_OBJECT(impl->agent.get()),
                              "stun-server", m_cfg.extra.value("stun_server", "").c_str(),
-                             "stun-server-port", static_cast<guint>(m_cfg.extra.value("stun_port", 0)),
-                             nullptr);
+                             "stun-server-port",
+                             static_cast<guint>(m_cfg.extra.value("stun_port", 0)), nullptr);
             }
             if (m_cfg.extra.value("include_loopback", true)) {
                 NiceAddress addr;
                 nice_address_init(&addr);
                 if (nice_address_set_from_string(&addr, "127.0.0.1")) {
-                    nice_agent_add_local_address(impl->agent, &addr);
+                    nice_agent_add_local_address(impl->agent.get(), &addr);
                 }
             }
-            impl->streamId = nice_agent_add_stream(impl->agent, 1);
+            impl->streamId = nice_agent_add_stream(impl->agent.get(), 1);
+            if (impl->streamId == 0) {
+                setupOk = false;
+                setupErr = "Failed to add libnice stream";
+                return;
+            }
             gchar* u = nullptr;
             gchar* p = nullptr;
-            nice_agent_get_local_credentials(impl->agent, impl->streamId, &u, &p);
-            if (u) {
-                localUfrag = u;
+            if (!nice_agent_get_local_credentials(impl->agent.get(), impl->streamId, &u, &p) ||
+                !u || !p) {
                 g_free(u);
-            }
-            if (p) {
-                localPwd = p;
                 g_free(p);
+                setupOk = false;
+                setupErr = "Failed to get libnice ICE credentials";
+                return;
             }
-            g_signal_connect(impl->agent, "new-candidate-full", G_CALLBACK(Impl::onCandidate),
-                             impl.get());
-            g_signal_connect(impl->agent, "candidate-gathering-done",
+            localUfrag = u;
+            localPwd = p;
+            g_free(u);
+            g_free(p);
+            g_signal_connect(impl->agent.get(), "new-candidate-full",
+                             G_CALLBACK(Impl::onCandidate), impl.get());
+            g_signal_connect(impl->agent.get(), "candidate-gathering-done",
                              G_CALLBACK(Impl::onGatherDone), impl.get());
-            g_signal_connect(impl->agent, "component-state-changed",
+            g_signal_connect(impl->agent.get(), "component-state-changed",
                              G_CALLBACK(Impl::onStateChanged), impl.get());
-            nice_agent_attach_recv(impl->agent, impl->streamId, 1, NiceLoop::instance().context(),
-                                   Impl::onRecv, impl.get());
-            nice_agent_gather_candidates(impl->agent, impl->streamId);
+            if (!nice_agent_attach_recv(impl->agent.get(), impl->streamId, 1, loopCtx,
+                                        Impl::onRecv, impl.get())) {
+                setupOk = false;
+                setupErr = "Failed to attach libnice receive handler";
+                return;
+            }
+            if (!nice_agent_gather_candidates(impl->agent.get(), impl->streamId)) {
+                setupOk = false;
+                setupErr = "Failed to start ICE candidate gathering";
+                return;
+            }
         });
 
+        if (!setupOk) {
+            emitState("error", 0, 0, 0, 0, "", setupErr);
+            m_running.store(false, std::memory_order_release);
+            return;
+        }
+        if (!active()) return;
+
         {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             std::unique_lock<std::mutex> lock(impl->candMutex);
-            impl->gatherCv.wait_for(lock, std::chrono::seconds(3),
-                                    [&] { return impl->gatherDone || !m_running.load(); });
+            while (!impl->gatherDone && active() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                impl->gatherCv.wait_for(lock, std::chrono::milliseconds(100));
+            }
         }
 
-        if (!m_running.load()) return;
+        if (!active()) return;
 
         std::vector<std::string> cands;
         {
@@ -1057,47 +1275,67 @@ bool WhepStreamIn::start() {
         auto reply = whepHttpRequest(http::verb::post, m_cfg.uri, token, offer, 8);
         if (!reply.error.empty() || (reply.status != 200 && reply.status != 201)) {
             emitState("error", 0, 0, 0, 0, "",
-                      !reply.error.empty() ? reply.error
-                                           : ("WHEP HTTP " + std::to_string(reply.status)));
-            m_running.store(false);
+                      !reply.error.empty()
+                          ? reply.error
+                          : ("WHEP HTTP " + std::to_string(reply.status)));
+            m_running.store(false, std::memory_order_release);
             return;
         }
 
         impl->resourceUrl = resolveLocation(m_cfg.uri, reply.location);
-        impl->answer = parseSdpAnswer(reply.body);
+        ParsedAnswer parsedAnswer;
+        std::string sdpError;
+        if (!parseSdpAnswer(reply.body, parsedAnswer, sdpError)) {
+            emitState("error", 0, 0, 0, 0, "", sdpError);
+            m_running.store(false, std::memory_order_release);
+            return;
+        }
+        if (parsedAnswer.fingerprint.empty()) {
+            emitState("error", 0, 0, 0, 0, "", "WHEP SDP missing DTLS fingerprint");
+            m_running.store(false, std::memory_order_release);
+            return;
+        }
+        impl->answer = std::move(parsedAnswer);
         impl->remoteFingerprint = impl->answer.fingerprint;
         impl->isDtlsClient = (impl->answer.setup != "active");
 
         NiceLoop::instance().runSync([&]() {
+            NiceAgent* a = impl->agent.get();
+            if (!a || impl->streamId == 0) return;
             if (!impl->answer.iceUfrag.empty() && !impl->answer.icePwd.empty()) {
-                nice_agent_set_remote_credentials(impl->agent, impl->streamId,
+                nice_agent_set_remote_credentials(a, impl->streamId,
                                                   impl->answer.iceUfrag.c_str(),
                                                   impl->answer.icePwd.c_str());
             }
-            GSList* clist = nullptr;
+            NiceCandidateListGuard clist;
             for (const auto& c : impl->answer.candidates) {
-                const std::string line = (c.rfind("a=", 0) == 0) ? c : ("a=" + c);
-                NiceCandidate* nc = nice_agent_parse_remote_candidate_sdp(
-                    impl->agent, impl->streamId, line.c_str());
-                if (nc) clist = g_slist_append(clist, nc);
+                const std::string line = c.rfind("a=", 0) == 0 ? c : ("a=" + c);
+                NiceCandidate* nc =
+                    nice_agent_parse_remote_candidate_sdp(a, impl->streamId, line.c_str());
+                if (nc) clist.list = g_slist_append(clist.list, nc);
             }
-            if (clist) {
-                nice_agent_set_remote_candidates(impl->agent, impl->streamId, 1, clist);
-                g_slist_free_full(clist, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+            if (clist.list) {
+                nice_agent_set_remote_candidates(a, impl->streamId, 1, clist.list);
             }
-            nice_agent_peer_candidate_gathering_done(impl->agent, impl->streamId);
+            nice_agent_peer_candidate_gathering_done(a, impl->streamId);
         });
 
         emitState("online", 0, 0, 0, 0, "webrtc", "");
 
         auto lastPli = std::chrono::steady_clock::now();
-        while (m_running.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            const auto now = std::chrono::steady_clock::now();
-            if (impl->dtlsReady.load() && m_decodedFrames.load() == 0 &&
-                now - lastPli > std::chrono::seconds(1)) {
-                impl->sendPli();
-                lastPli = now;
+        {
+            std::unique_lock<std::mutex> stopLock(m_stopMutex);
+            while (active()) {
+                m_stopCv.wait_for(stopLock, std::chrono::milliseconds(100), [&] {
+                    return !active();
+                });
+                if (!active()) break;
+                const auto now = std::chrono::steady_clock::now();
+                if (impl->dtlsReady.load() && m_decodedFrames.load() == 0 &&
+                    now - lastPli > std::chrono::seconds(1)) {
+                    impl->sendPli();
+                    lastPli = now;
+                }
             }
         }
         impl->cleanup();
@@ -1108,7 +1346,9 @@ bool WhepStreamIn::start() {
 }
 
 void WhepStreamIn::stop() {
+    m_thread.request_stop();
     m_running.store(false, std::memory_order_release);
+    m_stopCv.notify_all();
     if (m_thread.joinable()) {
         m_thread.join();
     }

@@ -5,6 +5,7 @@
 #define FRAMEDAG_CONTROL_PLANE_EVENT_NOTIFIER_H_
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -30,7 +31,7 @@ nlohmann::json buildWebhookPayload(const nlohmann::json& event,
 
 // Performs a synchronous HTTP/HTTPS POST of a JSON payload with optional
 // HMAC-SHA256 signature headers. Designed to be called from the dispatcher
-// worker thread.
+// worker thread. The optional shouldCancel callback is checked between phases.
 WebhookPostResult postEventWebhook(const std::string& url,
                                    const std::string& body,
                                    const std::string& secret,
@@ -38,7 +39,8 @@ WebhookPostResult postEventWebhook(const std::string& url,
                                    int timeoutMs,
                                    const std::string& eventId,
                                    const std::string& eventType,
-                                   const std::string& deliveryId);
+                                   const std::string& deliveryId,
+                                   const std::function<bool()>& shouldCancel = {});
 
 } // namespace framedag_cp
 

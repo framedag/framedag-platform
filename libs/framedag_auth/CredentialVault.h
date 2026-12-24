@@ -6,7 +6,9 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace framedag_auth {
 
@@ -15,22 +17,35 @@ namespace framedag_auth {
 // Backward compatible: decrypt() returns plaintext unchanged if not prefixed with "enc:v1:".
 class CredentialVault {
 public:
-    static constexpr const char* kPrefix = "enc:v1:";
+    static constexpr std::string_view kPrefix = "enc:v1:";
 
     CredentialVault() = default;
+    ~CredentialVault();
+
+    CredentialVault(const CredentialVault&) = delete;
+    CredentialVault& operator=(const CredentialVault&) = delete;
+    CredentialVault(CredentialVault&&) = delete;
+    CredentialVault& operator=(CredentialVault&&) = delete;
 
     // Loads 32-byte master key from env FRAMEDAG_CREDENTIAL_KEY (64 hex chars or 32 raw bytes)
     // or reads/generates keyFilePath with 0600 permissions.
     bool init(const std::string& keyFilePath, std::string& errorOut);
 
-    bool isInitialized() const { return m_initialized; }
+    bool isInitialized() const noexcept { return m_initialized; }
 
-    std::string encrypt(const std::string& plaintext) const;
-    bool decrypt(const std::string& stored, std::string& plaintextOut) const;
+    // Returns encrypted envelope, empty string for empty input, or std::nullopt on
+    // cryptographic failure / uninitialized vault. Callers MUST handle nullopt and
+    // never silently persist plaintext credentials.
+    std::optional<std::string> encrypt(std::string_view plaintext) const;
+    bool decrypt(std::string_view stored, std::string& plaintextOut) const;
 
-    static bool isEncrypted(const std::string& stored);
+    static bool isEncrypted(std::string_view stored) noexcept;
 
 private:
+    bool loadKeyFile(const std::string& keyFilePath, std::string& errorOut);
+    bool createKeyFile(const std::string& keyFilePath, std::string& errorOut);
+    void cleanse();
+
     bool m_initialized = false;
     std::array<uint8_t, 32> m_key{};
 };

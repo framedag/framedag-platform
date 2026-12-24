@@ -4,6 +4,7 @@
 #ifndef FRAMEDAG_STREAM_ISTREAM_IN_H_
 #define FRAMEDAG_STREAM_ISTREAM_IN_H_
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -12,10 +13,13 @@
 
 namespace framedag_engine {
 
-using PacketCallback = std::function<void(const EncodedVideoPacket&)>;
-using FrameCallback = std::function<void(std::shared_ptr<const framedag_core::ImageBuffer>, uint64_t seq)>;
+using FrameCallback =
+    std::function<void(std::shared_ptr<const framedag_core::ImageBuffer>, uint64_t seq)>;
 using StateCallback = std::function<void(const StreamStatusUpdate&)>;
 
+// Common interface implemented by all pull/push/WebRTC stream ingests.
+// Each implementation owns its worker thread(s); stop() must interrupt any
+// blocking I/O and join those threads before returning.
 class IStreamIn {
 public:
     virtual ~IStreamIn() = default;

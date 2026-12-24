@@ -10,17 +10,12 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 
-#include "FFmpegVideoDecoder.h"
 #include "IStreamIn.h"
 #include "TimeoutHandler.h"
-
-extern "C" {
-#include <libavcodec/bsf.h>
-#include <libavformat/avformat.h>
-}
 
 namespace framedag_engine {
 
@@ -49,8 +44,8 @@ public:
     static std::string buildEffectiveUri(const StreamConfig& cfg);
 
 private:
-    void receiveLoop();
-    void testPatternLoop();
+    void receiveLoop(std::stop_token stopToken);
+    void testPatternLoop(std::stop_token stopToken);
     void emitState(const std::string& status,
                    double fps = 0.0,
                    int64_t bitrateKbps = 0,
@@ -58,13 +53,13 @@ private:
                    int height = 0,
                    const std::string& codec = "",
                    const std::string& err = "");
-    static void interruptibleSleep(std::atomic<bool>& running, int totalMs);
+    static void interruptibleSleep(std::stop_token stopToken, int totalMs);
 
     StreamConfig m_cfg;
     std::atomic<bool> m_running{false};
     std::atomic<uint64_t> m_decodedFrames{0};
-    std::thread m_thread;
-    TimeoutHandler m_timeout;
+    std::jthread m_thread;
+    std::unique_ptr<TimeoutHandler> m_timeout;
 
     mutable std::mutex m_cbMutex;
     FrameCallback m_onFrame;

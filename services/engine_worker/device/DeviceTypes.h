@@ -12,6 +12,9 @@
 
 namespace framedag_device {
 
+// JSON fields are used as the protocol/API boundary representation; callers should
+// validate types before converting to typed protocol structures.
+
 struct DiscoveredDeviceInfo {
     std::string protocol; // hik_sadp | onvif | gb28181 | dahua_dhip | mdns | v4l2 | cidr
     std::string vendor;

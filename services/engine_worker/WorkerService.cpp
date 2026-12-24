@@ -4,9 +4,14 @@
 #include "WorkerService.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <numeric>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -121,26 +126,50 @@ void addBuiltInPseudoOperators(
     }
 }
 
-StreamConfig protoToStreamConfig(const framedag::worker::StreamConfigRequest& req)
+json parseJsonObjectOrEmpty(const std::string& text)
+{
+    if (text.empty()) return json::object();
+    auto j = json::parse(text, nullptr, false);
+    if (!j.is_discarded() && j.is_object()) return j;
+    return json::object();
+}
+
+template <typename Request>
+StreamConfig protoToStreamConfig(const Request& req)
 {
     StreamConfig cfg;
     cfg.streamId = req.stream_id();
     cfg.protocol = req.protocol().empty() ? "test_pattern" : req.protocol();
     cfg.uri = req.uri();
-    auto a = json::parse(req.auth_json(), nullptr, false);
-    if (!a.is_discarded() && a.is_object()) cfg.auth = std::move(a);
-    cfg.ingestMode = req.ingest_mode().empty() ? "pull" : req.ingest_mode();
-    cfg.lifecycleMode = req.lifecycle_mode().empty() ? "on_demand" : req.lifecycle_mode();
-    cfg.idleTimeoutSec = req.idle_timeout_sec() > 0 ? req.idle_timeout_sec() : 30;
-    cfg.preRollSec = std::max(0, req.pre_roll_sec());
-    auto rc = json::parse(req.reconnect_json(), nullptr, false);
-    if (!rc.is_discarded() && rc.is_object()) {
-        cfg.reconnectInitialMs = rc.value("initial_ms", 1000);
-        cfg.reconnectMaxMs = rc.value("max_ms", 30000);
-        cfg.reconnectMaxRetries = rc.value("max_retries", 0);
+    cfg.auth = parseJsonObjectOrEmpty(req.auth_json());
+    cfg.extra = parseJsonObjectOrEmpty(req.extra_json());
+    if constexpr (requires { req.ingest_mode(); }) {
+        cfg.ingestMode = req.ingest_mode().empty() ? "pull" : req.ingest_mode();
     }
-    auto ex = json::parse(req.extra_json(), nullptr, false);
-    if (!ex.is_discarded() && ex.is_object()) cfg.extra = std::move(ex);
+    if constexpr (requires { req.lifecycle_mode(); }) {
+        cfg.lifecycleMode =
+            req.lifecycle_mode().empty() ? "on_demand" : req.lifecycle_mode();
+    }
+    if constexpr (requires { req.idle_timeout_sec(); }) {
+        cfg.idleTimeoutSec = req.idle_timeout_sec() > 0 ? req.idle_timeout_sec() : 30;
+    }
+    if constexpr (requires { req.pre_roll_sec(); }) {
+        cfg.preRollSec = std::max(0, req.pre_roll_sec());
+    }
+    if constexpr (requires { req.reconnect_json(); }) {
+        const auto rc = parseJsonObjectOrEmpty(req.reconnect_json());
+        if (const auto it = rc.find("initial_ms");
+            it != rc.end() && it->is_number_integer()) {
+            cfg.reconnectInitialMs = it->template get<int>();
+        }
+        if (const auto it = rc.find("max_ms"); it != rc.end() && it->is_number_integer()) {
+            cfg.reconnectMaxMs = it->template get<int>();
+        }
+        if (const auto it = rc.find("max_retries");
+            it != rc.end() && it->is_number_integer()) {
+            cfg.reconnectMaxRetries = it->template get<int>();
+        }
+    }
     return cfg;
 }
 
@@ -185,13 +214,28 @@ bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
     if (!m_config.controlPlaneAddress.empty()) {
         auto ch = grpc::CreateChannel(
             m_config.controlPlaneAddress, grpc::InsecureChannelCredentials());
-        m_ctrlStub = framedag::worker::FrameDAGControlService::NewStub(ch);
+        std::shared_ptr<framedag::worker::FrameDAGControlService::Stub> stub(
+            framedag::worker::FrameDAGControlService::NewStub(ch).release());
+        std::lock_guard<std::mutex> lock(m_ctrlMutex);
+        m_ctrlStub = std::move(stub);
     }
     m_streamHub.setStatusCallback([this](const StreamStatusUpdate& st) {
         reportStreamStatusAsync(st);
     });
-    m_eventThread = std::thread([this] { eventSenderLoop(); });
+    m_eventThread = std::jthread([this](std::stop_token st) { eventSenderLoop(st); });
     return true;
+}
+
+std::shared_ptr<framedag::worker::FrameDAGControlService::Stub> WorkerService::controlStub() const
+{
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    return m_ctrlStub;
+}
+
+bool WorkerService::hasControlStub() const
+{
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    return static_cast<bool>(m_ctrlStub);
 }
 
 void WorkerService::fillOperators(
@@ -223,102 +267,113 @@ void WorkerService::fillOperators(
 void WorkerService::startHeartbeatLoop(uint16_t boundPort)
 {
     m_boundPort = boundPort;
-    if (!m_ctrlStub) return;
+    if (!hasControlStub()) return;
+    if (m_hbThread.joinable()) return;
+    m_hbThread = std::jthread([this](std::stop_token st) { heartbeatLoop(std::move(st)); });
+}
 
-    m_hbThread = std::thread([this] {
-        bool registered = false;
-        while (m_running.load(std::memory_order_acquire)) {
-            if (!registered) {
-                framedag::worker::WorkerInfo info;
-                info.set_worker_id(m_config.workerId);
-                info.set_host(m_config.grpcIp);
-                info.set_grpc_port(m_boundPort);
-                info.set_cpu_cores(std::max(1u, std::thread::hardware_concurrency()));
-                info.set_memory_total_mb(16384);
-                info.set_gpu_info("CPU (CUDA/TensorRT ready)");
-                {
-                    auto addBackend = [&](const std::string& b) {
-                        for (int i = 0; i < info.backends_size(); ++i) {
-                            if (info.backends(i) == b) return;
-                        }
-                        info.add_backends(b);
-                    };
-                    const auto ops = m_plugins.listOperators();
-                    bool hasCv = false;
-                    bool hasOrt = false;
-                    bool hasTrt = false;
-                    bool hasOv = false;
-                    bool hasPython = false;
-                    for (const auto& lo : ops) {
-                        const std::string id =
-                            (lo.descriptor && lo.descriptor->type_id) ? lo.descriptor->type_id : "";
-                        if (id.rfind("cv.", 0) == 0) hasCv = true;
-                        else if (id.rfind("ort.", 0) == 0) hasOrt = true;
-                        else if (id.rfind("trt.", 0) == 0) hasTrt = true;
-                        else if (id.rfind("ov.", 0) == 0) hasOv = true;
-                        else if (id.rfind("python.", 0) == 0) hasPython = true;
+void WorkerService::heartbeatLoop(std::stop_token st)
+{
+    bool registered = false;
+    while (m_running.load(std::memory_order_acquire) && !st.stop_requested()) {
+        if (!registered) {
+            framedag::worker::WorkerInfo info;
+            info.set_worker_id(m_config.workerId);
+            info.set_host(m_config.grpcIp);
+            info.set_grpc_port(m_boundPort);
+            info.set_cpu_cores(std::max(1u, std::thread::hardware_concurrency()));
+            info.set_memory_total_mb(16384);
+            info.set_gpu_info("CPU (CUDA/TensorRT ready)");
+            {
+                auto addBackend = [&](const std::string& b) {
+                    for (int i = 0; i < info.backends_size(); ++i) {
+                        if (info.backends(i) == b) return;
                     }
-                    if (hasCv) addBackend("opencv");
-                    if (hasOrt) {
-                        addBackend("ort_cpu");
-                        for (const auto& provider : framedag_ort::availableProviders()) {
-                            if (provider == "CUDAExecutionProvider") addBackend("ort_cuda");
-                            else if (provider == "TensorrtExecutionProvider") addBackend("ort_tensorrt");
-                            else if (provider == "OpenVINOExecutionProvider") addBackend("ort_openvino");
-                            else if (provider == "DmlExecutionProvider") addBackend("ort_directml");
-                            else if (provider == "ROCMExecutionProvider") addBackend("ort_rocm");
-                            else if (provider == "CoreMLExecutionProvider") addBackend("ort_coreml");
-                        }
-                    }
-                    if (hasTrt) addBackend("tensorrt");
-                    if (hasOv) addBackend("openvino");
-                    if (hasPython) addBackend("python_shm");
+                    info.add_backends(b);
+                };
+                const auto ops = m_plugins.listOperators();
+                bool hasCv = false;
+                bool hasOrt = false;
+                bool hasTrt = false;
+                bool hasOv = false;
+                bool hasPython = false;
+                for (const auto& lo : ops) {
+                    const std::string id =
+                        (lo.descriptor && lo.descriptor->type_id) ? lo.descriptor->type_id : "";
+                    if (id.starts_with("cv.")) hasCv = true;
+                    else if (id.starts_with("ort.")) hasOrt = true;
+                    else if (id.starts_with("trt.")) hasTrt = true;
+                    else if (id.starts_with("ov.")) hasOv = true;
+                    else if (id.starts_with("python.")) hasPython = true;
                 }
-                fillOperators(info.mutable_operators());
+                if (hasCv) addBackend("opencv");
+                if (hasOrt) {
+                    addBackend("ort_cpu");
+                    for (const auto& provider : framedag_ort::availableProviders()) {
+                        if (provider == "CUDAExecutionProvider") addBackend("ort_cuda");
+                        else if (provider == "TensorrtExecutionProvider") addBackend("ort_tensorrt");
+                        else if (provider == "OpenVINOExecutionProvider") addBackend("ort_openvino");
+                        else if (provider == "DmlExecutionProvider") addBackend("ort_directml");
+                        else if (provider == "ROCMExecutionProvider") addBackend("ort_rocm");
+                        else if (provider == "CoreMLExecutionProvider") addBackend("ort_coreml");
+                    }
+                }
+                if (hasTrt) addBackend("tensorrt");
+                if (hasOv) addBackend("openvino");
+                if (hasPython) addBackend("python_shm");
+            }
+            fillOperators(info.mutable_operators());
 
+            if (auto stub = controlStub()) {
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
                 framedag::common::StatusReply rep;
-                std::lock_guard<std::mutex> lock(m_ctrlMutex);
-                if (m_ctrlStub && m_ctrlStub->RegisterWorker(&ctx, info, &rep).ok() && rep.ok()) {
+                if (stub->RegisterWorker(&ctx, info, &rep).ok() && rep.ok()) {
                     registered = true;
                 }
-            } else {
-                double totalFps = 0.0;
-                int active = 0;
-                {
-                    std::lock_guard<std::mutex> dlock(m_deployMutex);
-                    active = static_cast<int>(m_deployments.size());
-                    for (const auto& [_, exec] : m_deployments) {
-                        totalFps += exec->currentFps();
-                    }
+            }
+        } else {
+            double totalFps = 0.0;
+            int active = 0;
+            std::vector<std::shared_ptr<DagExecutor>> execs;
+            {
+                std::lock_guard<std::mutex> dlock(m_deployMutex);
+                active = static_cast<int>(m_deployments.size());
+                execs.reserve(m_deployments.size());
+                for (const auto& [_, exec] : m_deployments) {
+                    if (exec) execs.push_back(exec);
                 }
-                const auto up = std::chrono::duration_cast<std::chrono::seconds>(
-                                    std::chrono::steady_clock::now() - m_startTime)
-                                    .count();
-                framedag::worker::HeartbeatRequest hb;
-                hb.set_worker_id(m_config.workerId);
-                hb.set_active_deployments(active);
-                hb.set_total_fps(totalFps);
-                hb.set_uptime_sec(up);
+            }
+            for (const auto& exec : execs) {
+                totalFps += exec->currentFps();
+            }
+            const auto up = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now() - m_startTime)
+                                .count();
+            framedag::worker::HeartbeatRequest hb;
+            hb.set_worker_id(m_config.workerId);
+            hb.set_active_deployments(active);
+            hb.set_total_fps(totalFps);
+            hb.set_uptime_sec(up);
+            if (auto stub = controlStub()) {
                 grpc::ClientContext ctx;
                 ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
                 framedag::common::StatusReply rep;
-                std::lock_guard<std::mutex> lock(m_ctrlMutex);
-                if (m_ctrlStub && !m_ctrlStub->Heartbeat(&ctx, hb, &rep).ok()) {
+                if (!stub->Heartbeat(&ctx, hb, &rep).ok()) {
                     registered = false;
                 }
             }
-            for (int i = 0; i < 20 && m_running.load(std::memory_order_acquire); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
         }
-    });
+        std::unique_lock<std::mutex> lock(m_hbMutex);
+        m_hbCv.wait_for(lock, std::chrono::seconds(2), [this, &st] {
+            return !m_running.load(std::memory_order_acquire) || st.stop_requested();
+        });
+    }
 }
 
 void WorkerService::reportEventAsync(const framedag::common::FrameDAGEvent& ev)
 {
-    if (!m_ctrlStub) return;
+    if (!hasControlStub()) return;
     {
         std::lock_guard<std::mutex> lock(m_eventMutex);
         constexpr size_t kMaxQueuedEvents = 4096;
@@ -330,35 +385,49 @@ void WorkerService::reportEventAsync(const framedag::common::FrameDAGEvent& ev)
     m_eventCv.notify_one();
 }
 
-void WorkerService::eventSenderLoop()
+void WorkerService::eventSenderLoop(std::stop_token stop)
 {
-    while (true) {
+    while (!stop.stop_requested()) {
+        bool isEvent = false;
         framedag::common::FrameDAGEvent ev;
+        framedag::common::StreamStatusEvent statusEv;
         {
             std::unique_lock<std::mutex> lock(m_eventMutex);
-            m_eventCv.wait(lock, [this] {
-                return !m_running.load(std::memory_order_acquire) || !m_eventQueue.empty();
+            m_eventCv.wait(lock, [this, &stop] {
+                return !m_running.load(std::memory_order_acquire) || stop.stop_requested() ||
+                       !m_eventQueue.empty() || !m_statusQueue.empty();
             });
-            if (!m_running.load(std::memory_order_acquire)) break;
-            if (m_eventQueue.empty()) continue;
-            ev = std::move(m_eventQueue.front());
-            m_eventQueue.pop_front();
+            if (!m_running.load(std::memory_order_acquire) || stop.stop_requested()) break;
+            if (!m_eventQueue.empty()) {
+                ev = std::move(m_eventQueue.front());
+                m_eventQueue.pop_front();
+                isEvent = true;
+            } else if (!m_statusQueue.empty()) {
+                statusEv = std::move(m_statusQueue.front());
+                m_statusQueue.pop_front();
+            } else {
+                continue;
+            }
         }
-        if (!m_ctrlStub) continue;
-        std::lock_guard<std::mutex> lock(m_ctrlMutex);
-        if (!m_ctrlStub) continue;
-        grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
-        framedag::common::StatusReply rep;
-        m_ctrlStub->ReportEvent(&ctx, ev, &rep);
+        auto stub = controlStub();
+        if (!stub) continue;
+        if (isEvent) {
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+            framedag::common::StatusReply rep;
+            stub->ReportEvent(&ctx, ev, &rep);
+        } else {
+            grpc::ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+            framedag::common::StatusReply rep;
+            stub->ReportStreamStatus(&ctx, statusEv, &rep);
+        }
     }
 }
 
 void WorkerService::reportStreamStatusAsync(const StreamStatusUpdate& st)
 {
-    if (!m_ctrlStub) return;
-    std::lock_guard<std::mutex> lock(m_ctrlMutex);
-    if (!m_ctrlStub) return;
+    if (!hasControlStub()) return;
     framedag::common::StreamStatusEvent ev;
     ev.set_stream_id(st.streamId);
     ev.set_worker_id(m_config.workerId);
@@ -370,31 +439,52 @@ void WorkerService::reportStreamStatusAsync(const StreamStatusUpdate& st)
     ev.set_codec(st.codec);
     ev.set_last_error(st.lastError);
     ev.set_timestamp_ms(st.timestampMs);
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    framedag::common::StatusReply rep;
-    m_ctrlStub->ReportStreamStatus(&ctx, ev, &rep);
+    {
+        std::lock_guard<std::mutex> lock(m_eventMutex);
+        constexpr size_t kMaxQueuedStatuses = 1024;
+        while (m_statusQueue.size() >= kMaxQueuedStatuses) {
+            m_statusQueue.pop_front();
+        }
+        m_statusQueue.push_back(std::move(ev));
+    }
+    m_eventCv.notify_one();
 }
 
 void WorkerService::shutdown()
 {
-    if (!m_running.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-    if (m_hbThread.joinable()) {
-        m_hbThread.join();
+    {
+        std::lock_guard<std::mutex> lock(m_eventMutex);
+        if (!m_running.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
     }
     m_eventCv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(m_hbMutex);
+    }
+    m_hbCv.notify_all();
+
+    if (m_hbThread.joinable()) {
+        m_hbThread.request_stop();
+        m_hbThread.join();
+    }
     if (m_eventThread.joinable()) {
         m_eventThread.join();
     }
     {
-        std::lock_guard<std::mutex> lock(m_deployMutex);
-        for (auto& [_, exec] : m_deployments) {
-            exec->stop();
-        }
-        m_deployments.clear();
+        std::lock_guard<std::mutex> lock(m_ctrlMutex);
+        m_ctrlStub.reset();
     }
+
+    std::unordered_map<std::string, std::shared_ptr<DagExecutor>> deployments;
+    {
+        std::lock_guard<std::mutex> lock(m_deployMutex);
+        deployments.swap(m_deployments);
+    }
+    for (auto& [_, exec] : deployments) {
+        if (exec) exec->stop();
+    }
+    m_streamHub.setStatusCallback({});
     m_streamHub.shutdown();
 }
 
@@ -466,13 +556,19 @@ grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
         return grpc::Status::OK;
     }
 
+    std::shared_ptr<DagExecutor> oldExec;
     {
         std::lock_guard<std::mutex> lock(m_deployMutex);
-        auto it = m_deployments.find(request->deployment_id());
-        if (it != m_deployments.end()) {
-            it->second->stop();
+        if (auto it = m_deployments.find(request->deployment_id());
+            it != m_deployments.end()) {
+            oldExec = it->second;
+            it->second = exec;
+        } else {
+            m_deployments[request->deployment_id()] = exec;
         }
-        m_deployments[request->deployment_id()] = std::move(exec);
+    }
+    if (oldExec && oldExec != exec) {
+        oldExec->stop();
     }
 
     response->set_ok(true);
@@ -596,10 +692,13 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
         Ort::AllocatorWithDefaultOptions alloc;
         json inNames = json::array();
         json inShapes = json::array();
+        const size_t inputCount = session->GetInputCount();
         std::vector<std::string> inNameStrs;
+        inNameStrs.reserve(inputCount);
         std::vector<std::vector<int64_t>> resolvedInShapes;
+        resolvedInShapes.reserve(inputCount);
 
-        for (size_t i = 0; i < session->GetInputCount(); ++i) {
+        for (size_t i = 0; i < inputCount; ++i) {
             auto name = session->GetInputNameAllocated(i, alloc);
             inNameStrs.emplace_back(name.get());
             inNames.push_back(name.get());
@@ -613,13 +712,15 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
                     else shape[d] = 3;
                 }
             }
-            resolvedInShapes.push_back(shape);
+            resolvedInShapes.push_back(std::move(shape));
         }
 
         json outNames = json::array();
         json outShapes = json::array();
+        const size_t outputCount = session->GetOutputCount();
         std::vector<std::string> outNameStrs;
-        for (size_t i = 0; i < session->GetOutputCount(); ++i) {
+        outNameStrs.reserve(outputCount);
+        for (size_t i = 0; i < outputCount; ++i) {
             auto name = session->GetOutputNameAllocated(i, alloc);
             outNameStrs.emplace_back(name.get());
             outNames.push_back(name.get());
@@ -627,8 +728,11 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
         }
 
         std::vector<const char*> inPtrs;
+        inPtrs.reserve(inNameStrs.size());
         std::vector<std::vector<float>> buffers;
+        buffers.reserve(inNameStrs.size());
         std::vector<Ort::Value> tensors;
+        tensors.reserve(inNameStrs.size());
         Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         for (size_t i = 0; i < inNameStrs.size(); ++i) {
             inPtrs.push_back(inNameStrs[i].c_str());
@@ -640,6 +744,7 @@ grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
                 resolvedInShapes[i].data(), resolvedInShapes[i].size()));
         }
         std::vector<const char*> outPtrs;
+        outPtrs.reserve(outNameStrs.size());
         for (const auto& s : outNameStrs) outPtrs.push_back(s.c_str());
 
         const int warmup = std::clamp(request->warmup_runs(), 0, 20);
@@ -688,7 +793,8 @@ grpc::Status WorkerService::StreamOverlay(
     grpc::ServerWriter<framedag::worker::OverlayFrame>* writer)
 {
     uint64_t lastFrameId = 0;
-    while (!context->IsCancelled() && m_running.load(std::memory_order_acquire)) {
+    while (!(context && context->IsCancelled()) &&
+           m_running.load(std::memory_order_acquire)) {
         std::shared_ptr<DagExecutor> exec;
         {
             std::lock_guard<std::mutex> lock(m_deployMutex);
@@ -698,29 +804,33 @@ grpc::Status WorkerService::StreamOverlay(
         if (!exec) {
             return grpc::Status(grpc::StatusCode::NOT_FOUND, "deployment not running");
         }
-        auto snap = exec->latestSnapshot();
-        if (snap.frameId > lastFrameId && !snap.jpeg.empty()) {
-            lastFrameId = snap.frameId;
-            framedag::worker::OverlayFrame out;
-            out.set_deployment_id(request->deployment_id());
-            out.set_frame_id(snap.frameId);
-            out.set_timestamp_ms(snap.timestampMs);
-            out.set_width(snap.width);
-            out.set_height(snap.height);
-            out.set_fps(snap.fps);
-            out.set_dropped_frames(snap.droppedFrames);
-            out.set_preview_jpeg(snap.jpeg.data(), snap.jpeg.size());
-            out.set_annotations_json(snap.annotationsJson);
-            out.set_node_timings_json(snap.nodeTimingsJson);
-            out.set_activation_state(snap.activationState);
-            out.set_activation_reason(snap.activationReason);
-            out.set_alert_enabled(snap.alertEnabled);
-            for (const auto& ev : snap.events) {
-                *out.add_events() = ev;
-            }
-            if (!writer->Write(out)) break;
+        // Cheap frame-id check returns the shared immutable snapshot without
+        // copying JPEG/annotations unless a new frame actually arrived.
+        std::shared_ptr<const OverlaySnapshot> snap;
+        if (!exec->latestSnapshotIfNewer(lastFrameId, snap) || !snap ||
+            snap->jpeg.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            continue;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        lastFrameId = snap->frameId;
+        framedag::worker::OverlayFrame out;
+        out.set_deployment_id(request->deployment_id());
+        out.set_frame_id(snap->frameId);
+        out.set_timestamp_ms(snap->timestampMs);
+        out.set_width(snap->width);
+        out.set_height(snap->height);
+        out.set_fps(snap->fps);
+        out.set_dropped_frames(snap->droppedFrames);
+        out.set_preview_jpeg(snap->jpeg.data(), snap->jpeg.size());
+        out.set_annotations_json(snap->annotationsJson);
+        out.set_node_timings_json(snap->nodeTimingsJson);
+        out.set_activation_state(snap->activationState);
+        out.set_activation_reason(snap->activationReason);
+        out.set_alert_enabled(snap->alertEnabled);
+        for (const auto& ev : snap->events) {
+            *out.add_events() = ev;
+        }
+        if (!writer->Write(out)) break;
     }
     return grpc::Status::OK;
 }
@@ -729,14 +839,7 @@ grpc::Status WorkerService::ProbeStream(grpc::ServerContext*,
                                         const framedag::worker::ProbeStreamRequest* request,
                                         framedag::worker::ProbeStreamReply* response)
 {
-    StreamConfig cfg;
-    cfg.streamId = request->stream_id();
-    cfg.protocol = request->protocol().empty() ? "test_pattern" : request->protocol();
-    cfg.uri = request->uri();
-    auto a = json::parse(request->auth_json(), nullptr, false);
-    if (!a.is_discarded() && a.is_object()) cfg.auth = std::move(a);
-    auto ex = json::parse(request->extra_json(), nullptr, false);
-    if (!ex.is_discarded() && ex.is_object()) cfg.extra = std::move(ex);
+    StreamConfig cfg = protoToStreamConfig(*request);
     if (cfg.protocol == "whep") cfg.ingestMode = "webrtc";
 
     StreamProbeInfo info;
@@ -788,7 +891,9 @@ grpc::Status WorkerService::StreamPreview(
     grpc::ServerWriter<framedag::worker::OverlayFrame>* writer)
 {
     const std::string sid = request->stream_id();
-    auto sub = m_streamHub.subscribe(sid, StreamSubscriberOptions{10, 2, true}, nullptr);
+    auto sub = m_streamHub.subscribe(
+        sid, StreamSubscriberOptions{.targetFps = 10, .queueCapacity = 2, .dropOldest = true},
+        nullptr);
     if (!sub) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND, "stream not active");
     }
@@ -798,7 +903,8 @@ grpc::Status WorkerService::StreamPreview(
         ~UnsubGuard() { hub->unsubscribe(sub); }
     } guard{&m_streamHub, sub};
 
-    while (!context->IsCancelled() && m_running.load(std::memory_order_acquire)) {
+    while (!(context && context->IsCancelled()) &&
+           m_running.load(std::memory_order_acquire)) {
         HubFrame hf;
         if (!sub->pop(hf, 200)) continue;
         if (!hf.image || hf.image->empty()) continue;
@@ -867,10 +973,32 @@ grpc::Status WorkerService::ScanDevices(
         }
     }
 
-    std::mutex wMutex;
-    framedag_device::DeviceScannerHub::scan(
-        opts, [&](const framedag_device::DiscoveredDeviceInfo& d) {
-            if (context->IsCancelled()) return;
+    // DeviceScannerHub invokes onFound while holding its internal discovery
+    // deduplication lock. Enqueue discovered devices here and perform the
+    // potentially blocking gRPC writer->Write() calls on a dedicated thread.
+    std::mutex queueMutex;
+    std::condition_variable queueCv;
+    std::deque<framedag_device::DiscoveredDeviceInfo> queue;
+    bool scanDone = false;
+    std::atomic<bool> writeOk{true};
+
+    std::jthread writerThread([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            framedag_device::DiscoveredDeviceInfo d;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                queueCv.wait(lock, [&] {
+                    return scanDone || stop.stop_requested() || !queue.empty();
+                });
+                if (stop.stop_requested() || (queue.empty() && scanDone)) break;
+                if (!writeOk.load(std::memory_order_acquire)) break;
+                d = std::move(queue.front());
+                queue.pop_front();
+            }
+            if (context && context->IsCancelled()) {
+                writeOk.store(false, std::memory_order_release);
+                break;
+            }
             framedag::common::DiscoveredDevice out;
             out.set_protocol(d.protocol);
             out.set_vendor(d.vendor);
@@ -886,9 +1014,39 @@ grpc::Status WorkerService::ScanDevices(
             out.set_activated(d.activated);
             out.set_channel_count(d.channelCount);
             out.set_extra_json(d.extra.dump());
-            std::lock_guard<std::mutex> lock(wMutex);
-            writer->Write(out);
-        });
+            if (!writer->Write(out)) {
+                writeOk.store(false, std::memory_order_release);
+                break;
+            }
+        }
+    });
+
+    const auto finishScan = [&] {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            scanDone = true;
+        }
+        queueCv.notify_all();
+    };
+
+    try {
+        framedag_device::DeviceScannerHub::scan(
+            opts, [&](const framedag_device::DiscoveredDeviceInfo& d) {
+                if (!writeOk.load(std::memory_order_acquire)) return;
+                {
+                    std::lock_guard<std::mutex> lock(queueMutex);
+                    if (!writeOk.load(std::memory_order_acquire)) return;
+                    queue.push_back(d);
+                }
+                queueCv.notify_one();
+            });
+    } catch (...) {
+        finishScan();
+        if (writerThread.joinable()) writerThread.join();
+        throw;
+    }
+    finishScan();
+    if (writerThread.joinable()) writerThread.join();
     return grpc::Status::OK;
 }
 

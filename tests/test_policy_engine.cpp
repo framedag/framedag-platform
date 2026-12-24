@@ -1,21 +1,64 @@
 #include <gtest/gtest.h>
 
-#include <ctime>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "PolicyEngine.h"
 #include "stream/MotionDetector.h"
+#include "test_support.h"
 
 namespace {
-int64_t makeUtcEpochMs(int year, int month, int day, int hour, int minute) {
-    std::tm t{};
-    t.tm_year = year - 1900;
-    t.tm_mon = month - 1;
-    t.tm_mday = day;
-    t.tm_hour = hour;
-    t.tm_min = minute;
-    return static_cast<int64_t>(timegm(&t)) * 1000LL;
+
+int64_t makeUtcEpochMs(int y, int monthValue, int dayValue, int hour, int minute) {
+    using namespace std::chrono;
+    const year_month_day ymd{
+        year{y},
+        month{static_cast<unsigned>(monthValue)},
+        day{static_cast<unsigned>(dayValue)},
+    };
+    const sys_days date{ymd};
+    const auto tp = date + hours{hour} + minutes{minute};
+    return duration_cast<milliseconds>(tp.time_since_epoch()).count();
 }
+
+nlohmann::json makeSmartPolicy() {
+    return {
+        {"id", "pol_1"},
+        {"timezone", "UTC"},
+        {"action_mode", "compute_gate"},
+        {"active_fps", 15},
+        {"standby_fps", 1},
+        {"logic", "ANY"},
+        {"rules",
+         nlohmann::json::array({
+             {{"id", "ext"},
+              {"type", "external_event"},
+              {"event_types", {"plc.start"}},
+              {"source_filter", "line-*"},
+              {"hold_sec", 10},
+              {"cooldown_sec", 5},
+              {"pre_roll_sec", 2}},
+             {{"id", "cas"},
+              {"type", "upstream_framedag_event"},
+              {"source_deployment_id", "dep_gate"},
+              {"event_kinds", {"zone_intrusion"}},
+              {"min_confidence", 0.5},
+              {"hold_sec", 20}},
+         })},
+    };
+}
+
+nlohmann::json makeDeployments() {
+    return nlohmann::json::array({
+        {{"id", "dep_1"}, {"streamId", "s1"}, {"policyId", "pol_1"}},
+    });
+}
+
 } // namespace
 
 TEST(PolicyEngineTest, OvernightWindowAndExcludeDatesAndTimezone) {
@@ -41,78 +84,89 @@ TEST(PolicyEngineTest, OvernightWindowAndExcludeDatesAndTimezone) {
         rule, "Asia/Shanghai", makeUtcEpochMs(2026, 10, 1, 13, 0)));
 }
 
-TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
+TEST(PolicyEngineTest, ExternalTriggerLatchHoldAndCooldown) {
+    using namespace std::chrono_literals;
     framedag_cp::PolicyEngine pe;
-    nlohmann::json polSmart = {
-        {"id", "pol_1"},
-        {"timezone", "UTC"},
-        {"action_mode", "compute_gate"},
-        {"active_fps", 15},
-        {"standby_fps", 1},
-        {"logic", "ANY"},
-        {"rules",
-         nlohmann::json::array({
-             {{"id", "ext"},
-              {"type", "external_event"},
-              {"event_types", {"plc.start"}},
-              {"source_filter", "line-*"},
-              {"hold_sec", 10},
-              {"cooldown_sec", 5},
-              {"pre_roll_sec", 2}},
-             {{"id", "cas"},
-              {"type", "upstream_framedag_event"},
-              {"source_deployment_id", "dep_gate"},
-              {"event_kinds", {"zone_intrusion"}},
-              {"min_confidence", 0.5},
-              {"hold_sec", 20}},
-         })},
-    };
-    nlohmann::json deps = nlohmann::json::array({
-        {{"id", "dep_1"}, {"streamId", "s1"}, {"policyId", "pol_1"}},
-    });
-    nlohmann::json polMap = {{"pol_1", polSmart}};
+    const nlohmann::json polSmart = makeSmartPolicy();
+    const nlohmann::json deps = makeDeployments();
+    const nlohmann::json polMap = {{"pol_1", polSmart}};
 
     const int64_t t0 = 1790000000000LL;
+    const auto at = [t0](std::chrono::seconds offset) {
+        return t0 + std::chrono::duration_cast<std::chrono::milliseconds>(offset).count();
+    };
+
     auto e0 = pe.evaluate("dep_1", polSmart, true, {}, t0);
     EXPECT_EQ(e0.activationState, "STANDBY");
     EXPECT_FALSE(e0.active);
 
     // Non-matching source filter ignored
-    framedag_cp::ExternalTriggerEvent bad{"plc.start", "other-1", "s1", "", {}, t0};
+    const framedag_cp::ExternalTriggerEvent bad{
+        .eventType = "plc.start",
+        .source = "other-1",
+        .streamId = "s1",
+        .deploymentId = "",
+        .payload = nlohmann::json::object(),
+        .timestampMs = t0,
+    };
     EXPECT_TRUE(pe.fireExternalTrigger(bad, deps, polMap, t0).empty());
 
     // Matching trigger wakes deployment + requests pre-roll flush
-    framedag_cp::ExternalTriggerEvent ok{"plc.start", "line-A", "s1", "", {}, t0};
+    const framedag_cp::ExternalTriggerEvent ok{
+        .eventType = "plc.start",
+        .source = "line-A",
+        .streamId = "s1",
+        .deploymentId = "",
+        .payload = nlohmann::json::object(),
+        .timestampMs = t0,
+    };
     ASSERT_EQ(pe.fireExternalTrigger(ok, deps, polMap, t0).size(), 1u);
-    auto e1 = pe.evaluate("dep_1", polSmart, true, {}, t0 + 1000);
+    auto e1 = pe.evaluate("dep_1", polSmart, true, {}, at(1s));
     EXPECT_EQ(e1.activationState, "ACTIVE");
     EXPECT_TRUE(e1.active);
     EXPECT_TRUE(e1.flushPreRoll);
 
     // After hold_sec (10s) expires -> STANDBY
-    auto e2 = pe.evaluate("dep_1", polSmart, true, {}, t0 + 12000);
+    auto e2 = pe.evaluate("dep_1", polSmart, true, {}, at(12s));
     EXPECT_EQ(e2.activationState, "STANDBY");
 
     // Re-trigger during cooldown (12s < 10+5=15s) suppressed
-    EXPECT_TRUE(pe.fireExternalTrigger(ok, deps, polMap, t0 + 12000).empty());
+    EXPECT_TRUE(pe.fireExternalTrigger(ok, deps, polMap, at(12s)).empty());
+}
+
+TEST(PolicyEngineTest, UpstreamCascadeManualSuppressAndOffline) {
+    using namespace std::chrono_literals;
+    framedag_cp::PolicyEngine pe;
+    const nlohmann::json polSmart = makeSmartPolicy();
+    const nlohmann::json deps = makeDeployments();
+    const nlohmann::json polMap = {{"pol_1", polSmart}};
+    const int64_t t0 = 1790000000000LL;
+    const auto at = [t0](std::chrono::seconds offset) {
+        return t0 + std::chrono::duration_cast<std::chrono::milliseconds>(offset).count();
+    };
 
     // Upstream FrameDAG event cascade wakes dep_1
-    auto woken = pe.onFrameDAGEvent("dep_gate", "zone_intrusion", 0.85, deps, polMap, t0 + 20000);
+    auto woken = pe.onFrameDAGEvent("dep_gate", "zone_intrusion", 0.85, deps, polMap, at(20s));
     ASSERT_EQ(woken.size(), 1u);
     EXPECT_EQ(woken[0], "dep_1");
-    auto e3 = pe.evaluate("dep_1", polSmart, true, {}, t0 + 21000);
+    auto e3 = pe.evaluate("dep_1", polSmart, true, {}, at(21s));
     EXPECT_EQ(e3.activationState, "ACTIVE");
 
     // Manual suppress overrides active policy until TTL expires
-    nlohmann::json sup = {{"mode", "suppress"}, {"expires_at_ms", t0 + 25000}};
-    auto eSup = pe.evaluate("dep_1", polSmart, true, sup, t0 + 22000);
+    nlohmann::json sup = {{"mode", "suppress"}, {"expires_at_ms", at(25s)}};
+    auto eSup = pe.evaluate("dep_1", polSmart, true, sup, at(22s));
     EXPECT_EQ(eSup.activationState, "MANUAL_SUPPRESSED");
     EXPECT_FALSE(eSup.alertEnabled);
 
     // Stream offline suspends deployment
-    auto eOff = pe.evaluate("dep_1", polSmart, false, {}, t0 + 22000);
+    auto eOff = pe.evaluate("dep_1", polSmart, false, {}, at(22s));
     EXPECT_EQ(eOff.activationState, "SUSPENDED_OFFLINE");
     EXPECT_FALSE(eOff.active);
+}
+
+TEST(PolicyEngineTest, SimulationModesAndUriMasking) {
+    const nlohmann::json polSmart = makeSmartPolicy();
+    const int64_t t0 = 1790000000000LL;
 
     // alert_gate keeps active=true while muting alerts
     auto polAlert = polSmart;
@@ -130,17 +184,20 @@ TEST(PolicyEngineTest, ExternalTriggerLatchCooldownCascadeAndModes) {
     EXPECT_EQ(simFps.targetFps, 2);
 
     // URI credential masking
-    EXPECT_EQ(framedag_cp::PolicyEngine::maskUriCredentials("rtsp://admin:secret@10.0.0.5:554/ch1"),
+    EXPECT_EQ(framedag_cp::PolicyEngine::maskUriCredentials(
+                  "rtsp://admin:secret@10.0.0.5:554/ch1"),
               "rtsp://***:***@10.0.0.5:554/ch1");
 }
 
 TEST(PolicyEngineTest, MotionDetectorStaticVsMoving) {
     framedag_engine::MotionDetector md;
-    framedag_engine::MotionConfig cfg;
-    cfg.enabled = true;
-    cfg.sensitivity = 0.15;
-    cfg.minAreaRatio = 0.02;
-    cfg.holdSec = 5;
+    const framedag_engine::MotionConfig cfg{
+        .enabled = true,
+        .sensitivity = 0.15,
+        .minAreaRatio = 0.02,
+        .holdSec = 5,
+        .roi = {},
+    };
     md.configure(cfg);
 
     cv::Mat bg(240, 320, CV_8UC3, cv::Scalar(30, 30, 30));

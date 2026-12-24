@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <memory>
 
 #include <opencv2/imgproc.hpp>
 
 namespace framedag_infer {
 
-void copyErr(char* errBuf, size_t len, const std::string& msg)
+void copyErr(char* errBuf, size_t len, std::string_view msg)
 {
     if (!errBuf || len == 0) return;
     const size_t n = std::min(len - 1, msg.size());
@@ -19,12 +21,12 @@ void copyErr(char* errBuf, size_t len, const std::string& msg)
     errBuf[n] = '\0';
 }
 
-char* dupCString(const std::string& s)
+char* dupCString(std::string_view s)
 {
-    char* p = new char[s.size() + 1];
-    std::memcpy(p, s.data(), s.size());
+    auto p = std::make_unique<char[]>(s.size() + 1);
+    if (!s.empty()) std::memcpy(p.get(), s.data(), s.size());
     p[s.size()] = '\0';
-    return p;
+    return p.release();
 }
 
 void releaseOutput(FrameDAGFrameContext* ctx)
@@ -32,6 +34,38 @@ void releaseOutput(FrameDAGFrameContext* ctx)
     if (!ctx) return;
     delete[] ctx->out_annotations_json;
     ctx->out_annotations_json = nullptr;
+    delete[] ctx->out_image_data;
+    ctx->out_image_data = nullptr;
+    ctx->out_width = 0;
+    ctx->out_height = 0;
+    ctx->out_channels = 0;
+    ctx->out_stride = 0;
+}
+
+bool validateImageView(const FrameDAGImageView& image, std::string* errorOut)
+{
+    auto fail = [&](std::string_view msg) {
+        if (errorOut) *errorOut = std::string(msg);
+        return false;
+    };
+    if (!image.data) return fail("empty input image");
+    if (image.width <= 0 || image.height <= 0) return fail("invalid image dimensions");
+    if (image.channels != 1 && image.channels != 3) return fail("unsupported image channels");
+    if (image.stride < image.width * image.channels) return fail("invalid image stride");
+    switch (image.format) {
+        case FRAMEDAG_PIX_BGR8:
+        case FRAMEDAG_PIX_RGB8:
+            if (image.channels != 3) return fail("expected 3-channel image");
+            return true;
+        case FRAMEDAG_PIX_GRAY8:
+            if (image.channels != 1) return fail("expected 1-channel image");
+            return true;
+        case FRAMEDAG_PIX_FLOAT32_CHW:
+        case FRAMEDAG_PIX_NV12:
+        case FRAMEDAG_PIX_I420:
+            return fail("unsupported image pixel format (expected BGR8/RGB8/GRAY8)");
+    }
+    return fail("unknown image pixel format");
 }
 
 nlohmann::json parseAnnotations(const char* jsonStr)
@@ -102,6 +136,13 @@ void prepareLetterboxNchw(const cv::Mat& srcBgr,
                           int& padXOut,
                           int& padYOut)
 {
+    if (srcBgr.empty() || targetW <= 0 || targetH <= 0) {
+        nchwOut.clear();
+        scaleOut = 1.0f;
+        padXOut = 0;
+        padYOut = 0;
+        return;
+    }
     const float r = std::min(static_cast<float>(targetW) / srcBgr.cols,
                              static_cast<float>(targetH) / srcBgr.rows);
     const int newW = std::max(1, static_cast<int>(std::round(srcBgr.cols * r)));
@@ -186,11 +227,12 @@ void appendYoloDetections(nlohmann::json& ann,
                           int padY,
                           const std::string& idPrefix)
 {
-    if (!outPtr) return;
+    if (!outPtr || scale <= 0.0f || srcWidth <= 0 || srcHeight <= 0) return;
     std::vector<RawDet> rawDets;
-    if (shape.size() == 3 && shape[2] == 6) {
+    if (shape.size() == 3 && shape[2] == 6 && shape[0] > 0 && shape[1] > 0) {
         // [1, N, 6] => x1, y1, x2, y2, score, class_id
         const int64_t n = shape[1];
+        if (n > std::numeric_limits<int64_t>::max() / 6) return;
         for (int64_t i = 0; i < n; ++i) {
             const float* row = outPtr + i * 6;
             const float sc = row[4];
@@ -204,11 +246,12 @@ void appendYoloDetections(nlohmann::json& ann,
             d.classId = static_cast<int>(std::round(row[5]));
             rawDets.push_back(d);
         }
-    } else if (shape.size() == 3 && shape[1] >= 5) {
+    } else if (shape.size() == 3 && shape[1] >= 5 && shape[0] > 0 && shape[2] > 0) {
         // YOLOv8/11 [1, 4+C, N]
         const int64_t dims = shape[1];
         const int64_t numClasses = dims - 4;
         const int64_t n = shape[2];
+        if (dims > std::numeric_limits<int64_t>::max() / n) return;
         for (int64_t i = 0; i < n; ++i) {
             int bestCls = 0;
             float bestScore = 0.0f;
@@ -257,16 +300,17 @@ void appendYoloDetections(nlohmann::json& ann,
 }
 
 void appendTop1Classification(nlohmann::json& ann,
-                              const float* data,
-                              size_t total,
+                              std::span<const float> data,
                               const std::vector<std::string>& labels)
 {
-    if (!data || total == 0) return;
+    if (data.empty()) return;
+    const float* ptr = data.data();
+    const size_t total = data.size();
     size_t bestIdx = 0;
     float bestVal = -1e9f;
     for (size_t i = 0; i < total; ++i) {
-        if (data[i] > bestVal) {
-            bestVal = data[i];
+        if (ptr[i] > bestVal) {
+            bestVal = ptr[i];
             bestIdx = i;
         }
     }
@@ -278,6 +322,16 @@ void appendTop1Classification(nlohmann::json& ann,
         {"score", bestVal},
     });
 }
+
+void appendTop1Classification(nlohmann::json& ann,
+                              const float* data,
+                              size_t total,
+                              const std::vector<std::string>& labels)
+{
+    if (!data || total == 0) return;
+    appendTop1Classification(ann, std::span<const float>(data, total), labels);
+}
+
 
 void appendInferenceRun(nlohmann::json& ann,
                         const std::string& operatorType,

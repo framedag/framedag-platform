@@ -5,12 +5,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <regex>
 #include <set>
+#include <limits>
+#include <string_view>
 #include <sstream>
+#include <stop_token>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
@@ -55,15 +61,22 @@ int64_t nowMs() {
         .count();
 }
 
-std::string urlDecode(const std::string& s) {
+int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string urlDecode(std::string_view s) {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '%' && i + 2 < s.size()) {
-            int val = 0;
-            std::istringstream iss(s.substr(i + 1, 2));
-            if (iss >> std::hex >> val) {
-                out.push_back(static_cast<char>(val));
+            const int hi = hexNibble(s[i + 1]);
+            const int lo = hexNibble(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
                 i += 2;
                 continue;
             }
@@ -76,43 +89,79 @@ std::string urlDecode(const std::string& s) {
     return out;
 }
 
-std::unordered_map<std::string, std::string> parseQuery(const std::string& query) {
-    std::unordered_map<std::string, std::string> out;
+QueryMap parseQuery(std::string_view query) {
+    QueryMap out;
     size_t start = 0;
     while (start < query.size()) {
-        size_t amp = query.find('&', start);
-        std::string pair =
-            query.substr(start, amp == std::string::npos ? std::string::npos : amp - start);
-        size_t eq = pair.find('=');
-        if (eq != std::string::npos) {
+        const size_t amp = query.find('&', start);
+        const std::string_view pair =
+            query.substr(start, amp == std::string_view::npos ? std::string_view::npos : amp - start);
+        const size_t eq = pair.find('=');
+        if (eq != std::string_view::npos) {
             out[urlDecode(pair.substr(0, eq))] = urlDecode(pair.substr(eq + 1));
         } else if (!pair.empty()) {
             out[urlDecode(pair)] = "";
         }
-        if (amp == std::string::npos) break;
+        if (amp == std::string_view::npos) break;
         start = amp + 1;
     }
     return out;
 }
 
-std::string extractCookie(const std::string& cookieHeader, const std::string& name) {
+std::string extractCookie(std::string_view cookieHeader, std::string_view name) {
     size_t pos = 0;
     while (pos < cookieHeader.size()) {
-        size_t semi = cookieHeader.find(';', pos);
-        std::string item = cookieHeader.substr(
-            pos, semi == std::string::npos ? std::string::npos : semi - pos);
-        size_t start = item.find_first_not_of(" \t");
-        if (start != std::string::npos) {
+        const size_t semi = cookieHeader.find(';', pos);
+        std::string_view item = cookieHeader.substr(
+            pos, semi == std::string_view::npos ? std::string_view::npos : semi - pos);
+        const size_t start = item.find_first_not_of(" \t");
+        if (start != std::string_view::npos) {
             item = item.substr(start);
-            size_t eq = item.find('=');
-            if (eq != std::string::npos && item.substr(0, eq) == name) {
-                return item.substr(eq + 1);
+            const size_t eq = item.find('=');
+            if (eq != std::string_view::npos && item.substr(0, eq) == name) {
+                return std::string(item.substr(eq + 1));
             }
         }
-        if (semi == std::string::npos) break;
+        if (semi == std::string_view::npos) break;
         pos = semi + 1;
     }
     return {};
+}
+
+std::string queryValue(const QueryMap& query, std::string_view key, std::string fallback = {}) {
+    const auto it = query.find(std::string(key));
+    if (it == query.end()) return fallback;
+    return it->second;
+}
+
+std::string jStr(const nlohmann::json& j, const char* key, const std::string& fallback = {}) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_string()) return fallback;
+    return it->get<std::string>();
+}
+
+int jInt(const nlohmann::json& j, const char* key, int fallback) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number_integer()) return fallback;
+    return it->get<int>();
+}
+
+int64_t jInt64(const nlohmann::json& j, const char* key, int64_t fallback) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number_integer()) return fallback;
+    return it->get<int64_t>();
+}
+
+ControlPlaneConfig finalizeConfig(ControlPlaneConfig cfg) {
+    cfg.finalizeDefaults();
+    return cfg;
+}
+
+void setRpcDeadline(grpc::ClientContext& ctx, std::chrono::milliseconds timeout) {
+    ctx.set_deadline(std::chrono::system_clock::now() + timeout);
 }
 
 std::string readFileBytes(const std::string& path) {
@@ -371,7 +420,7 @@ bool AuthPrincipal::hasScope(const std::string& scope) const {
 }
 
 ControlPlaneServer::ControlPlaneServer(ControlPlaneConfig cfg)
-    : m_cfg(std::move(cfg)), m_store(m_cfg.dbPath) {}
+    : m_cfg(finalizeConfig(std::move(cfg))), m_store(m_cfg.dbPath) {}
 
 ControlPlaneServer::~ControlPlaneServer() {
     stop();
@@ -445,31 +494,44 @@ bool ControlPlaneServer::start(std::string& errorOut) {
         m_gbServer->setRegisterCallback([this](const Gb28181DeviceSession& sess) {
             auto existing = m_store.findDeviceByFingerprint("", "", sess.gbDeviceId, false);
             if (existing) {
-                m_store.updateDeviceStatus(existing->value("id", ""), "online", sess.lastRegisterMs);
+                if (!m_store.updateDeviceStatus(existing->value("id", ""), "online",
+                                                sess.lastRegisterMs)) {
+                    spdlog::warn("Failed to persist GB28181 online status for {}", sess.gbDeviceId);
+                }
                 if (existing->value("host", "") != sess.remoteIp) {
-                    m_store.updateDevice(existing->value("id", ""), {{"host", sess.remoteIp}, {"port", sess.remotePort}});
+                    if (!m_store.updateDevice(existing->value("id", ""),
+                                              {{"host", sess.remoteIp},
+                                               {"port", sess.remotePort}})) {
+                        spdlog::warn("Failed to update GB28181 device endpoint for {}",
+                                     sess.gbDeviceId);
+                    }
                 }
             } else if (m_cfg.gb28181AutoAdopt) {
                 const std::string devId = "dev_gb_" + framedag_auth::randomHex(4);
-                m_store.insertDevice({
-                    {"id", devId},
-                    {"name", "国标设备 " + sess.gbDeviceId},
-                    {"protocol", "gb28181"},
-                    {"vendor", "GB28181"},
-                    {"model", "GB/T 28181"},
-                    {"gbDeviceId", sess.gbDeviceId},
-                    {"host", sess.remoteIp},
-                    {"port", sess.remotePort},
-                    {"rtspPort", 0},
-                    {"status", "online"},
-                    {"activated", true},
-                    {"capabilities", {{"gb28181", true}, {"ptz", true}}},
-                    {"lastSeenMs", sess.lastRegisterMs},
-                });
+                if (!m_store.insertDevice({
+                        {"id", devId},
+                        {"name", "国标设备 " + sess.gbDeviceId},
+                        {"protocol", "gb28181"},
+                        {"vendor", "GB28181"},
+                        {"model", "GB/T 28181"},
+                        {"gbDeviceId", sess.gbDeviceId},
+                        {"host", sess.remoteIp},
+                        {"port", sess.remotePort},
+                        {"rtspPort", 0},
+                        {"status", "online"},
+                        {"activated", true},
+                        {"capabilities", {{"gb28181", true}, {"ptz", true}}},
+                        {"lastSeenMs", sess.lastRegisterMs},
+                    })) {
+                    spdlog::warn("Failed to adopt GB28181 device {}", sess.gbDeviceId);
+                }
             }
             if (m_gbServer) {
                 std::string qerr;
-                m_gbServer->queryCatalog(sess.gbDeviceId, qerr);
+                if (!m_gbServer->queryCatalog(sess.gbDeviceId, qerr)) {
+                    spdlog::warn("Failed to query GB28181 catalog for {}: {}", sess.gbDeviceId,
+                                 qerr);
+                }
             }
         });
         m_gbServer->setCatalogCallback(
@@ -496,7 +558,9 @@ bool ControlPlaneServer::start(std::string& errorOut) {
                         }})},
                     });
                 }
-                m_store.replaceDeviceChannels(dev->value("id", ""), arr);
+                if (!m_store.replaceDeviceChannels(dev->value("id", ""), arr)) {
+                    spdlog::warn("Failed to replace GB28181 channels for {}", gbId);
+                }
             });
         m_gbServer->setOfflineCallback([this](const std::string& gbId) {
             auto dev = m_store.findDeviceByFingerprint("", "", gbId, false);
@@ -520,9 +584,9 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     }
 
     m_running.store(true);
-    m_notifyThread = std::thread([this] { notifyLoop(); });
-    m_acceptThread = std::thread([this]() { acceptLoop(); });
-    m_policyThread = std::thread([this]() { policyLoop(); });
+    m_notifyThread = std::jthread([this](std::stop_token st) { notifyLoop(st); });
+    m_acceptThread = std::jthread([this](std::stop_token st) { acceptLoop(st); });
+    m_policyThread = std::jthread([this](std::stop_token st) { policyLoop(st); });
 
     spdlog::info("FrameDAGControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
                  m_boundHttpPort);
@@ -531,10 +595,18 @@ bool ControlPlaneServer::start(std::string& errorOut) {
 }
 
 void ControlPlaneServer::stop() {
-    if (!m_running.exchange(false)) return;
+    // P0 shutdown ordering: stop accepting new connections, wake/cancel and
+    // join policy/notify and all connection worker threads BEFORE stopping and
+    // destroying the GB28181 server (callbacks may access it during teardown).
+    m_running.exchange(false);
+
     {
         std::lock_guard<std::mutex> lock(m_notifyMutex);
         m_notifyCv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_stopMutex);
+        m_stopCv.notify_all();
     }
     {
         std::lock_guard<std::mutex> lock(m_eventSubsMutex);
@@ -546,31 +618,51 @@ void ControlPlaneServer::stop() {
             sub->cv.notify_all();
         }
     }
-    if (m_gbServer) {
-        m_gbServer->stop();
-        m_gbServer.reset();
-    }
-    if (m_policyThread.joinable()) {
-        m_policyThread.join();
-    }
+
+    if (m_acceptThread.joinable()) m_acceptThread.request_stop();
+    if (m_policyThread.joinable()) m_policyThread.request_stop();
+    if (m_notifyThread.joinable()) m_notifyThread.request_stop();
+
+    // Unblock the synchronous accept() call by connecting to ourselves.
     if (m_acceptor && m_boundHttpPort > 0) {
         try {
             net::io_context wakeIoc;
             tcp::socket wakeSock(wakeIoc);
             boost::system::error_code ec;
-            auto wakeIp = (m_cfg.httpHost == "0.0.0.0" || m_cfg.httpHost.empty())
-                              ? "127.0.0.1"
-                              : m_cfg.httpHost;
+            const std::string wakeIp =
+                (m_cfg.httpHost == "0.0.0.0" || m_cfg.httpHost.empty()) ? "127.0.0.1"
+                                                                         : m_cfg.httpHost;
             wakeSock.connect(tcp::endpoint(net::ip::make_address(wakeIp), m_boundHttpPort), ec);
             wakeSock.close(ec);
         } catch (...) {
         }
-        boost::system::error_code ec;
-        m_acceptor->close(ec);
     }
     if (m_acceptThread.joinable()) {
         m_acceptThread.join();
     }
+    if (m_acceptor) {
+        boost::system::error_code ec;
+        m_acceptor->close(ec);
+    }
+
+    // Join policy/notify threads before touching shared resources.
+    if (m_policyThread.joinable()) {
+        m_policyThread.join();
+    }
+    if (m_notifyThread.joinable()) {
+        m_notifyThread.join();
+    }
+
+    // Cancel any gRPC server-streaming calls held by WebSocket workers.
+    {
+        std::lock_guard<std::mutex> lock(m_streamRpcMutex);
+        for (auto* ctx : m_streamRpcContexts) {
+            if (ctx) ctx->TryCancel();
+        }
+        m_streamRpcContexts.clear();
+    }
+
+    // Join all connection workers before destroying the GB28181 server.
     {
         std::vector<ConnectionWorker> workers;
         {
@@ -583,13 +675,17 @@ void ControlPlaneServer::stop() {
             }
         }
     }
+
+    // Safe now: all workers/callbacks have been joined.
+    if (m_gbServer) {
+        m_gbServer->stop();
+        m_gbServer.reset();
+    }
     if (m_grpcServer) {
         m_grpcServer->Shutdown();
         m_grpcServer.reset();
     }
-    if (m_notifyThread.joinable()) {
-        m_notifyThread.join();
-    }
+    m_grpcImpl.reset();
     m_acceptor.reset();
     m_ioc.reset();
 }
@@ -662,6 +758,7 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
         const uint32_t ssrc = static_cast<uint32_t>(
             std::chrono::steady_clock::now().time_since_epoch().count() & 0x0FFFFFFF);
         grpc::ClientContext rctx;
+        setRpcDeadline(rctx, std::chrono::seconds(5));
         framedag::worker::Gb28181ReceiverRequest rreq;
         rreq.set_stream_id(sid);
         rreq.set_bind_ip("127.0.0.1");
@@ -687,6 +784,7 @@ bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
     }
 
     grpc::ClientContext ctx;
+    setRpcDeadline(ctx, std::chrono::seconds(5));
     framedag::worker::StreamConfigRequest sreq;
     fillStreamConfigProto(streamDoc, &sreq);
     framedag::common::StatusReply rep;
@@ -723,6 +821,7 @@ bool ControlPlaneServer::stopStreamInternal(const std::string& streamId, std::st
     if (!waddr.empty()) {
         auto stub = getWorkerStub(waddr);
         grpc::ClientContext ctx;
+        setRpcDeadline(ctx, std::chrono::seconds(3));
         framedag::worker::StreamIdRequest sr;
         sr.set_stream_id(streamId);
         framedag::common::StatusReply rep;
@@ -831,10 +930,15 @@ void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool for
     stub->SetDeploymentActivation(&ctx, req, &rep);
 }
 
-void ControlPlaneServer::policyLoop() {
-    while (m_running.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        if (!m_running.load()) break;
+void ControlPlaneServer::policyLoop(std::stop_token stopToken) {
+    while (m_running.load(std::memory_order_acquire) && !stopToken.stop_requested()) {
+        {
+            std::unique_lock<std::mutex> lock(m_stopMutex);
+            m_stopCv.wait_for(lock, std::chrono::seconds(1), [&] {
+                return !m_running.load(std::memory_order_acquire) || stopToken.stop_requested();
+            });
+        }
+        if (!m_running.load(std::memory_order_acquire) || stopToken.stop_requested()) break;
         try {
             auto deps = m_store.listDeployments();
             for (const auto& d : deps) {
@@ -842,26 +946,33 @@ void ControlPlaneServer::policyLoop() {
                     reconcileDeployment(d, false);
                 }
             }
-        } catch (...) {
+        } catch (const std::exception& e) {
+            spdlog::warn("Policy loop iteration failed: {}", e.what());
         }
     }
 }
 
-void ControlPlaneServer::acceptLoop() {
-    while (m_running.load()) {
+void ControlPlaneServer::acceptLoop(std::stop_token stopToken) {
+    constexpr size_t kMaxConnections = 512;
+    while (m_running.load(std::memory_order_acquire) && !stopToken.stop_requested()) {
         tcp::socket socket(*m_ioc);
         boost::system::error_code ec;
         m_acceptor->accept(socket, ec);
         if (ec) {
-            if (!m_running.load()) break;
+            if (!m_running.load(std::memory_order_acquire) || stopToken.stop_requested()) break;
             continue;
         }
+        if (!m_running.load(std::memory_order_acquire) || stopToken.stop_requested()) {
+            socket.close(ec);
+            break;
+        }
+        // Bound blocking request reads so stop() cannot wait indefinitely on idle clients.
+        timeval readTimeout{15, 0};
+        ::setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &readTimeout,
+                     sizeof(readTimeout));
+
         auto done = std::make_shared<std::atomic<bool>>(false);
-        std::thread worker([this, s = std::move(socket), done]() mutable {
-            handleConnection(std::move(s));
-            done->store(true, std::memory_order_release);
-        });
-        std::vector<std::thread> finished;
+        std::vector<std::jthread> finished;
         {
             std::scoped_lock lock(m_connMutex);
             for (auto it = m_connWorkers.begin(); it != m_connWorkers.end();) {
@@ -872,11 +983,22 @@ void ControlPlaneServer::acceptLoop() {
                     ++it;
                 }
             }
-            m_connWorkers.push_back(ConnectionWorker{std::move(worker), std::move(done)});
+            if (m_connWorkers.size() >= kMaxConnections) {
+                spdlog::warn("Connection limit reached ({}); rejecting new HTTP connection",
+                             kMaxConnections);
+                socket.close(ec);
+                continue;
+            }
+            ConnectionWorker worker;
+            worker.done = done;
+            worker.thread = std::jthread(
+                [this, s = std::move(socket), done](std::stop_token) mutable {
+                    handleConnection(std::move(s));
+                    done->store(true, std::memory_order_release);
+                });
+            m_connWorkers.push_back(std::move(worker));
         }
-        for (auto& t : finished) {
-            if (t.joinable()) t.join();
-        }
+        // jthread destructors join finished worker threads outside the lock.
     }
 }
 
@@ -885,6 +1007,12 @@ std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> ControlPlaneServe
     std::lock_guard<std::mutex> lock(m_stubMutex);
     auto it = m_workerStubs.find(address);
     if (it != m_workerStubs.end()) return it->second;
+    constexpr size_t kMaxCachedStubs = 128;
+    while (m_workerStubs.size() >= kMaxCachedStubs && !m_workerStubOrder.empty()) {
+        std::string victim = std::move(m_workerStubOrder.front());
+        m_workerStubOrder.pop_front();
+        m_workerStubs.erase(victim);
+    }
     grpc::ChannelArguments args;
     args.SetMaxReceiveMessageSize(64 * 1024 * 1024);
     args.SetMaxSendMessageSize(64 * 1024 * 1024);
@@ -892,6 +1020,7 @@ std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> ControlPlaneServe
     auto stub = framedag::worker::FrameDAGWorkerService::NewStub(ch);
     std::shared_ptr<framedag::worker::FrameDAGWorkerService::Stub> sp(std::move(stub));
     m_workerStubs[address] = sp;
+    m_workerStubOrder.push_back(address);
     return sp;
 }
 
@@ -1042,7 +1171,10 @@ void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent
     if (!ev.snapshot_jpeg().empty()) {
         snapshotPath = (std::filesystem::path(m_cfg.dataDir) / "snapshots" / (evId + ".jpg"))
                            .string();
-        writeFileBytes(snapshotPath, ev.snapshot_jpeg().data(), ev.snapshot_jpeg().size());
+        if (!writeFileBytes(snapshotPath, ev.snapshot_jpeg().data(), ev.snapshot_jpeg().size())) {
+            spdlog::warn("Failed to write event snapshot {}", snapshotPath);
+            snapshotPath.clear();
+        }
     }
 
     auto payloadJson = parseJsonSafe(ev.payload_json(), nlohmann::json::object());
@@ -1143,13 +1275,17 @@ void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent
         {"hasSnapshot", !snapshotPath.empty()},
         {"feedback", ""},
     };
-    m_store.insertEvent(eventJson);
+    if (!m_store.insertEvent(eventJson)) {
+        spdlog::error("Failed to persist event {}", evId);
+    }
 
     if (ev.is_hard_example() && !ev.snapshot_jpeg().empty()) {
         const std::string hxId = "hx_" + framedag_auth::randomHex(6);
         const std::string imgPath =
             (std::filesystem::path(m_cfg.dataDir) / "hard_examples" / (hxId + ".jpg")).string();
-        writeFileBytes(imgPath, ev.snapshot_jpeg().data(), ev.snapshot_jpeg().size());
+        if (!writeFileBytes(imgPath, ev.snapshot_jpeg().data(), ev.snapshot_jpeg().size())) {
+            spdlog::warn("Failed to write hard example image {}", imgPath);
+        }
 
         nlohmann::json anns = framedag_core::FramePacket::makeEmptyAnnotations();
         if (payloadJson.contains("detections") && payloadJson["detections"].is_array()) {
@@ -1159,20 +1295,22 @@ void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent
         } else if (payloadJson.contains("bbox")) {
             anns["detections"].push_back(payloadJson["bbox"]);
         }
-        m_store.insertHardExample({
-            {"id", hxId},
-            {"eventId", evId},
-            {"pipelineId", ev.pipeline_id()},
-            {"deploymentId", ev.deployment_id()},
-            {"label", ev.label().empty() ? "unknown" : ev.label()},
-            {"confidence", ev.confidence()},
-            {"imagePath", imgPath},
-            {"imageWidth", ev.image_width()},
-            {"imageHeight", ev.image_height()},
-            {"annotations", anns},
-            {"status", "pending"},
-            {"timestampMs", ts},
-        });
+        if (!m_store.insertHardExample({
+                {"id", hxId},
+                {"eventId", evId},
+                {"pipelineId", ev.pipeline_id()},
+                {"deploymentId", ev.deployment_id()},
+                {"label", ev.label().empty() ? "unknown" : ev.label()},
+                {"confidence", ev.confidence()},
+                {"imagePath", imgPath},
+                {"imageWidth", ev.image_width()},
+                {"imageHeight", ev.image_height()},
+                {"annotations", anns},
+                {"status", "pending"},
+                {"timestampMs", ts},
+            })) {
+            spdlog::warn("Failed to persist hard example {}", hxId);
+        }
     }
 
     // External consumers never see local snapshot paths; hasSnapshot/snapshotUrl
@@ -1204,25 +1342,17 @@ void ControlPlaneServer::broadcastEvent(const nlohmann::json& event) {
         {
             std::lock_guard<std::mutex> sl(sub->mutex);
             if (sub->closed) continue;
-            auto matches = [](const std::string& val, const std::string& filter) {
-                if (filter.empty() || filter == "*") return true;
-                if (filter == val) return true;
-                if (filter.size() > 1 && filter.back() == '*') {
-                    return val.rfind(filter.substr(0, filter.size() - 1), 0) == 0;
-                }
-                return false;
-            };
             if (!sub->deploymentId.empty() &&
                 event.value("deploymentId", "") != sub->deploymentId) {
                 continue;
             }
             if (!sub->eventType.empty() &&
-                !matches(event.value("eventType", ""), sub->eventType) &&
-                !matches(event.value("kind", ""), sub->eventType)) {
+                !PolicyEngine::wildcardMatch(sub->eventType, event.value("eventType", "")) &&
+                !PolicyEngine::wildcardMatch(sub->eventType, event.value("kind", ""))) {
                 continue;
             }
             if (!sub->category.empty() &&
-                !matches(event.value("category", ""), sub->category)) {
+                !PolicyEngine::wildcardMatch(sub->category, event.value("category", ""))) {
                 continue;
             }
             if (!sub->minSeverity.empty() &&
@@ -1239,15 +1369,16 @@ void ControlPlaneServer::broadcastEvent(const nlohmann::json& event) {
     }
 }
 
-void ControlPlaneServer::notifyLoop() {
-    while (true) {
+void ControlPlaneServer::notifyLoop(std::stop_token stopToken) {
+    const auto stopping = [&] {
+        return stopToken.stop_requested() || !m_running.load(std::memory_order_acquire);
+    };
+    while (!stopping()) {
         nlohmann::json event;
         {
             std::unique_lock<std::mutex> lock(m_notifyMutex);
-            m_notifyCv.wait(lock, [this] {
-                return !m_running.load(std::memory_order_acquire) || !m_notifyQueue.empty();
-            });
-            if (!m_running.load(std::memory_order_acquire)) break;
+            m_notifyCv.wait(lock, [&] { return stopping() || !m_notifyQueue.empty(); });
+            if (stopping()) break;
             if (m_notifyQueue.empty()) continue;
             event = std::move(m_notifyQueue.front());
             m_notifyQueue.pop_front();
@@ -1255,44 +1386,51 @@ void ControlPlaneServer::notifyLoop() {
         const nlohmann::json subs = m_store.listEventSubscriptions(true);
         if (!subs.is_array()) continue;
         for (const auto& sub : subs) {
-            if (!m_running.load(std::memory_order_acquire)) break;
+            if (stopping()) break;
             if (!eventSubscriptionMatches(sub, event)) continue;
             const std::string endpointId = sub.value("id", "");
             const std::string url = sub.value("url", "");
             const std::string secret = sub.value("secret", "");
             const nlohmann::json headers = sub.value("headers", nlohmann::json::object());
-            const int timeoutMs = sub.value("timeoutMs", 3000);
-            const int maxAttempts = std::max(1, sub.value("maxAttempts", 3));
+            const int timeoutMs = jInt(sub, "timeoutMs", 3000);
+            const int maxAttempts = std::max(1, jInt(sub, "maxAttempts", 3));
             const std::string deliveryId = "dl_" + framedag_auth::randomHex(8);
             const int64_t createdAt = nowMs();
-            m_store.insertEventDelivery({
-                {"id", deliveryId},
-                {"eventId", event.value("id", "")},
-                {"endpointId", endpointId},
-                {"eventType", event.value("eventType", "")},
-                {"status", "pending"},
-                {"attempts", 0},
-                {"httpStatus", 0},
-                {"responseBody", ""},
-                {"error", ""},
-                {"createdAtMs", createdAt},
-                {"deliveredAtMs", 0},
-            });
+            if (!m_store.insertEventDelivery({
+                    {"id", deliveryId},
+                    {"eventId", event.value("id", "")},
+                    {"endpointId", endpointId},
+                    {"eventType", event.value("eventType", "")},
+                    {"status", "pending"},
+                    {"attempts", 0},
+                    {"httpStatus", 0},
+                    {"responseBody", ""},
+                    {"error", ""},
+                    {"createdAtMs", createdAt},
+                    {"deliveredAtMs", 0},
+                })) {
+                spdlog::warn("Failed to persist event delivery {} for endpoint {}", deliveryId,
+                             endpointId);
+            }
             WebhookPostResult lastRes;
             int attempt = 0;
             for (attempt = 1; attempt <= maxAttempts; ++attempt) {
-                if (!m_running.load(std::memory_order_acquire)) break;
+                if (stopping()) break;
                 const nlohmann::json payload =
                     buildWebhookPayload(event, deliveryId, attempt, nowMs());
                 lastRes = postEventWebhook(url, payload.dump(), secret, headers, timeoutMs,
                                            event.value("id", ""), event.value("eventType", ""),
-                                           deliveryId);
-                m_store.updateEventDelivery(deliveryId, lastRes.ok ? "delivered" : "failed",
-                                            attempt, lastRes.httpStatus, lastRes.responseBody,
-                                            lastRes.error, lastRes.ok ? nowMs() : 0);
+                                           deliveryId, [this] {
+                                               return !m_running.load(std::memory_order_acquire);
+                                           });
+                if (!m_store.updateEventDelivery(deliveryId, lastRes.ok ? "delivered" : "failed",
+                                                 attempt, lastRes.httpStatus, lastRes.responseBody,
+                                                 lastRes.error, lastRes.ok ? nowMs() : 0)) {
+                    spdlog::warn("Failed to persist event delivery update {}", deliveryId);
+                }
                 if (lastRes.ok) break;
                 if (attempt < maxAttempts) {
-                    for (int i = 0; i < attempt * 2 && m_running.load(); ++i) {
+                    for (int i = 0; i < attempt * 2 && !stopping(); ++i) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 }
@@ -1323,11 +1461,15 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::RegisterWorker(
     w.status = "online";
     w.lastSeenMs = nowMs();
 
-    m_owner->m_store.upsertWorker(w);
-    spdlog::info("Worker registered: {} ({}:{}, {} ops)", w.id, w.host, w.grpcPort,
-                 w.operators.size());
-    response->set_ok(true);
-    response->set_message("registered");
+    const bool persisted = m_owner->m_store.upsertWorker(w);
+    if (persisted) {
+        spdlog::info("Worker registered: {} ({}:{}, {} ops)", w.id, w.host, w.grpcPort,
+                     w.operators.size());
+    } else {
+        spdlog::error("Failed to persist worker registration for {}", w.id);
+    }
+    response->set_ok(persisted);
+    response->set_message(persisted ? "registered" : "persist_failed");
     return grpc::Status::OK;
 }
 
@@ -1374,34 +1516,48 @@ grpc::Status ControlPlaneServer::GrpcControlImpl::ReportStreamStatus(
     const framedag::common::StreamStatusEvent* request,
     framedag::common::StatusReply* response) {
     const int64_t ts = request->timestamp_ms() > 0 ? request->timestamp_ms() : nowMs();
-    m_owner->m_store.updateStreamStatus(
+    const bool updated = m_owner->m_store.updateStreamStatus(
         request->stream_id(), request->status(), request->fps(), request->bitrate_kbps(),
         request->width(), request->height(), request->codec(), request->last_error(),
         request->status() == "online" ? ts : 0);
+    if (!updated) {
+        spdlog::warn("Stream status update ignored for unknown stream {}", request->stream_id());
+    }
     response->set_ok(true);
     response->set_message("status_updated");
     return grpc::Status::OK;
 }
 
-void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
-                                         const std::string& deploymentId,
-                                         const std::string& rawTarget,
-                                         const std::string& authHeader,
-                                         const std::string& /*cookieHeader*/) {
-    std::string queryStr;
-    if (auto qpos = rawTarget.find('?'); qpos != std::string::npos) {
-        queryStr = rawTarget.substr(qpos + 1);
-    }
-    auto q = parseQuery(queryStr);
-    auto principal = authenticate(authHeader, q.count("token") ? q["token"] : "");
-
-    auto dep = m_store.findDeployment(deploymentId);
-    if (!dep || !principal.authenticated || !principal.hasScope("deployments:read")) {
+void ControlPlaneServer::handleWsEventsUpgrade(tcp::socket socket,
+                                               http::request<http::string_body>& req,
+                                               const QueryMap& query,
+                                               const std::string& authHeader,
+                                               const std::string& cors) {
+    boost::system::error_code ec;
+    auto principal = authenticate(authHeader, queryValue(query, "token"));
+    if (!principal.authenticated || !principal.hasScope("events:read")) {
+        auto r = makeJsonResp(http::status::unauthorized, {{"error", "unauthorized"}}, cors);
+        http::write(socket, r, ec);
         return;
     }
-
-    const std::string workerAddr = resolveWorkerAddress(dep->value("workerId", ""));
-    if (workerAddr.empty()) return;
+    auto sub = std::make_shared<EventWsSubscriber>();
+    sub->deploymentId = queryValue(query, "deploymentId");
+    sub->eventType = queryValue(query, "eventType");
+    sub->category = queryValue(query, "category");
+    sub->minSeverity = queryValue(query, "minSeverity", "info");
+    {
+        std::lock_guard<std::mutex> lock(m_eventSubsMutex);
+        m_eventSubscribers.push_back(sub);
+    }
+    struct UnsubGuard {
+        ControlPlaneServer* self;
+        std::shared_ptr<EventWsSubscriber> sub;
+        ~UnsubGuard() {
+            std::lock_guard<std::mutex> lock(self->m_eventSubsMutex);
+            auto& v = self->m_eventSubscribers;
+            v.erase(std::remove(v.begin(), v.end(), sub), v.end());
+        }
+    } unsubGuard{this, sub};
 
     m_wsClientsActive.fetch_add(1, std::memory_order_relaxed);
     struct ActiveGuard {
@@ -1411,17 +1567,99 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
 
     try {
         websocket::stream<tcp::socket> ws(std::move(socket));
-        ws.accept();
+        ws.accept(req, ec);
+        if (ec) return;
+        ws.text(true);
+        const nlohmann::json hello = {
+            {"type", "subscribed"},
+            {"filters",
+             {{"deploymentId", sub->deploymentId},
+              {"eventType", sub->eventType},
+              {"category", sub->category},
+              {"minSeverity", sub->minSeverity}}},
+        };
+        ws.write(net::buffer(hello.dump()), ec);
+        while (m_running.load(std::memory_order_acquire) && !ec) {
+            nlohmann::json ev;
+            {
+                std::unique_lock<std::mutex> sl(sub->mutex);
+                sub->cv.wait_for(sl, std::chrono::milliseconds(250), [&] {
+                    return sub->closed || !m_running.load(std::memory_order_acquire) ||
+                           !sub->queue.empty();
+                });
+                if (sub->closed || !m_running.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (sub->queue.empty()) continue;
+                ev = std::move(sub->queue.front());
+                sub->queue.pop_front();
+            }
+            const nlohmann::json msg = {{"type", "event"}, {"event", ev}};
+            ws.write(net::buffer(msg.dump()), ec);
+        }
+        boost::system::error_code cec;
+        ws.close(websocket::close_code::normal, cec);
+    } catch (const std::exception&) {
+        // Client closed connection
+    }
+}
+
+void ControlPlaneServer::handleWsOverlayUpgrade(tcp::socket socket,
+                                                http::request<http::string_body>& req,
+                                                const std::string& deploymentId,
+                                                const QueryMap& query,
+                                                const std::string& authHeader,
+                                                const std::string& cors) {
+    boost::system::error_code ec;
+    auto principal = authenticate(authHeader, queryValue(query, "token"));
+    auto dep = m_store.findDeployment(deploymentId);
+    if (!principal.authenticated || !principal.hasScope("deployments:read") || !dep) {
+        auto r = makeJsonResp(http::status::unauthorized, {{"error", "unauthorized_or_not_found"}},
+                              cors);
+        http::write(socket, r, ec);
+        return;
+    }
+    const std::string workerAddr = resolveWorkerAddress(dep->value("workerId", ""));
+    if (workerAddr.empty()) {
+        auto r = makeJsonResp(http::status::service_unavailable, {{"error", "no_worker_available"}},
+                              cors);
+        http::write(socket, r, ec);
+        return;
+    }
+
+    m_wsClientsActive.fetch_add(1, std::memory_order_relaxed);
+    struct Guard {
+        std::atomic<uint64_t>& c;
+        ~Guard() { c.fetch_sub(1, std::memory_order_relaxed); }
+    } g{m_wsClientsActive};
+
+    try {
+        websocket::stream<tcp::socket> ws(std::move(socket));
+        ws.accept(req, ec);
+        if (ec) return;
         ws.text(true);
 
         auto stub = getWorkerStub(workerAddr);
         grpc::ClientContext ctx;
-        framedag::worker::OverlayFrameRequest req;
-        req.set_deployment_id(deploymentId);
-        auto reader = stub->StreamOverlay(&ctx, req);
+        setRpcDeadline(ctx, std::chrono::hours(24));
+        {
+            std::lock_guard<std::mutex> lock(m_streamRpcMutex);
+            m_streamRpcContexts.insert(&ctx);
+        }
+        struct RpcGuard {
+            ControlPlaneServer* self;
+            grpc::ClientContext* ctx;
+            ~RpcGuard() {
+                std::lock_guard<std::mutex> lock(self->m_streamRpcMutex);
+                self->m_streamRpcContexts.erase(ctx);
+            }
+        } rpcGuard{this, &ctx};
 
+        framedag::worker::OverlayFrameRequest oreq;
+        oreq.set_deployment_id(deploymentId);
+        auto reader = stub->StreamOverlay(&ctx, oreq);
         framedag::worker::OverlayFrame frame;
-        while (m_running.load() && reader->Read(&frame)) {
+        while (m_running.load(std::memory_order_acquire) && reader->Read(&frame)) {
             nlohmann::json frameEvents = nlohmann::json::array();
             for (const auto& e : frame.events()) {
                 frameEvents.push_back(protoEventToPublicJson(e));
@@ -1436,10 +1674,12 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
                 {"droppedFrames", frame.dropped_frames()},
                 {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
                 {"annotations", parseJsonSafe(frame.annotations_json(), nlohmann::json::object())},
-                {"nodeTimings", parseJsonSafe(frame.node_timings_json(), nlohmann::json::array())},
+                {"nodeTimings", parseJsonSafe(frame.node_timings_json(), nlohmann::json::object())},
+                {"activationState", frame.activation_state()},
+                {"activationReason", frame.activation_reason()},
+                {"alertEnabled", frame.alert_enabled()},
                 {"events", std::move(frameEvents)},
             };
-            boost::system::error_code ec;
             ws.write(net::buffer(msg.dump()), ec);
             if (ec) {
                 ctx.TryCancel();
@@ -1449,6 +1689,87 @@ void ControlPlaneServer::handleWsOverlay(tcp::socket socket,
         ctx.TryCancel();
         boost::system::error_code cec;
         ws.close(websocket::close_code::normal, cec);
+    } catch (const std::exception&) {
+        // Client closed connection
+    }
+}
+
+void ControlPlaneServer::handleWsStreamPreviewUpgrade(tcp::socket socket,
+                                                      http::request<http::string_body>& req,
+                                                      const std::string& streamId,
+                                                      const QueryMap& query,
+                                                      const std::string& authHeader,
+                                                      const std::string& cors) {
+    boost::system::error_code ec;
+    auto principal = authenticate(authHeader, queryValue(query, "token"));
+    auto streamDoc = m_store.findStream(streamId, true);
+    if (!principal.authenticated || !principal.hasScope("streams:read") || !streamDoc) {
+        auto r = makeJsonResp(http::status::unauthorized, {{"error", "unauthorized_or_not_found"}},
+                              cors);
+        http::write(socket, r, ec);
+        return;
+    }
+    auto waddr = resolveWorkerAddress(streamDoc->value("workerId", ""));
+    if (waddr.empty()) {
+        auto r = makeJsonResp(http::status::service_unavailable, {{"error", "no_worker_available"}},
+                              cors);
+        http::write(socket, r, ec);
+        return;
+    }
+    auto stub = getWorkerStub(waddr);
+    // Ensure stream is started before previewing
+    {
+        grpc::ClientContext sctx;
+        setRpcDeadline(sctx, std::chrono::seconds(5));
+        framedag::worker::StreamConfigRequest sreq;
+        fillStreamConfigProto(*streamDoc, &sreq);
+        framedag::common::StatusReply srep;
+        stub->StartStream(&sctx, sreq, &srep);
+    }
+
+    try {
+        websocket::stream<tcp::socket> ws(std::move(socket));
+        ws.accept(req, ec);
+        if (ec) return;
+        ws.text(true);
+
+        grpc::ClientContext ctx;
+        setRpcDeadline(ctx, std::chrono::hours(24));
+        {
+            std::lock_guard<std::mutex> lock(m_streamRpcMutex);
+            m_streamRpcContexts.insert(&ctx);
+        }
+        struct RpcGuard {
+            ControlPlaneServer* self;
+            grpc::ClientContext* ctx;
+            ~RpcGuard() {
+                std::lock_guard<std::mutex> lock(self->m_streamRpcMutex);
+                self->m_streamRpcContexts.erase(ctx);
+            }
+        } rpcGuard{this, &ctx};
+
+        framedag::worker::StreamIdRequest preq;
+        preq.set_stream_id(streamId);
+        auto reader = stub->StreamPreview(&ctx, preq);
+        framedag::worker::OverlayFrame frame;
+        while (m_running.load(std::memory_order_acquire) && reader->Read(&frame)) {
+            nlohmann::json msg = {
+                {"streamId", streamId},
+                {"frameId", frame.frame_id()},
+                {"timestampMs", frame.timestamp_ms()},
+                {"width", frame.width()},
+                {"height", frame.height()},
+                {"fps", frame.fps()},
+                {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
+            };
+            ws.write(net::buffer(msg.dump()), ec);
+            if (ec) {
+                ctx.TryCancel();
+                break;
+            }
+        }
+        ctx.TryCancel();
+        ws.close(websocket::close_code::normal, ec);
     } catch (const std::exception&) {
         // Client closed connection
     }
@@ -1480,213 +1801,23 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         const std::string authHeader = std::string(req[http::field::authorization]);
         const std::string cookieHeader = std::string(req[http::field::cookie]);
 
-        // Handle WebSocket upgrade: /v1/ws/events (live canonical event stream)
+        // Handle WebSocket upgrade (query token is allowed for WS only).
         if (websocket::is_upgrade(req)) {
             static const std::regex wsEventsRe("^/v1/ws/events$");
             if (std::regex_match(path, wsEventsRe)) {
-                auto qtok = query.count("token") ? query["token"] : "";
-                auto principal = authenticate(authHeader, qtok);
-                if (!principal.authenticated || !principal.hasScope("events:read")) {
-                    auto r = makeJsonResp(http::status::unauthorized,
-                                          {{"error", "unauthorized"}}, cors);
-                    http::write(socket, r, ec);
-                    return;
-                }
-                auto sub = std::make_shared<EventWsSubscriber>();
-                sub->deploymentId = query.count("deploymentId") ? query["deploymentId"] : "";
-                sub->eventType = query.count("eventType") ? query["eventType"] : "";
-                sub->category = query.count("category") ? query["category"] : "";
-                sub->minSeverity = query.count("minSeverity") ? query["minSeverity"] : "info";
-                {
-                    std::lock_guard<std::mutex> lock(m_eventSubsMutex);
-                    m_eventSubscribers.push_back(sub);
-                }
-                struct UnsubGuard {
-                    ControlPlaneServer* self;
-                    std::shared_ptr<EventWsSubscriber> sub;
-                    ~UnsubGuard() {
-                        std::lock_guard<std::mutex> lock(self->m_eventSubsMutex);
-                        auto& v = self->m_eventSubscribers;
-                        v.erase(std::remove(v.begin(), v.end(), sub), v.end());
-                    }
-                } unsubGuard{this, sub};
-
-                m_wsClientsActive.fetch_add(1, std::memory_order_relaxed);
-                struct ActiveGuard {
-                    std::atomic<uint64_t>& c;
-                    ~ActiveGuard() { c.fetch_sub(1, std::memory_order_relaxed); }
-                } activeGuard{m_wsClientsActive};
-
-                try {
-                    websocket::stream<tcp::socket> ws(std::move(socket));
-                    ws.accept(req, ec);
-                    if (ec) return;
-                    ws.text(true);
-                    const nlohmann::json hello = {
-                        {"type", "subscribed"},
-                        {"filters",
-                         {{"deploymentId", sub->deploymentId},
-                          {"eventType", sub->eventType},
-                          {"category", sub->category},
-                          {"minSeverity", sub->minSeverity}}},
-                    };
-                    ws.write(net::buffer(hello.dump()), ec);
-                    while (m_running.load(std::memory_order_acquire) && !ec) {
-                        nlohmann::json ev;
-                        {
-                            std::unique_lock<std::mutex> sl(sub->mutex);
-                            sub->cv.wait_for(sl, std::chrono::milliseconds(250), [&] {
-                                return sub->closed ||
-                                       !m_running.load(std::memory_order_acquire) ||
-                                       !sub->queue.empty();
-                            });
-                            if (sub->closed || !m_running.load(std::memory_order_acquire)) {
-                                break;
-                            }
-                            if (sub->queue.empty()) continue;
-                            ev = std::move(sub->queue.front());
-                            sub->queue.pop_front();
-                        }
-                        const nlohmann::json msg = {{"type", "event"}, {"event", ev}};
-                        ws.write(net::buffer(msg.dump()), ec);
-                    }
-                    boost::system::error_code cec;
-                    ws.close(websocket::close_code::normal, cec);
-                } catch (const std::exception&) {
-                    // Client closed connection
-                }
+                handleWsEventsUpgrade(std::move(socket), req, query, authHeader, cors);
                 return;
             }
-
             static const std::regex wsRe("^/v1/ws/deployments/([^/]+)/overlay$");
             std::smatch m;
             if (std::regex_match(path, m, wsRe)) {
-                // Re-accept using Beast WebSocket handshake from the already-read request
-                auto qtok = query.count("token") ? query["token"] : "";
-                auto principal = authenticate(authHeader, qtok);
-                auto dep = m_store.findDeployment(m[1].str());
-                if (!principal.authenticated || !principal.hasScope("deployments:read") || !dep) {
-                    auto r = makeJsonResp(http::status::unauthorized,
-                                          {{"error", "unauthorized_or_not_found"}}, cors);
-                    http::write(socket, r, ec);
-                    return;
-                }
-                const std::string workerAddr = resolveWorkerAddress(dep->value("workerId", ""));
-                if (workerAddr.empty()) {
-                    auto r = makeJsonResp(http::status::service_unavailable,
-                                          {{"error", "no_worker_available"}}, cors);
-                    http::write(socket, r, ec);
-                    return;
-                }
-
-                m_wsClientsActive.fetch_add(1, std::memory_order_relaxed);
-                struct Guard {
-                    std::atomic<uint64_t>& c;
-                    ~Guard() { c.fetch_sub(1, std::memory_order_relaxed); }
-                } g{m_wsClientsActive};
-
-                websocket::stream<tcp::socket> ws(std::move(socket));
-                ws.accept(req, ec);
-                if (ec) return;
-                ws.text(true);
-
-                auto stub = getWorkerStub(workerAddr);
-                grpc::ClientContext ctx;
-                framedag::worker::OverlayFrameRequest oreq;
-                oreq.set_deployment_id(m[1].str());
-                auto reader = stub->StreamOverlay(&ctx, oreq);
-                framedag::worker::OverlayFrame frame;
-                while (m_running.load() && reader->Read(&frame)) {
-                    nlohmann::json frameEvents = nlohmann::json::array();
-                    for (const auto& e : frame.events()) {
-                        frameEvents.push_back(protoEventToPublicJson(e));
-                    }
-                    nlohmann::json msg = {
-                        {"deploymentId", frame.deployment_id()},
-                        {"frameId", frame.frame_id()},
-                        {"timestampMs", frame.timestamp_ms()},
-                        {"width", frame.width()},
-                        {"height", frame.height()},
-                        {"fps", frame.fps()},
-                        {"droppedFrames", frame.dropped_frames()},
-                        {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
-                        {"annotations",
-                         parseJsonSafe(frame.annotations_json(), nlohmann::json::object())},
-                        {"nodeTimings",
-                         parseJsonSafe(frame.node_timings_json(), nlohmann::json::object())},
-                        {"activationState", frame.activation_state()},
-                        {"activationReason", frame.activation_reason()},
-                        {"alertEnabled", frame.alert_enabled()},
-                        {"events", std::move(frameEvents)},
-                    };
-                    ws.write(net::buffer(msg.dump()), ec);
-                    if (ec) {
-                        ctx.TryCancel();
-                        break;
-                    }
-                }
-                ctx.TryCancel();
-                ws.close(websocket::close_code::normal, ec);
+                handleWsOverlayUpgrade(std::move(socket), req, m[1].str(), query, authHeader, cors);
                 return;
             }
-
             static const std::regex wsStreamRe("^/v1/ws/streams/([^/]+)/preview$");
             if (std::regex_match(path, m, wsStreamRe)) {
-                const std::string sid = m[1].str();
-                auto qtok = query.count("token") ? query["token"] : "";
-                auto principal = authenticate(authHeader, qtok);
-                auto streamDoc = m_store.findStream(sid, true);
-                if (!principal.authenticated || !principal.hasScope("streams:read") || !streamDoc) {
-                    auto r = makeJsonResp(http::status::unauthorized,
-                                          {{"error", "unauthorized_or_not_found"}}, cors);
-                    http::write(socket, r, ec);
-                    return;
-                }
-                auto waddr = resolveWorkerAddress(streamDoc->value("workerId", ""));
-                if (waddr.empty()) {
-                    auto r = makeJsonResp(http::status::service_unavailable,
-                                          {{"error", "no_worker_available"}}, cors);
-                    http::write(socket, r, ec);
-                    return;
-                }
-                auto stub = getWorkerStub(waddr);
-                // Ensure stream is started before previewing
-                {
-                    grpc::ClientContext sctx;
-                    framedag::worker::StreamConfigRequest sreq;
-                    fillStreamConfigProto(*streamDoc, &sreq);
-                    framedag::common::StatusReply srep;
-                    stub->StartStream(&sctx, sreq, &srep);
-                }
-
-                websocket::stream<tcp::socket> ws(std::move(socket));
-                ws.accept(req, ec);
-                if (ec) return;
-                ws.text(true);
-
-                grpc::ClientContext ctx;
-                framedag::worker::StreamIdRequest preq;
-                preq.set_stream_id(sid);
-                auto reader = stub->StreamPreview(&ctx, preq);
-                framedag::worker::OverlayFrame frame;
-                while (m_running.load() && reader->Read(&frame)) {
-                    nlohmann::json msg = {
-                        {"streamId", sid},
-                        {"frameId", frame.frame_id()},
-                        {"timestampMs", frame.timestamp_ms()},
-                        {"width", frame.width()},
-                        {"height", frame.height()},
-                        {"fps", frame.fps()},
-                        {"previewJpegBase64", framedag_auth::base64Encode(frame.preview_jpeg())},
-                    };
-                    ws.write(net::buffer(msg.dump()), ec);
-                    if (ec) {
-                        ctx.TryCancel();
-                        break;
-                    }
-                }
-                ctx.TryCancel();
-                ws.close(websocket::close_code::normal, ec);
+                handleWsStreamPreviewUpgrade(std::move(socket), req, m[1].str(), query, authHeader,
+                                             cors);
                 return;
             }
         }
@@ -1694,6 +1825,58 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         auto send = [&](http::response<http::string_body> res) {
             res.keep_alive(false);
             http::write(socket, res, ec);
+        };
+
+        auto parseBody = [&](nlohmann::json& out) -> bool {
+            if (req.body().empty()) {
+                out = nlohmann::json::object();
+                return true;
+            }
+            auto parsed = nlohmann::json::parse(req.body(), nullptr, false);
+            if (parsed.is_discarded() || !parsed.is_object()) {
+                send(makeJsonResp(http::status::bad_request, {{"error", "invalid_json"}}, cors));
+                return false;
+            }
+            out = std::move(parsed);
+            return true;
+        };
+        auto queryInt = [&](std::string_view key, int64_t fallback, int64_t minVal,
+                            int64_t maxVal, int64_t& out) -> bool {
+            const auto it = query.find(std::string(key));
+            if (it == query.end()) {
+                out = fallback;
+                return true;
+            }
+            int64_t value = 0;
+            const std::string& text = it->second;
+            const auto [ptr, errc] =
+                std::from_chars(text.data(), text.data() + text.size(), value, 10);
+            if (errc != std::errc{} || ptr != text.data() + text.size()) {
+                send(makeJsonResp(http::status::bad_request,
+                                  {{"error", "invalid_query_param"}, {"param", std::string(key)}},
+                                  cors));
+                return false;
+            }
+            out = std::clamp(value, minVal, maxVal);
+            return true;
+        };
+        auto queryDouble = [&](std::string_view key, double fallback, double& out) -> bool {
+            const auto it = query.find(std::string(key));
+            if (it == query.end()) {
+                out = fallback;
+                return true;
+            }
+            double value = 0.0;
+            const std::string& text = it->second;
+            const auto [ptr, errc] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (errc != std::errc{} || ptr != text.data() + text.size()) {
+                send(makeJsonResp(http::status::bad_request,
+                                  {{"error", "invalid_query_param"}, {"param", std::string(key)}},
+                                  cors));
+                return false;
+            }
+            out = value;
+            return true;
         };
 
         // CORS preflight
@@ -1773,7 +1956,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
 
         if (req.method() == http::verb::post && path == "/v1/auth/login") {
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string username = body.value("username", "");
             const std::string password = body.value("password", "");
             auto user = m_store.findUserByUsername(username);
@@ -1859,7 +2043,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                   cors));
                 return;
             }
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string code = body.value("code", "");
             const std::string codeVerifier = body.value("codeVerifier", "");
             const std::string redirectUri = body.value("redirectUri", m_cfg.oidcRedirectUri);
@@ -1918,7 +2103,11 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
 
         // Everything below requires auth
-        auto principal = authenticate(authHeader, query.count("token") ? query["token"] : "");
+        // Query-string bearer tokens are rejected on normal routes; only the
+        // WebSocket handshake paths (handled above) and /v1/auth/me (compat)
+        // accept ?token=. Prefer Authorization: Bearer.
+        auto principal = authenticate(
+            authHeader, path == "/v1/auth/me" ? queryValue(query, "token") : "");
         if (!principal.authenticated) {
             send(makeJsonResp(http::status::unauthorized, {{"error", "unauthorized"}}, cors));
             return;
@@ -1965,7 +2154,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/api-keys") {
             if (!requireScope("keys:manage")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             auto gen = framedag_auth::generateApiKey();
             ApiKeyRecord rec;
             rec.id = gen.id;
@@ -2012,8 +2202,9 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
         if (req.method() == http::verb::get && path == "/v1/audit-logs") {
             if (!requireScope("audit:read")) return;
-            const int limit = query.count("limit") ? std::stoi(query["limit"]) : 100;
-            send(makeJsonResp(http::status::ok, {{"logs", m_store.listAuditLogs(limit)}}, cors));
+            int64_t limit = 100;
+            if (!queryInt("limit", 100, 1, 1000, limit)) return;
+            send(makeJsonResp(http::status::ok, {{"logs", m_store.listAuditLogs(static_cast<int>(limit))}}, cors));
             return;
         }
 
@@ -2093,7 +2284,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
             const std::string ct = std::string(req[http::field::content_type]);
             if (ct.find("application/json") != std::string::npos) {
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 name = body.value("name", name);
                 version = body.value("version", version);
                 task = body.value("task", task);
@@ -2255,7 +2447,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                       {{"error", "no_worker_available"}}, cors));
                     return;
                 }
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string modelRuntime = mdl->value("runtime", "onnxruntime");
                 const std::string modelDevice = mdl->value("device", "cpu");
                 const std::string defaultBackend =
@@ -2277,6 +2470,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 if (!backendOptions.is_object()) backendOptions = nlohmann::json::object();
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
+                setRpcDeadline(ctx, std::chrono::seconds(30));
                 framedag::worker::BenchmarkModelRequest breq;
                 breq.set_model_id(m[1].str());
                 breq.set_model_path(mdl->value("filePath", ""));
@@ -2330,7 +2524,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/pipelines") {
             if (!requireScope("pipelines:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string id = body.value("id", "pipe_" + framedag_auth::randomHex(6));
             auto dag = body.contains("dag") ? body["dag"] : body;
             framedag_core::DagSpec parsed;
@@ -2371,7 +2566,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             if (req.method() == http::verb::put && std::regex_match(path, m, pipeRe)) {
                 if (!requireScope("pipelines:write")) return;
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 auto existing = m_store.findPipeline(m[1].str());
                 if (!existing) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
@@ -2404,7 +2600,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (req.method() == http::verb::post && std::regex_match(path, m, pipeDbgRe)) {
                 if (!requireScope("pipelines:read")) return;
                 auto p = m_store.findPipeline(m[1].str());
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 if (!p && !body.contains("dag")) {
                     send(makeJsonResp(http::status::not_found, {{"error", "pipeline_not_found"}},
                                       cors));
@@ -2424,6 +2621,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto dagJson = applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store);
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
+                setRpcDeadline(ctx, std::chrono::seconds(30));
                 framedag::worker::DebugFrameRequest dreq;
                 dreq.set_pipeline_json(dagJson.dump());
                 if (!imageBytes.empty()) {
@@ -2482,7 +2680,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/deployments") {
             if (!requireScope("deployments:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string pipeId = body.value("pipelineId", "");
             auto pipe = m_store.findPipeline(pipeId);
             if (!pipe) {
@@ -2545,6 +2744,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (body.value("autoStart", true)) {
                 auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
                 grpc::ClientContext ctx;
+                setRpcDeadline(ctx, std::chrono::seconds(10));
                 framedag::worker::DeployRequest dreq;
                 dreq.set_deployment_id(depId);
                 dreq.set_pipeline_id(pipeId);
@@ -2598,6 +2798,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (!waddr.empty()) {
                         auto stub = getWorkerStub(waddr);
                         grpc::ClientContext ctx;
+                        setRpcDeadline(ctx, std::chrono::seconds(5));
                         framedag::worker::StopDeployRequest sreq;
                         sreq.set_deployment_id(m[1].str());
                         framedag::common::StatusReply srep;
@@ -2626,6 +2827,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 }
                 auto stub = getWorkerStub(waddr);
                 grpc::ClientContext ctx;
+                setRpcDeadline(ctx, act == "start" ? std::chrono::seconds(10)
+                                                   : std::chrono::seconds(5));
                 framedag::common::StatusReply rep;
                 grpc::Status st;
                 if (act == "start") {
@@ -2676,7 +2879,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
                 }
-                auto patch = parseJsonSafe(req.body());
+                nlohmann::json patch;
+                if (!parseBody(patch)) return;
                 // Persist patched node config into deployment DAG
                 auto dag = (*d)["dag"];
                 if (dag.contains("nodes") && dag["nodes"].is_array()) {
@@ -2700,6 +2904,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (!waddr.empty()) {
                         auto stub = getWorkerStub(waddr);
                         grpc::ClientContext ctx;
+                        setRpcDeadline(ctx, std::chrono::seconds(5));
                         framedag::worker::UpdateNodeConfigRequest ureq;
                         ureq.set_deployment_id(depId);
                         ureq.set_node_id(nodeId);
@@ -2745,28 +2950,25 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             q.groupKey = query.count("groupKey") ? query["groupKey"] : (query.count("group_key") ? query["group_key"] : "");
             q.search = query.count("search") ? query["search"] : (query.count("q") ? query["q"] : "");
             q.order = query.count("order") ? query["order"] : "desc";
-            auto qInt = [&](const char* key, int64_t fallback) -> int64_t {
-                if (!query.count(key)) return fallback;
-                try {
-                    return std::stoll(query[key]);
-                } catch (...) {
-                    return fallback;
-                }
-            };
-            auto qDbl = [&](const char* key, double fallback) -> double {
-                if (!query.count(key)) return fallback;
-                try {
-                    return std::stod(query[key]);
-                } catch (...) {
-                    return fallback;
-                }
-            };
-            q.limit = static_cast<int>(std::clamp<int64_t>(qInt("limit", 100), 1, 5000));
-            q.offset = static_cast<int>(std::max<int64_t>(0, qInt("offset", 0)));
-            q.minConfidence = qDbl("minConfidence", -1.0);
-            q.maxConfidence = qDbl("maxConfidence", -1.0);
-            q.fromMs = qInt("fromMs", 0);
-            q.toMs = qInt("toMs", 0);
+            int64_t limitVal = 100, offsetVal = 0, fromMsVal = 0, toMsVal = 0;
+            if (!queryInt("limit", 100, 1, 5000, limitVal) ||
+                !queryInt("offset", 0, 0, 100000000, offsetVal) ||
+                !queryInt("fromMs", 0, 0, std::numeric_limits<int64_t>::max(), fromMsVal) ||
+                !queryInt("toMs", 0, 0, std::numeric_limits<int64_t>::max(), toMsVal)) {
+                return;
+            }
+            double minConf = -1.0;
+            double maxConf = -1.0;
+            if (!queryDouble("minConfidence", -1.0, minConf) ||
+                !queryDouble("maxConfidence", -1.0, maxConf)) {
+                return;
+            }
+            q.limit = static_cast<int>(limitVal);
+            q.offset = static_cast<int>(offsetVal);
+            q.minConfidence = minConf;
+            q.maxConfidence = maxConf;
+            q.fromMs = fromMsVal;
+            q.toMs = toMsVal;
             int total = 0;
             auto events = m_store.listEvents(q, &total);
             send(makeJsonResp(http::status::ok,
@@ -2795,12 +2997,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             q.label = query.count("label") ? query["label"] : "";
             q.search = query.count("search") ? query["search"] : "";
             int64_t bucketMs = 60000;
-            if (query.count("bucketMs")) {
-                try {
-                    bucketMs = std::max<int64_t>(1000, std::stoll(query["bucketMs"]));
-                } catch (...) {
-                }
-            }
+            if (!queryInt("bucketMs", 60000, 1000, 86400000, bucketMs)) return;
             auto stats = m_store.queryEventStats(q, bucketMs);
             send(makeJsonResp(http::status::ok, stats, cors));
             return;
@@ -2813,16 +3010,15 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             q.kind = query.count("kind") ? query["kind"] : "";
             q.severity = query.count("severity") ? query["severity"] : "";
             q.search = query.count("search") ? query["search"] : "";
-            if (query.count("fromMs")) {
-                try { q.fromMs = std::stoll(query["fromMs"]); } catch (...) {}
+            int64_t fromMsVal = 0, toMsVal = 0, limitVal = 1000;
+            if (!queryInt("fromMs", 0, 0, std::numeric_limits<int64_t>::max(), fromMsVal) ||
+                !queryInt("toMs", 0, 0, std::numeric_limits<int64_t>::max(), toMsVal) ||
+                !queryInt("limit", 1000, 1, 5000, limitVal)) {
+                return;
             }
-            if (query.count("toMs")) {
-                try { q.toMs = std::stoll(query["toMs"]); } catch (...) {}
-            }
-            q.limit = 1000;
-            if (query.count("limit")) {
-                try { q.limit = static_cast<int>(std::clamp<int64_t>(std::stoll(query["limit"]), 1, 5000)); } catch (...) {}
-            }
+            q.fromMs = fromMsVal;
+            q.toMs = toMsVal;
+            q.limit = static_cast<int>(limitVal);
             const std::string fmt = query.count("format") ? query["format"] : "jsonl";
             if (fmt == "json") {
                 int total = 0;
@@ -2846,7 +3042,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/events/subscriptions") {
             if (!requireScope("events:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string url = body.value("url", "");
             if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
                 send(makeJsonResp(http::status::bad_request,
@@ -2872,13 +3069,12 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (!requireScope("events:read")) return;
             const std::string evId = query.count("eventId") ? query["eventId"] : "";
             const std::string epId = query.count("endpointId") ? query["endpointId"] : "";
-            int limit = 100;
-            if (query.count("limit")) {
-                try { limit = std::stoi(query["limit"]); } catch (...) {}
-            }
+            int64_t limit = 100;
+            if (!queryInt("limit", 100, 1, 1000, limit)) return;
             send(makeJsonResp(http::status::ok,
                               {{"deliveries",
-                                m_store.listEventDeliveries(evId, epId, limit)}}, cors));
+                                m_store.listEventDeliveries(evId, epId, static_cast<int>(limit))}},
+                              cors));
             return;
         }
         {
@@ -2899,7 +3095,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if ((req.method() == http::verb::put || req.method() == http::verb::patch) &&
                 std::regex_match(path, m, subItemRe)) {
                 if (!requireScope("events:write")) return;
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 if (body.contains("url") && body["url"].is_string()) {
                     const std::string url = body["url"].get<std::string>();
                     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
@@ -2927,12 +3124,11 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             if (req.method() == http::verb::get && std::regex_match(path, m, subDeliveriesRe)) {
                 if (!requireScope("events:read")) return;
-                int limit = 100;
-                if (query.count("limit")) {
-                    try { limit = std::stoi(query["limit"]); } catch (...) {}
-                }
+                int64_t limit = 100;
+                if (!queryInt("limit", 100, 1, 1000, limit)) return;
                 send(makeJsonResp(http::status::ok,
-                                  {{"deliveries", m_store.listEventDeliveries("", m[1].str(), limit)}},
+                                  {{"deliveries", m_store.listEventDeliveries(
+                                                       "", m[1].str(), static_cast<int>(limit))}},
                                   cors));
                 return;
             }
@@ -3124,7 +3320,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                                       cors));
                     return;
                 }
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string fb = body.value("feedback", "confirm");
                 const bool addHard = (fb == "add_hard_example" || body.value("addHardExample", false));
                 m_store.updateEventFeedback(m[1].str(), fb, addHard);
@@ -3161,9 +3358,11 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (req.method() == http::verb::get && path == "/v1/hard-examples") {
             if (!requireScope("events:read")) return;
             const std::string st = query.count("status") ? query["status"] : "";
-            const int limit = query.count("limit") ? std::stoi(query["limit"]) : 200;
+            int64_t limit = 200;
+            if (!queryInt("limit", 200, 1, 1000, limit)) return;
             send(makeJsonResp(http::status::ok,
-                              {{"items", m_store.listHardExamples(st, limit)}}, cors));
+                              {{"items", m_store.listHardExamples(st, static_cast<int>(limit))}},
+                              cors));
             return;
         }
         {
@@ -3279,7 +3478,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/streams/ingest-hook") {
             if (!requireScope("streams:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string action = body.value("action", "publish");
             const std::string sid = body.value("streamId", body.value("stream_id", ""));
             if (sid.empty()) {
@@ -3310,7 +3510,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/streams") {
             if (!requireScope("streams:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(6));
             body["id"] = sid;
             if (!m_store.insertStream(body)) {
@@ -3340,7 +3541,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             if (req.method() == http::verb::put && std::regex_match(path, m, strRe)) {
                 if (!requireScope("streams:write")) return;
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 if (!m_store.updateStream(m[1].str(), body)) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
@@ -3359,6 +3561,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (!waddr.empty()) {
                         auto stub = getWorkerStub(waddr);
                         grpc::ClientContext ctx;
+                        setRpcDeadline(ctx, std::chrono::seconds(5));
                         framedag::worker::StreamIdRequest sr;
                         sr.set_stream_id(sid);
                         framedag::common::StatusReply rep;
@@ -3476,7 +3679,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::post && path == "/v1/policies") {
             if (!requireScope("policies:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string pid = body.value("id", "pol_" + framedag_auth::randomHex(6));
             body["id"] = pid;
             if (!m_store.insertPolicy(body)) {
@@ -3504,7 +3708,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             if (req.method() == http::verb::put && std::regex_match(path, m, polRe)) {
                 if (!requireScope("policies:write")) return;
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 if (!m_store.updatePolicy(m[1].str(), body)) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
@@ -3529,7 +3734,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             }
             if (req.method() == http::verb::post && std::regex_match(path, m, polSimRe)) {
                 if (!requireScope("policies:read")) return;
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 nlohmann::json pol;
                 if (body.contains("policy") && body["policy"].is_object()) {
                     pol = body["policy"];
@@ -3570,7 +3776,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (req.method() == http::verb::patch && std::regex_match(path, m, depPolRe)) {
                 if (!requireScope("policies:write")) return;
                 const std::string depId = m[1].str();
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 if (!m_store.updateDeploymentPolicy(depId, body.value("policyId", ""),
                                                     body.value("streamId", ""))) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
@@ -3583,7 +3790,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             if (req.method() == http::verb::post && std::regex_match(path, m, depOvRe)) {
                 if (!requireScope("policies:write")) return;
                 const std::string depId = m[1].str();
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string mode = body.value("mode", "clear"); // force_on | suppress | clear
                 const int durSec = body.value("durationSec", 1800);
                 nlohmann::json ov = nlohmann::json::object();
@@ -3609,7 +3817,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         // External Trigger API & History
         if (req.method() == http::verb::post && path == "/v1/triggers/fire") {
             if (!requireScope("triggers:fire")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             ExternalTriggerEvent ev;
             ev.eventType = body.value("eventType", body.value("event_type", "manual.trigger"));
             ev.source = body.value("source", "api");
@@ -3646,8 +3855,10 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         }
         if (req.method() == http::verb::get && path == "/v1/triggers/history") {
             if (!requireScope("policies:read")) return;
-            const int limit = query.count("limit") ? std::stoi(query["limit"]) : 100;
-            send(makeJsonResp(http::status::ok, {{"triggers", m_store.listTriggerLogs(limit)}},
+            int64_t limit = 100;
+            if (!queryInt("limit", 100, 1, 1000, limit)) return;
+            send(makeJsonResp(http::status::ok,
+                              {{"triggers", m_store.listTriggerLogs(static_cast<int>(limit))}},
                               cors));
             return;
         }
@@ -3696,7 +3907,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
         if (req.method() == http::verb::post && path == "/v1/devices/scan") {
             if (!requireScope("devices:read")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string workerId = body.value("workerId", "");
             const std::string waddr = resolveWorkerAddress(workerId);
             if (waddr.empty()) {
@@ -3707,7 +3919,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             const std::string scanId = "scan_" + framedag_auth::randomHex(5);
             auto stub = getWorkerStub(waddr);
             grpc::ClientContext ctx;
-            const int timeoutMs = body.value("timeoutMs", 2000);
+            const int64_t timeoutMs =
+                std::clamp<int64_t>(jInt64(body, "timeoutMs", 2000), 100, 60000);
             ctx.set_deadline(std::chrono::system_clock::now() +
                              std::chrono::milliseconds(timeoutMs + 4000));
             framedag::worker::ScanDevicesRequest sreq;
@@ -3716,8 +3929,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     if (p.is_string()) sreq.add_protocols(p.get<std::string>());
                 }
             }
-            sreq.set_cidr(body.value("cidr", ""));
-            sreq.set_timeout_ms(timeoutMs);
+            sreq.set_cidr(jStr(body, "cidr", ""));
+            sreq.set_timeout_ms(static_cast<int32_t>(timeoutMs));
             if (body.contains("extra") && body["extra"].is_object()) {
                 sreq.set_extra_json(body["extra"].dump());
             }
@@ -3754,6 +3967,18 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
             };
             {
                 std::lock_guard<std::mutex> lock(m_scanMutex);
+                constexpr size_t kMaxScanSessions = 128;
+                while (m_scanSessions.size() >= kMaxScanSessions) {
+                    auto oldest = m_scanSessions.begin();
+                    for (auto it = m_scanSessions.begin(); it != m_scanSessions.end(); ++it) {
+                        if (jInt64(it->second, "finishedAtMs", 0) <
+                            jInt64(oldest->second, "finishedAtMs", 0)) {
+                            oldest = it;
+                        }
+                    }
+                    if (oldest == m_scanSessions.end()) break;
+                    m_scanSessions.erase(oldest);
+                }
                 m_scanSessions[scanId] = session;
             }
             send(makeJsonResp(http::status::ok, session, cors));
@@ -3776,7 +4001,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
         if (req.method() == http::verb::post && path == "/v1/devices") {
             if (!requireScope("devices:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const std::string id = body.value("id", "dev_" + framedag_auth::randomHex(5));
             body["id"] = id;
             if (!body.contains("name") || body.value("name", "").empty()) {
@@ -3829,7 +4055,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
         if (req.method() == http::verb::post && path == "/v1/devices/batch-adopt") {
             if (!requireScope("devices:write")) return;
-            auto body = parseJsonSafe(req.body());
+            nlohmann::json body;
+            if (!parseBody(body)) return;
             const auto defaultAuth = body.value("auth", nlohmann::json::object());
             const bool createMainStream = body.value("createMainStream", true);
             const std::string workerId = body.value("workerId", "");
@@ -3970,7 +4197,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
                 }
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string oldHost = existing->value("host", "");
                 m_store.updateDevice(devId, body);
                 const std::string newHost = body.value("host", oldHost);
@@ -4102,7 +4330,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     send(makeJsonResp(http::status::not_found, {{"error", "device_or_channel_not_found"}}, cors));
                     return;
                 }
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string wantProfile = body.value("profile", "main");
                 std::string uri;
                 for (const auto& p : ch->value("profiles", nlohmann::json::array())) {
@@ -4146,7 +4375,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
                 }
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string action = body.value("action", "stop");
                 const double speed = body.value("speed", 0.5);
                 const int presetId = body.value("presetId", 1);
@@ -4201,7 +4431,8 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, cors));
                     return;
                 }
-                auto body = parseJsonSafe(req.body());
+                nlohmann::json body;
+                if (!parseBody(body)) return;
                 const std::string action = body.value("action", "test_connection");
                 const std::string waddr = resolveWorkerAddress(dev->value("workerId", ""));
                 if (waddr.empty()) {
@@ -4233,6 +4464,15 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
         send(makeJsonResp(http::status::not_found, {{"error", "route_not_found"}, {"path", path}},
                           cors));
+    } catch (const nlohmann::json::exception& e) {
+        spdlog::warn("HTTP JSON validation error: {}", e.what());
+        try {
+            auto r = makeJsonResp(http::status::bad_request,
+                                  {{"error", "invalid_json"}, {"detail", e.what()}});
+            boost::system::error_code ec;
+            http::write(socket, r, ec);
+        } catch (...) {
+        }
     } catch (const std::exception& e) {
         spdlog::error("HTTP request error: {}", e.what());
         try {

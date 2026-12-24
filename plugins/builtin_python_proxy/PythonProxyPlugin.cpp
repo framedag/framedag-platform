@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -17,27 +18,40 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "framedag_operator_v1.h"
 
+extern char** environ;
+
 namespace {
 
 using json = nlohmann::json;
+using SteadyClock = std::chrono::steady_clock;
 
 constexpr size_t kMaxFrameSlotBytes = 1920 * 1080 * 3 + 4096; // per input, supports up to 1080p BGR8
 constexpr size_t kDefaultMaxInputs = 4;
 constexpr size_t kMaxInputsLimit = 16;
+constexpr int kMinTimeoutMs = 50;
+constexpr int kMaxTimeoutMs = 300000;
+constexpr uint32_t kMaxRpcResponseBytes = 16u * 1024u * 1024u;
 
-void copyErr(char* errBuf, size_t len, const std::string& msg)
+void copyErr(char* errBuf, size_t len, std::string_view msg)
 {
     if (!errBuf || len == 0) return;
     const size_t n = std::min(len - 1, msg.size());
@@ -45,12 +59,12 @@ void copyErr(char* errBuf, size_t len, const std::string& msg)
     errBuf[n] = '\0';
 }
 
-char* dupCString(const std::string& s)
+char* dupCString(std::string_view s)
 {
-    char* p = new char[s.size() + 1];
-    std::memcpy(p, s.data(), s.size());
+    auto p = std::make_unique<char[]>(s.size() + 1);
+    std::memcpy(p.get(), s.data(), s.size());
     p[s.size()] = '\0';
-    return p;
+    return p.release();
 }
 
 void releaseOutput(FrameDAGFrameContext* ctx)
@@ -60,42 +74,188 @@ void releaseOutput(FrameDAGFrameContext* ctx)
     ctx->out_annotations_json = nullptr;
 }
 
-bool writeAll(int fd, const uint8_t* data, size_t len, int timeoutMs)
+int clampTimeoutMs(int ms)
+{
+    return std::clamp(ms, kMinTimeoutMs, kMaxTimeoutMs);
+}
+
+int pollUntil(int fd, short events, SteadyClock::time_point deadline)
+{
+    for (;;) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   deadline - SteadyClock::now())
+                                   .count();
+        if (remaining <= 0) return 0;
+        pollfd pfd{fd, events, 0};
+        const int timeout = static_cast<int>(std::min<int64_t>(remaining, INT_MAX));
+        const int pr = ::poll(&pfd, 1, timeout);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) return 0;
+        if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+        if (events & POLLIN) {
+            if (pfd.revents & POLLIN) return 1;
+            if (pfd.revents & POLLHUP) return -1;
+        } else {
+            if (pfd.revents & POLLOUT) return 1;
+            if (pfd.revents & POLLHUP) return -1;
+        }
+        return -1;
+    }
+}
+
+bool writeAll(int fd, const uint8_t* data, size_t len, SteadyClock::time_point deadline)
 {
     size_t sent = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (sent < len) {
-        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             deadline - std::chrono::steady_clock::now())
-                             .count();
-        if (rem <= 0) return false;
-        pollfd pfd{fd, POLLOUT, 0};
-        const int pr = ::poll(&pfd, 1, static_cast<int>(rem));
-        if (pr <= 0) return false;
+        const int ready = pollUntil(fd, POLLOUT, deadline);
+        if (ready <= 0) return false;
         const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
 }
 
-bool readAll(int fd, uint8_t* data, size_t len, int timeoutMs)
+bool readAll(int fd, uint8_t* data, size_t len, SteadyClock::time_point deadline)
 {
     size_t recvd = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (recvd < len) {
-        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             deadline - std::chrono::steady_clock::now())
-                             .count();
-        if (rem <= 0) return false;
-        pollfd pfd{fd, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, static_cast<int>(rem));
-        if (pr <= 0) return false;
+        const int ready = pollUntil(fd, POLLIN, deadline);
+        if (ready <= 0) return false;
         const ssize_t n = ::recv(fd, data + recvd, len - recvd, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return false;
+        }
+        if (n == 0) return false;
         recvd += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool readStringField(const json& j, const char* key, std::string& out)
+{
+    auto it = j.find(key);
+    if (it == j.end()) return true;
+    if (!it->is_string()) return false;
+    out = it->get<std::string>();
+    return true;
+}
+
+bool readIntegerValue(const json& j, const char* key, int64_t& out)
+{
+    auto it = j.find(key);
+    if (it == j.end()) return true;
+    if (!it->is_number_integer() && !it->is_number_unsigned()) return false;
+    out = it->get<int64_t>();
+    return true;
+}
+
+std::string safeString(const json& obj, const char* key, std::string_view fallback)
+{
+    if (!obj.is_object()) return std::string(fallback);
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return std::string(fallback);
+    return it->get<std::string>();
+}
+
+bool responseOk(const json& resp)
+{
+    if (!resp.is_object()) return false;
+    auto it = resp.find("ok");
+    return it != resp.end() && it->is_boolean() && it->get<bool>();
+}
+
+std::string responseError(const json& resp, std::string_view fallback)
+{
+    if (resp.is_object()) {
+        auto it = resp.find("error");
+        if (it != resp.end() && it->is_string()) return it->get<std::string>();
+    }
+    return std::string(fallback);
+}
+
+bool validateImage(const FrameDAGImageView& img, std::string& err)
+{
+    if (!img.data) {
+        err = "empty input image data";
+        return false;
+    }
+    if (img.width <= 0 || img.height <= 0) {
+        err = "invalid input image dimensions";
+        return false;
+    }
+    if (img.channels != 1 && img.channels != 3) {
+        err = "unsupported input image channels (expected 1 or 3)";
+        return false;
+    }
+    const int64_t minStride = static_cast<int64_t>(img.width) * img.channels;
+    if (img.stride < minStride) {
+        err = "input image stride smaller than row width";
+        return false;
+    }
+    switch (img.format) {
+        case FRAMEDAG_PIX_BGR8:
+            break;
+        case FRAMEDAG_PIX_RGB8:
+            if (img.channels != 3) {
+                err = "RGB8 input image requires 3 channels";
+                return false;
+            }
+            break;
+        case FRAMEDAG_PIX_GRAY8:
+            if (img.channels != 1) {
+                err = "GRAY8 input image requires 1 channel";
+                return false;
+            }
+            break;
+        default:
+            err = "unsupported input image pixel format";
+            return false;
+    }
+    return true;
+}
+
+int acceptCloexec(int listenFd)
+{
+#ifdef SOCK_CLOEXEC
+    const int fd4 = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (fd4 >= 0 || errno != ENOSYS) return fd4;
+#endif
+    const int fd = ::accept(listenFd, nullptr, nullptr);
+    if (fd >= 0) {
+        const int flags = ::fcntl(fd, F_GETFD, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+            ::close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+std::string createPrivateRuntimeDir()
+{
+    std::vector<std::string> templates;
+    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg && std::strlen(xdg) < 64) {
+        templates.push_back(std::string(xdg) + "/framedag_py_XXXXXX");
+    }
+    templates.push_back("/tmp/framedag_py_XXXXXX");
+    for (const auto& tmpl : templates) {
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        if (::mkdtemp(buf.data()) != nullptr) {
+            return std::string(buf.data());
+        }
+    }
+    return {};
 }
 
 std::atomic<uint64_t> g_instanceSeq{1};
@@ -115,9 +275,16 @@ struct PythonProxyState {
     uint8_t* shmPtr = nullptr;
     std::string shmName;
     std::string sockPath;
+    std::string runtimeDir;
     uint64_t restartCount = 0;
 
-    ~PythonProxyState() { stopChildLocked(); }
+    ~PythonProxyState()
+    {
+        try {
+            stopChildLocked();
+        } catch (...) {
+        }
+    }
 
     void stopChildLocked()
     {
@@ -128,24 +295,27 @@ struct PythonProxyState {
         if (childPid > 0) {
             ::kill(childPid, SIGTERM);
             int status = 0;
+            bool reaped = false;
             for (int i = 0; i < 10; ++i) {
-                if (::waitpid(childPid, &status, WNOHANG) == childPid) {
-                    childPid = -1;
+                const pid_t r = ::waitpid(childPid, &status, WNOHANG);
+                if (r == childPid || (r < 0 && errno == ECHILD)) {
+                    reaped = true;
                     break;
                 }
+                if (r < 0 && errno == EINTR) continue;
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            if (childPid > 0) {
+            if (!reaped) {
                 ::kill(childPid, SIGKILL);
-                ::waitpid(childPid, &status, 0);
-                childPid = -1;
+                while (::waitpid(childPid, &status, 0) < 0 && errno == EINTR) {
+                }
             }
+            childPid = -1;
         }
-        if (shmPtr && shmPtr != MAP_FAILED) {
-            ::munmap(shmPtr, mappedSize > 0 ? mappedSize
-                                            : (kMaxFrameSlotBytes * maxInputs));
-            shmPtr = nullptr;
+        if (shmPtr && shmPtr != MAP_FAILED && mappedSize > 0) {
+            ::munmap(shmPtr, mappedSize);
         }
+        if (shmPtr) shmPtr = nullptr;
         mappedSize = 0;
         if (shmFd >= 0) {
             ::close(shmFd);
@@ -159,118 +329,194 @@ struct PythonProxyState {
             ::unlink(sockPath.c_str());
             sockPath.clear();
         }
+        if (!runtimeDir.empty()) {
+            ::rmdir(runtimeDir.c_str());
+            runtimeDir.clear();
+        }
     }
 
     bool ensureChildLocked(std::string& errorOut)
     {
-        if (childPid > 0 && sockFd >= 0) {
+        if (childPid > 0) {
             int status = 0;
-            if (::waitpid(childPid, &status, WNOHANG) == 0) {
+            pid_t r = -1;
+            do {
+                r = ::waitpid(childPid, &status, WNOHANG);
+            } while (r < 0 && errno == EINTR);
+            if (r == 0 && sockFd >= 0) {
                 return true;
             }
-            // Child died externally (e.g. SIGKILL/OOM) -> clean up and restart.
+            if (r == childPid || (r < 0 && errno == ECHILD)) {
+                childPid = -1;
+            }
+            // Child died (or its socket is gone) -> clean up without touching a reaped PID.
             stopChildLocked();
             ++restartCount;
+        } else if (sockFd >= 0 || shmPtr || shmFd >= 0 || !shmName.empty() ||
+                   !sockPath.empty() || !runtimeDir.empty()) {
+            stopChildLocked();
         }
 
-        const uint64_t seq = g_instanceSeq.fetch_add(1);
-        const std::string tag = std::to_string(::getpid()) + "_" + std::to_string(seq);
-        shmName = "/framedag_shm_" + tag;
-        sockPath = "/tmp/framedag_py_" + tag + ".sock";
+        runtimeDir = createPrivateRuntimeDir();
+        if (runtimeDir.empty()) {
+            errorOut = "failed to create private runtime directory";
+            stopChildLocked();
+            return false;
+        }
+        sockPath = runtimeDir + "/s.sock";
+        sockaddr_un addr{};
+        if (sockPath.size() >= sizeof(addr.sun_path)) {
+            errorOut = "unix socket path too long";
+            stopChildLocked();
+            return false;
+        }
 
         const size_t shmSize = kMaxFrameSlotBytes * maxInputs;
-        shmFd = ::shm_open(shmName.c_str(), O_CREAT | O_RDWR, 0600);
-        if (shmFd < 0 || ::ftruncate(shmFd, static_cast<off_t>(shmSize)) != 0) {
-            errorOut = "shm_open/ftruncate failed";
+        shmFd = -1;
+        for (int attempt = 0; attempt < 8 && shmFd < 0; ++attempt) {
+            const uint64_t seq = g_instanceSeq.fetch_add(1);
+            const std::string name = "/framedag_shm_" + std::to_string(::getpid()) + "_" +
+                                     std::to_string(seq);
+            const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                shmFd = fd;
+                shmName = name;
+                break;
+            }
+            if (errno != EEXIST) {
+                errorOut = std::string("shm_open failed: ") + std::strerror(errno);
+                break;
+            }
+        }
+        if (shmFd < 0) {
+            if (errorOut.empty()) errorOut = "shm_open failed";
             stopChildLocked();
             return false;
         }
-        shmPtr = static_cast<uint8_t*>(
-            ::mmap(nullptr, shmSize, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0));
-        if (shmPtr == MAP_FAILED) {
-            shmPtr = nullptr;
-            errorOut = "mmap failed";
+        if (::ftruncate(shmFd, static_cast<off_t>(shmSize)) != 0) {
+            errorOut = std::string("ftruncate failed: ") + std::strerror(errno);
             stopChildLocked();
             return false;
         }
+        void* mapped =
+            ::mmap(nullptr, shmSize, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
+        if (mapped == MAP_FAILED) {
+            errorOut = std::string("mmap failed: ") + std::strerror(errno);
+            stopChildLocked();
+            return false;
+        }
+        shmPtr = static_cast<uint8_t*>(mapped);
         mappedSize = shmSize;
 
-        ::unlink(sockPath.c_str());
-        int listenFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (listenFd < 0) {
-            errorOut = "socket(AF_UNIX) failed";
+            errorOut = std::string("socket(AF_UNIX) failed: ") + std::strerror(errno);
             stopChildLocked();
             return false;
         }
-        sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        std::strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
+        std::memcpy(addr.sun_path, sockPath.c_str(), sockPath.size() + 1);
         if (::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
             ::listen(listenFd, 1) != 0) {
+            const int saved = errno;
             ::close(listenFd);
-            errorOut = "bind/listen unix socket failed";
+            errorOut = std::string("bind/listen unix socket failed: ") + std::strerror(saved);
             stopChildLocked();
             return false;
         }
 
-        pid_t pid = ::fork();
-        if (pid < 0) {
-            ::close(listenFd);
-            errorOut = "fork failed";
-            stopChildLocked();
-            return false;
+        const char* envPy = ::getenv("FRAMEDAG_PYTHON_BIN");
+        std::string pyBin;
+        if (envPy && *envPy) {
+            pyBin = envPy;
+        } else if (::access("/opt/framedag-python/bin/python", X_OK) == 0) {
+            pyBin = "/opt/framedag-python/bin/python";
+        } else if (::access("/usr/bin/python3", X_OK) == 0) {
+            pyBin = "/usr/bin/python3";
+        } else {
+            pyBin = "python3";
         }
-        if (pid == 0) {
-            ::close(listenFd);
-            ::setenv("PYTHONPATH", sandboxDir.c_str(), 1);
-            const std::string shmStr = shmName;
-            const std::string sockStr = sockPath;
-            const char* envPy = ::getenv("FRAMEDAG_PYTHON_BIN");
-            const char* pyBin = nullptr;
-            if (envPy && *envPy) {
-                pyBin = envPy;
-            } else if (::access("/opt/framedag-python/bin/python", X_OK) == 0) {
-                pyBin = "/opt/framedag-python/bin/python";
-            } else if (::access("/usr/bin/python3", X_OK) == 0) {
-                pyBin = "/usr/bin/python3";
+
+        std::vector<std::string> args = {
+            pyBin,
+            "-m",
+            "framedag_sandbox.host",
+            "--socket",
+            sockPath,
+            "--shm",
+            shmName,
+            "--shm-size",
+            std::to_string(shmSize),
+            "--shm-slot-size",
+            std::to_string(kMaxFrameSlotBytes),
+        };
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (auto& s : args) argv.push_back(s.data());
+        argv.push_back(nullptr);
+
+        std::vector<std::string> envStorage;
+        bool replacedPythonPath = false;
+        for (char** e = environ; e && *e; ++e) {
+            const std::string_view entry(*e);
+            if (entry.rfind("PYTHONPATH=", 0) == 0) {
+                envStorage.push_back("PYTHONPATH=" + sandboxDir);
+                replacedPythonPath = true;
             } else {
-                pyBin = "python3";
+                envStorage.push_back(*e);
             }
-            ::execlp(pyBin, pyBin, "-m", "framedag_sandbox.host",
-                     "--socket", sockStr.c_str(),
-                     "--shm", shmStr.c_str(),
-                     "--shm-size", std::to_string(shmSize).c_str(),
-                     "--shm-slot-size", std::to_string(kMaxFrameSlotBytes).c_str(),
-                     nullptr);
-            ::_exit(127);
         }
+        if (!replacedPythonPath) {
+            envStorage.push_back("PYTHONPATH=" + sandboxDir);
+        }
+        std::vector<char*> envp;
+        envp.reserve(envStorage.size() + 1);
+        for (auto& s : envStorage) envp.push_back(s.data());
+        envp.push_back(nullptr);
 
+        pid_t pid = -1;
+        const int spawnRc =
+            ::posix_spawnp(&pid, pyBin.c_str(), nullptr, nullptr, argv.data(), envp.data());
+        if (spawnRc != 0) {
+            ::close(listenFd);
+            errorOut = std::string("posix_spawn failed: ") + std::strerror(spawnRc);
+            stopChildLocked();
+            return false;
+        }
         childPid = pid;
-        pollfd pfd{listenFd, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, 5000);
-        if (pr <= 0) {
+
+        const auto deadline = SteadyClock::now() + std::chrono::seconds(5);
+        const int ready = pollUntil(listenFd, POLLIN, deadline);
+        if (ready <= 0) {
             ::close(listenFd);
             errorOut = "Python sandbox worker timed out connecting";
             stopChildLocked();
             return false;
         }
-        sockFd = ::accept(listenFd, nullptr, nullptr);
+        const int accepted = acceptCloexec(listenFd);
         ::close(listenFd);
-        if (sockFd < 0) {
-            errorOut = "accept failed for Python sandbox";
+        if (accepted < 0) {
+            errorOut = std::string("accept failed for Python sandbox: ") +
+                       std::strerror(errno);
             stopChildLocked();
             return false;
         }
+        sockFd = accepted;
 
-        // Send initial configure RPC
         json cfgReq = {
             {"cmd", "configure"},
             {"operator", opName},
             {"config", opConfig},
         };
         json cfgResp;
-        if (!sendRpcLocked(cfgReq, cfgResp, errorOut) || !cfgResp.value("ok", false)) {
-            if (errorOut.empty()) errorOut = cfgResp.value("error", "python configure failed");
+        std::string rpcErr;
+        if (!sendRpcLocked(cfgReq, cfgResp, rpcErr)) {
+            errorOut = rpcErr;
+            stopChildLocked();
+            return false;
+        }
+        if (!responseOk(cfgResp)) {
+            errorOut = responseError(cfgResp, "python configure failed");
             stopChildLocked();
             return false;
         }
@@ -280,24 +526,31 @@ struct PythonProxyState {
     bool sendRpcLocked(const json& req, json& respOut, std::string& errorOut)
     {
         const std::string payload = req.dump();
+        if (payload.size() > UINT32_MAX) {
+            errorOut = "UDS request too large";
+            return false;
+        }
         const uint32_t netLen = htonl(static_cast<uint32_t>(payload.size()));
-        if (!writeAll(sockFd, reinterpret_cast<const uint8_t*>(&netLen), 4, timeoutMs) ||
-            !writeAll(sockFd, reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), timeoutMs)) {
+        const auto timeout = std::chrono::milliseconds(clampTimeoutMs(timeoutMs));
+        const auto deadline = SteadyClock::now() + timeout;
+        if (!writeAll(sockFd, reinterpret_cast<const uint8_t*>(&netLen), 4, deadline) ||
+            !writeAll(sockFd, reinterpret_cast<const uint8_t*>(payload.data()),
+                      payload.size(), deadline)) {
             errorOut = "UDS write failed or timed out";
             return false;
         }
         uint32_t respNetLen = 0;
-        if (!readAll(sockFd, reinterpret_cast<uint8_t*>(&respNetLen), 4, timeoutMs)) {
+        if (!readAll(sockFd, reinterpret_cast<uint8_t*>(&respNetLen), 4, deadline)) {
             errorOut = "UDS read header failed or timed out";
             return false;
         }
         const uint32_t respLen = ntohl(respNetLen);
-        if (respLen == 0 || respLen > 16 * 1024 * 1024) {
+        if (respLen == 0 || respLen > kMaxRpcResponseBytes) {
             errorOut = "Invalid UDS response size";
             return false;
         }
         std::string respBuf(respLen, '\0');
-        if (!readAll(sockFd, reinterpret_cast<uint8_t*>(respBuf.data()), respLen, timeoutMs)) {
+        if (!readAll(sockFd, reinterpret_cast<uint8_t*>(respBuf.data()), respLen, deadline)) {
             errorOut = "UDS read body failed or timed out";
             return false;
         }
@@ -311,203 +564,336 @@ struct PythonProxyState {
     }
 };
 
-void* pyCreate() { return new PythonProxyState(); }
-void pyDestroy(void* p) { delete static_cast<PythonProxyState*>(p); }
+void* pyCreate()
+{
+    try {
+        return std::make_unique<PythonProxyState>().release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void pyDestroy(void* p)
+{
+    try {
+        delete static_cast<PythonProxyState*>(p);
+    } catch (...) {
+    }
+}
 
 int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
 {
-    auto* st = static_cast<PythonProxyState*>(p);
-    std::lock_guard<std::mutex> lock(st->mutex);
-    auto j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
-    if (!j.is_discarded() && j.is_object()) {
-        st->opName = j.value("operator", st->opName);
-        st->timeoutMs = j.value("timeout_ms", st->timeoutMs);
-        st->sandboxDir = j.value("sandbox_dir", st->sandboxDir);
-        int requestedInputs = static_cast<int>(kDefaultMaxInputs);
-        if (j.contains("max_inputs") && j["max_inputs"].is_number_integer()) {
-            requestedInputs = j["max_inputs"].get<int>();
-        } else if (j.contains("num_frames") && j["num_frames"].is_number_integer()) {
-            requestedInputs = j["num_frames"].get<int>();
-        }
-        const size_t newMaxInputs = static_cast<size_t>(
-            std::clamp(requestedInputs, 1, static_cast<int>(kMaxInputsLimit)));
-        if (newMaxInputs != st->maxInputs) {
-            if (st->childPid > 0 || st->sockFd >= 0 || st->shmPtr || st->mappedSize > 0) {
-                st->stopChildLocked();
-            }
-            st->maxInputs = newMaxInputs;
-        }
-        st->opConfig = j;
-    }
-    if (st->childPid > 0 && st->sockFd >= 0) {
-        json resp;
-        std::string rpcErr;
-        if (!st->sendRpcLocked(json{{"cmd", "configure"}, {"operator", st->opName}, {"config", st->opConfig}},
-                               resp, rpcErr)) {
-            st->stopChildLocked();
-            copyErr(err, errLen, rpcErr);
+    try {
+        auto* st = static_cast<PythonProxyState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
             return -1;
         }
+        const json j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
+        if (j.is_discarded() || !j.is_object()) {
+            copyErr(err, errLen, "invalid python.sandbox_op config JSON");
+            return -1;
+        }
+
+        std::string opName = "edge_defect_py";
+        std::string sandboxDir = FRAMEDAG_SANDBOX_DIR;
+        if (!readStringField(j, "operator", opName) ||
+            !readStringField(j, "sandbox_dir", sandboxDir)) {
+            copyErr(err, errLen, "operator and sandbox_dir must be strings");
+            return -1;
+        }
+        if (opName.empty()) {
+            copyErr(err, errLen, "operator must not be empty");
+            return -1;
+        }
+
+        int timeoutMs = 1500;
+        if (j.contains("timeout_ms")) {
+            int64_t raw = 0;
+            if (!readIntegerValue(j, "timeout_ms", raw)) {
+                copyErr(err, errLen, "timeout_ms must be an integer");
+                return -1;
+            }
+            timeoutMs = clampTimeoutMs(
+                static_cast<int>(std::clamp<int64_t>(raw, kMinTimeoutMs, kMaxTimeoutMs)));
+        }
+
+        bool hasMaxInputs = false;
+        bool hasNumFrames = false;
+        int64_t maxInputsRaw = static_cast<int64_t>(kDefaultMaxInputs);
+        int64_t numFramesRaw = 0;
+        if (j.contains("max_inputs")) {
+            if (!readIntegerValue(j, "max_inputs", maxInputsRaw)) {
+                copyErr(err, errLen, "max_inputs must be an integer");
+                return -1;
+            }
+            hasMaxInputs = true;
+        }
+        if (j.contains("num_frames")) {
+            if (!readIntegerValue(j, "num_frames", numFramesRaw)) {
+                copyErr(err, errLen, "num_frames must be an integer");
+                return -1;
+            }
+            hasNumFrames = true;
+        }
+        if (hasMaxInputs && hasNumFrames && maxInputsRaw != numFramesRaw) {
+            copyErr(err, errLen, "conflicting max_inputs and num_frames values");
+            return -1;
+        }
+        const int64_t requested =
+            hasMaxInputs ? maxInputsRaw : (hasNumFrames ? numFramesRaw : maxInputsRaw);
+        const size_t newMaxInputs = static_cast<size_t>(
+            std::clamp<int64_t>(requested, 1, static_cast<int64_t>(kMaxInputsLimit)));
+
+        std::lock_guard<std::mutex> lock(st->mutex);
+        const bool maxInputsChanged = newMaxInputs != st->maxInputs;
+        const bool sandboxChanged = sandboxDir != st->sandboxDir;
+        bool stopAfterCommit = false;
+
+        if (st->childPid > 0 && st->sockFd >= 0) {
+            const json req = {
+                {"cmd", "configure"},
+                {"operator", opName},
+                {"config", j},
+            };
+            json resp;
+            std::string rpcErr;
+            if (!st->sendRpcLocked(req, resp, rpcErr)) {
+                st->stopChildLocked();
+                copyErr(err, errLen, rpcErr);
+                return -1;
+            }
+            if (!responseOk(resp)) {
+                copyErr(err, errLen, responseError(resp, "python configure failed"));
+                return -1;
+            }
+            stopAfterCommit = maxInputsChanged || sandboxChanged;
+        }
+
+        st->opName = std::move(opName);
+        st->timeoutMs = timeoutMs;
+        st->sandboxDir = std::move(sandboxDir);
+        st->opConfig = j;
+        st->maxInputs = newMaxInputs;
+        if (stopAfterCommit) st->stopChildLocked();
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("python.sandbox_op configure failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "python.sandbox_op configure failed: unknown error");
+        return -1;
     }
-    return 0;
 }
 
 int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
-    auto* st = static_cast<PythonProxyState*>(p);
-    if (!ctx) {
-        copyErr(err, errLen, "empty frame context");
-        return -1;
-    }
-
-    FrameDAGInputView implicitView{};
-    const FrameDAGInputView* views = ctx->inputs;
-    size_t viewCount = ctx->input_count;
-    if (!views || viewCount == 0) {
-        implicitView.name = "frame";
-        implicitView.stream_id = ctx->stream_id;
-        implicitView.frame_id = ctx->frame_id;
-        implicitView.timestamp_ns = ctx->timestamp_ns;
-        implicitView.image = ctx->image;
-        implicitView.annotations_json = ctx->annotations_json;
-        views = &implicitView;
-        viewCount = 1;
-    }
-    if (viewCount > st->maxInputs) {
-        copyErr(err, errLen,
-                ("input_count exceeds configured max_inputs (set max_inputs): " +
-                 std::to_string(viewCount) + " > " + std::to_string(st->maxInputs))
-                    .c_str());
-        return -1;
-    }
-
-    std::vector<size_t> frameBytes(viewCount, 0);
-    for (size_t i = 0; i < viewCount; ++i) {
-        const auto& img = views[i].image;
-        if (!img.data || img.width <= 0 || img.height <= 0 || img.channels <= 0) {
-            copyErr(err, errLen, ("empty input image at index " + std::to_string(i)).c_str());
+    try {
+        auto* st = static_cast<PythonProxyState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
             return -1;
         }
-        const size_t rowBytes =
-            static_cast<size_t>(img.width) * static_cast<size_t>(img.channels);
-        frameBytes[i] = rowBytes * static_cast<size_t>(img.height);
-        if (frameBytes[i] > kMaxFrameSlotBytes) {
+        if (!ctx) {
+            copyErr(err, errLen, "empty frame context");
+            return -1;
+        }
+
+        std::lock_guard<std::mutex> lock(st->mutex);
+        FrameDAGInputView implicitView{};
+        const FrameDAGInputView* views = ctx->inputs;
+        size_t viewCount = ctx->input_count;
+        if (!views || viewCount == 0) {
+            implicitView.name = "frame";
+            implicitView.stream_id = ctx->stream_id;
+            implicitView.frame_id = ctx->frame_id;
+            implicitView.timestamp_ns = ctx->timestamp_ns;
+            implicitView.image = ctx->image;
+            implicitView.annotations_json = ctx->annotations_json;
+            views = &implicitView;
+            viewCount = 1;
+        }
+        if (viewCount > st->maxInputs) {
             copyErr(err, errLen,
-                    ("input " + std::to_string(i) + " exceeds SHM slot size (1080p BGR8)").c_str());
-            return -1;
-        }
-    }
-
-    json ann = (ctx->annotations_json && *ctx->annotations_json)
-                   ? json::parse(ctx->annotations_json, nullptr, false)
-                   : json::object();
-    if (ann.is_discarded()) ann = json::object();
-
-    const auto& primary = views[0];
-    const auto& primaryImg = primary.image;
-    json req = {
-        {"cmd", "process"},
-        {"operator", st->opName},
-        {"frame_id", primary.frame_id != 0 ? primary.frame_id : ctx->frame_id},
-        {"timestamp_ns", primary.timestamp_ns != 0 ? primary.timestamp_ns : ctx->timestamp_ns},
-        {"stream_id", (primary.stream_id && *primary.stream_id)
-                          ? primary.stream_id
-                          : (ctx->stream_id ? ctx->stream_id : "")},
-        {"width", primaryImg.width},
-        {"height", primaryImg.height},
-        {"channels", primaryImg.channels},
-        {"data_size", frameBytes[0]},
-        {"annotations", ann},
-    };
-    json inputsJson = json::array();
-    for (size_t i = 0; i < viewCount; ++i) {
-        const auto& iv = views[i];
-        const auto& img = iv.image;
-        json item = {
-            {"name", (iv.name && *iv.name) ? iv.name : ("input" + std::to_string(i))},
-            {"stream_id", (iv.stream_id && *iv.stream_id)
-                              ? iv.stream_id
-                              : (ctx->stream_id ? ctx->stream_id : "")},
-            {"frame_id", iv.frame_id != 0 ? iv.frame_id : ctx->frame_id},
-            {"timestamp_ns", iv.timestamp_ns != 0 ? iv.timestamp_ns : ctx->timestamp_ns},
-            {"width", img.width},
-            {"height", img.height},
-            {"channels", img.channels},
-            {"offset", i * kMaxFrameSlotBytes},
-            {"data_size", frameBytes[i]},
-        };
-        const char* ivAnn = iv.annotations_json;
-        const bool sameAnn = !ivAnn || !ctx->annotations_json ||
-                             std::strcmp(ivAnn, ctx->annotations_json) == 0;
-        if (!sameAnn) {
-            auto parsed = json::parse(ivAnn, nullptr, false);
-            item["annotations"] = parsed.is_discarded() ? json::object() : parsed;
-        }
-        inputsJson.push_back(std::move(item));
-    }
-    req["inputs"] = std::move(inputsJson);
-
-    std::lock_guard<std::mutex> lock(st->mutex);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        std::string startErr;
-        if (!st->ensureChildLocked(startErr)) {
-            copyErr(err, errLen, startErr);
+                    "input_count exceeds configured max_inputs (set max_inputs): " +
+                        std::to_string(viewCount) + " > " + std::to_string(st->maxInputs));
             return -1;
         }
 
-        // Copy each input's tightly-packed rows into its own POSIX SHM slot.
+        std::vector<size_t> frameBytes(viewCount, 0);
         for (size_t i = 0; i < viewCount; ++i) {
             const auto& img = views[i].image;
+            std::string verr;
+            if (!validateImage(img, verr)) {
+                copyErr(err, errLen, "invalid input image at index " + std::to_string(i) +
+                                         ": " + verr);
+                return -1;
+            }
             const size_t rowBytes =
                 static_cast<size_t>(img.width) * static_cast<size_t>(img.channels);
-            uint8_t* dst = st->shmPtr + i * kMaxFrameSlotBytes;
-            for (int y = 0; y < img.height; ++y) {
-                std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
-                            img.data + static_cast<size_t>(y) * img.stride,
-                            rowBytes);
+            frameBytes[i] = rowBytes * static_cast<size_t>(img.height);
+            if (frameBytes[i] > kMaxFrameSlotBytes) {
+                copyErr(err, errLen,
+                        "input " + std::to_string(i) +
+                            " exceeds SHM slot size (1080p BGR8)");
+                return -1;
             }
         }
 
-        json resp;
-        std::string rpcErr;
-        if (st->sendRpcLocked(req, resp, rpcErr)) {
-            if (!resp.value("ok", false)) {
-                copyErr(err, errLen, resp.value("error", "python operator error"));
+        json ann = (ctx->annotations_json && *ctx->annotations_json)
+                       ? json::parse(ctx->annotations_json, nullptr, false)
+                       : json::object();
+        if (ann.is_discarded() || !ann.is_object()) ann = json::object();
+
+        const auto& primary = views[0];
+        const auto& primaryImg = primary.image;
+        json req = {
+            {"cmd", "process"},
+            {"operator", st->opName},
+            {"frame_id", primary.frame_id != 0 ? primary.frame_id : ctx->frame_id},
+            {"timestamp_ns",
+             primary.timestamp_ns != 0 ? primary.timestamp_ns : ctx->timestamp_ns},
+            {"stream_id", (primary.stream_id && *primary.stream_id)
+                              ? primary.stream_id
+                              : (ctx->stream_id ? ctx->stream_id : "")},
+            {"width", primaryImg.width},
+            {"height", primaryImg.height},
+            {"channels", primaryImg.channels},
+            {"data_size", frameBytes[0]},
+            {"annotations", ann},
+        };
+        json inputsJson = json::array();
+        for (size_t i = 0; i < viewCount; ++i) {
+            const auto& iv = views[i];
+            const auto& img = iv.image;
+            json item = {
+                {"name", (iv.name && *iv.name) ? iv.name : ("input" + std::to_string(i))},
+                {"stream_id", (iv.stream_id && *iv.stream_id)
+                                  ? iv.stream_id
+                                  : (ctx->stream_id ? ctx->stream_id : "")},
+                {"frame_id", iv.frame_id != 0 ? iv.frame_id : ctx->frame_id},
+                {"timestamp_ns",
+                 iv.timestamp_ns != 0 ? iv.timestamp_ns : ctx->timestamp_ns},
+                {"width", img.width},
+                {"height", img.height},
+                {"channels", img.channels},
+                {"offset", i * kMaxFrameSlotBytes},
+                {"data_size", frameBytes[i]},
+            };
+            const char* ivAnn = iv.annotations_json;
+            const bool sameAnn = !ivAnn || !ctx->annotations_json ||
+                                 std::strcmp(ivAnn, ctx->annotations_json) == 0;
+            if (!sameAnn) {
+                auto parsed = json::parse(ivAnn, nullptr, false);
+                item["annotations"] =
+                    (parsed.is_discarded() || !parsed.is_object()) ? json::object()
+                                                                    : std::move(parsed);
+            }
+            inputsJson.push_back(std::move(item));
+        }
+        req["inputs"] = std::move(inputsJson);
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            std::string startErr;
+            if (!st->ensureChildLocked(startErr)) {
+                copyErr(err, errLen, startErr);
                 return -1;
             }
-            json outAnn = resp.contains("annotations") ? resp["annotations"] : ann;
-            outAnn["python_sandbox_pid"] = st->childPid;
-            outAnn["python_sandbox_restarts"] = st->restartCount;
-            if (!outAnn.contains("inference_runs") || !outAnn["inference_runs"].is_array()) {
-                outAnn["inference_runs"] = json::array();
+
+            for (size_t i = 0; i < viewCount; ++i) {
+                const auto& img = views[i].image;
+                const size_t rowBytes =
+                    static_cast<size_t>(img.width) * static_cast<size_t>(img.channels);
+                const size_t slotOffset = i * kMaxFrameSlotBytes;
+                if (slotOffset + frameBytes[i] > st->mappedSize) {
+                    copyErr(err, errLen, "SHM slot bounds exceeded");
+                    return -1;
+                }
+                uint8_t* dst = st->shmPtr + slotOffset;
+                const bool convertRgb = (img.format == FRAMEDAG_PIX_RGB8 && img.channels == 3);
+                if (!convertRgb && static_cast<size_t>(img.stride) == rowBytes) {
+                    std::memcpy(dst, img.data, frameBytes[i]);
+                } else if (!convertRgb) {
+                    for (int y = 0; y < img.height; ++y) {
+                        std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
+                                    img.data + static_cast<size_t>(y) * img.stride,
+                                    rowBytes);
+                    }
+                } else {
+                    for (int y = 0; y < img.height; ++y) {
+                        const uint8_t* srcRow =
+                            img.data + static_cast<size_t>(y) * img.stride;
+                        uint8_t* dstRow = dst + static_cast<size_t>(y) * rowBytes;
+                        for (int x = 0; x < img.width; ++x) {
+                            dstRow[x * 3 + 0] = srcRow[x * 3 + 2];
+                            dstRow[x * 3 + 1] = srcRow[x * 3 + 1];
+                            dstRow[x * 3 + 2] = srcRow[x * 3 + 0];
+                        }
+                    }
+                }
             }
-            const std::string device = st->opConfig.value("device", "cpu");
-            outAnn["inference_runs"].push_back(json{
-                {"operatorType", st->opName},
-                {"runtime", "python"},
-                {"backend", device.empty() ? "python_sandbox" : device},
-                {"precision", st->opConfig.value("dtype", "auto")},
-                {"task", "python_operator"},
-            });
-            ctx->out_annotations_json = dupCString(outAnn.dump());
-            ctx->release_output = releaseOutput;
-            return 0;
+
+            json resp;
+            std::string rpcErr;
+            if (st->sendRpcLocked(req, resp, rpcErr)) {
+                if (!responseOk(resp)) {
+                    copyErr(err, errLen, responseError(resp, "python operator error"));
+                    return -1;
+                }
+                json outAnn;
+                if (resp.contains("annotations")) {
+                    if (!resp["annotations"].is_object()) {
+                        copyErr(err, errLen,
+                                "Python sandbox returned non-object annotations");
+                        st->stopChildLocked();
+                        return -1;
+                    }
+                    outAnn = resp["annotations"];
+                } else {
+                    outAnn = ann;
+                }
+                if (!outAnn.is_object()) outAnn = json::object();
+                outAnn["python_sandbox_pid"] = st->childPid;
+                outAnn["python_sandbox_restarts"] = st->restartCount;
+                if (!outAnn.contains("inference_runs") ||
+                    !outAnn["inference_runs"].is_array()) {
+                    outAnn["inference_runs"] = json::array();
+                }
+                const std::string device = safeString(st->opConfig, "device", "cpu");
+                const std::string dtype = safeString(st->opConfig, "dtype", "auto");
+                outAnn["inference_runs"].push_back(json{
+                    {"operatorType", st->opName},
+                    {"runtime", "python"},
+                    {"backend", device.empty() ? "python_sandbox" : device},
+                    {"precision", dtype},
+                    {"task", "python_operator"},
+                });
+                ctx->out_annotations_json = dupCString(outAnn.dump());
+                ctx->release_output = releaseOutput;
+                return 0;
+            }
+            // Crash/timeout -> kill and retry once automatically
+            st->stopChildLocked();
+            ++st->restartCount;
+            if (attempt == 1) {
+                copyErr(err, errLen, rpcErr);
+                return -1;
+            }
         }
-        // Crash/timeout -> kill and retry once automatically
-        st->stopChildLocked();
-        ++st->restartCount;
-        if (attempt == 1) {
-            copyErr(err, errLen, rpcErr);
-            return -1;
-        }
+        return -1;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("python.sandbox_op failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "python.sandbox_op failed: unknown error");
+        return -1;
     }
-    return -1;
 }
 
 static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
 static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
 
-static const char* kPySchema = R"JSON({
+static constexpr char kPySchema[] = R"JSON({
   "type": "object",
   "properties": {
     "operator": {
@@ -556,7 +942,7 @@ extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_r
     size_t* out_count)
 {
     if (out_count) {
-        *out_count = sizeof(kOperators) / sizeof(kOperators[0]);
+        *out_count = std::size(kOperators);
     }
     return kOperators;
 }

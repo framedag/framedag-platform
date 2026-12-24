@@ -4,15 +4,18 @@
 #include "Gb28181SipServer.h"
 
 #include <algorithm>
+#include <array>
 #include <arpa/inet.h>
-#include <cctype>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
-#include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <iomanip>
 #include <netinet/in.h>
 #include <poll.h>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,62 +28,71 @@ namespace framedag_cp {
 
 namespace {
 
+constexpr int64_t kNonceTtlMs = 60 * 1000;
+
 int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
 
-std::string toLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
+std::string toLower(std::string_view sv) {
+    std::string out(sv);
+    std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
+    return out;
 }
 
-std::string trim(std::string s) {
+std::string_view trimView(std::string_view s) {
     const auto a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return {};
+    if (a == std::string_view::npos) return {};
     const auto b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
 }
 
-std::string extractXmlTag(const std::string& xml, const std::string& tag) {
-    const std::string open = "<" + tag + ">";
-    const std::string close = "</" + tag + ">";
+std::string trim(std::string_view s) {
+    return std::string(trimView(s));
+}
+
+bool parseInteger(std::string_view text, int64_t& out) {
+    const std::string_view t = trimView(text);
+    if (t.empty()) return false;
+    int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(t.data(), t.data() + t.size(), value, 10);
+    if (ec != std::errc{} || ptr != t.data() + t.size()) return false;
+    out = value;
+    return true;
+}
+
+std::string extractXmlTag(std::string_view xml, std::string_view tag) {
+    const std::string open = "<" + std::string(tag) + ">";
+    const std::string close = "</" + std::string(tag) + ">";
     const auto p1 = xml.find(open);
-    if (p1 == std::string::npos) return {};
+    if (p1 == std::string_view::npos) return {};
     const auto p2 = xml.find(close, p1 + open.size());
-    if (p2 == std::string::npos) return {};
+    if (p2 == std::string_view::npos) return {};
     return trim(xml.substr(p1 + open.size(), p2 - (p1 + open.size())));
 }
 
-std::vector<std::string> extractXmlItems(const std::string& xml, const std::string& tag) {
+std::vector<std::string> extractXmlItems(std::string_view xml, std::string_view tag) {
     std::vector<std::string> out;
-    const std::string open = "<" + tag + ">";
-    const std::string close = "</" + tag + ">";
+    const std::string open = "<" + std::string(tag) + ">";
+    const std::string close = "</" + std::string(tag) + ">";
     size_t pos = 0;
     while (pos < xml.size()) {
         const auto p1 = xml.find(open, pos);
-        if (p1 == std::string::npos) break;
+        if (p1 == std::string_view::npos) break;
         const auto p2 = xml.find(close, p1 + open.size());
-        if (p2 == std::string::npos) break;
-        out.push_back(xml.substr(p1 + open.size(), p2 - (p1 + open.size())));
+        if (p2 == std::string_view::npos) break;
+        out.emplace_back(xml.substr(p1 + open.size(), p2 - (p1 + open.size())));
         pos = p2 + close.size();
     }
     return out;
 }
 
-std::string extractSipUser(const std::string& uriHeader) {
+std::string extractSipUser(std::string_view uriHeader) {
     static const std::regex re(R"(sip:([^@;>\s]+))", std::regex::icase);
-    std::smatch m;
-    if (std::regex_search(uriHeader, m, re)) {
-        return m[1].str();
-    }
-    return {};
-}
-
-std::string extractTag(const std::string& header) {
-    static const std::regex re(R"(tag=([^;\s>]+))", std::regex::icase);
+    const std::string header(uriHeader);
     std::smatch m;
     if (std::regex_search(header, m, re)) {
         return m[1].str();
@@ -88,80 +100,107 @@ std::string extractTag(const std::string& header) {
     return {};
 }
 
-std::string parseDigestParam(const std::string& hdr, const std::string& key) {
-    std::regex re(key + R"re(\s*=\s*(?:"([^"]*)"|([^\s,]+)))re", std::regex::icase);
+std::string extractTag(std::string_view header) {
+    static const std::regex re(R"(tag=([^;\s>]+))", std::regex::icase);
+    const std::string h(header);
     std::smatch m;
-    if (std::regex_search(hdr, m, re)) {
+    if (std::regex_search(h, m, re)) {
+        return m[1].str();
+    }
+    return {};
+}
+
+std::string parseDigestParam(std::string_view hdr, std::string_view key) {
+    const std::regex re(std::string(key) + R"re(\s*=\s*(?:"([^"]*)"|([^\s,]+)))re",
+                        std::regex::icase);
+    const std::string h(hdr);
+    std::smatch m;
+    if (std::regex_search(h, m, re)) {
         return m[1].matched ? m[1].str() : m[2].str();
     }
     return {};
 }
 
 std::string formatSsrc10(uint32_t ssrc) {
-    char buf[16] = {};
-    std::snprintf(buf, sizeof(buf), "%010u", ssrc);
-    return std::string(buf);
+    std::array<char, 16> buf{};
+    const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), ssrc);
+    if (ec != std::errc{}) return "0000000000";
+    const size_t len = static_cast<size_t>(ptr - buf.data());
+    std::string out;
+    if (len < 10) out.assign(10 - len, '0');
+    out.append(buf.data(), len);
+    return out;
 }
 
-int parseCSeqNum(const std::string& cseq) {
-    try {
-        return std::stoi(trim(cseq));
-    } catch (...) {
-        return 1;
+int parseCSeqNum(std::string_view cseq) {
+    const std::string_view t = trimView(cseq);
+    const auto space = t.find(' ');
+    const std::string_view numPart = space == std::string_view::npos ? t : t.substr(0, space);
+    int64_t value = 0;
+    if (parseInteger(numPart, value) && value >= 0 && value <= 2147483647) {
+        return static_cast<int>(value);
     }
+    return 1;
 }
 
-void parseSipPacket(const std::string& raw,
+void parseSipPacket(std::string_view raw,
                     std::string& startLine,
                     std::map<std::string, std::string>& hdrs,
                     std::string& body) {
+    std::string_view head = raw;
+    std::string_view bodyView;
     const auto sep = raw.find("\r\n\r\n");
-    std::string head;
-    if (sep != std::string::npos) {
+    if (sep != std::string_view::npos) {
         head = raw.substr(0, sep);
-        body = raw.substr(sep + 4);
+        bodyView = raw.substr(sep + 4);
     } else {
         const auto sep2 = raw.find("\n\n");
-        if (sep2 != std::string::npos) {
+        if (sep2 != std::string_view::npos) {
             head = raw.substr(0, sep2);
-            body = raw.substr(sep2 + 2);
-        } else {
-            head = raw;
-            body.clear();
+            bodyView = raw.substr(sep2 + 2);
         }
     }
+    body.assign(bodyView);
 
-    std::istringstream iss(head);
-    std::string line;
-    if (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        startLine = trim(line);
-    }
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const auto colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        std::string k = toLower(trim(line.substr(0, colon)));
-        // Expand compact SIP headers
-        if (k == "v") k = "via";
-        else if (k == "f") k = "from";
-        else if (k == "t") k = "to";
-        else if (k == "i") k = "call-id";
-        else if (k == "m") k = "contact";
-        else if (k == "l") k = "content-length";
-        else if (k == "c") k = "content-type";
-        hdrs[k] = trim(line.substr(colon + 1));
+    size_t pos = 0;
+    bool first = true;
+    while (pos <= head.size()) {
+        const auto nl = head.find('\n', pos);
+        const std::string_view line =
+            nl == std::string_view::npos ? head.substr(pos) : head.substr(pos, nl - pos);
+        const std::string_view clean =
+            !line.empty() && line.back() == '\r' ? line.substr(0, line.size() - 1) : line;
+        if (first) {
+            startLine = trim(clean);
+            first = false;
+        } else {
+            const auto colon = clean.find(':');
+            if (colon != std::string_view::npos) {
+                std::string k = toLower(trimView(clean.substr(0, colon)));
+                // Expand compact SIP headers
+                if (k == "v") k = "via";
+                else if (k == "f") k = "from";
+                else if (k == "t") k = "to";
+                else if (k == "i") k = "call-id";
+                else if (k == "m") k = "contact";
+                else if (k == "l") k = "content-length";
+                else if (k == "c") k = "content-type";
+                hdrs[k] = trim(clean.substr(colon + 1));
+            }
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
     }
 }
 
 std::string buildSipResponse(int code,
-                             const std::string& reason,
+                             std::string_view reason,
                              const std::map<std::string, std::string>& reqHdrs,
-                             const std::string& extraHeaders = "",
-                             const std::string& toTag = "") {
+                             std::string_view extraHeaders = {},
+                             std::string_view toTag = {}) {
     std::string toHdr = reqHdrs.count("to") ? reqHdrs.at("to") : "";
     if (!toTag.empty() && toHdr.find("tag=") == std::string::npos) {
-        toHdr += ";tag=" + toTag;
+        toHdr += ";tag=" + std::string(toTag);
     }
     std::ostringstream oss;
     oss << "SIP/2.0 " << code << " " << reason << "\r\n";
@@ -177,58 +216,98 @@ std::string buildSipResponse(int code,
 
 } // namespace
 
+Gb28181SipServer::UdpSocket::~UdpSocket() {
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
 Gb28181SipServer::Gb28181SipServer(Gb28181Config cfg) : m_cfg(std::move(cfg)) {}
 
 Gb28181SipServer::~Gb28181SipServer() {
     stop();
 }
 
+void Gb28181SipServer::setRegisterCallback(RegisterCallback cb) {
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_onRegister = std::move(cb);
+}
+
+void Gb28181SipServer::setCatalogCallback(CatalogCallback cb) {
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_onCatalog = std::move(cb);
+}
+
+void Gb28181SipServer::setOfflineCallback(OfflineCallback cb) {
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_onOffline = std::move(cb);
+}
+
+void Gb28181SipServer::setAlarmCallback(AlarmCallback cb) {
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_onAlarm = std::move(cb);
+}
+
 std::string Gb28181SipServer::buildPtzCmdHex(const std::string& action, double speed, int presetId) {
     // GB/T 28181-2016 Annex A 8-byte PTZ command: A5 0F 01 <cmd> <pan> <tilt> <zoom> <checksum>
-    uint8_t b[8] = {0xA5, 0x0F, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+    std::array<uint8_t, 8> b{0xA5, 0x0F, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
     const uint8_t spd = static_cast<uint8_t>(std::clamp(static_cast<int>(speed * 255.0), 16, 255));
-    if (action == "stop") {
+    const std::string_view act(action);
+    if (act == "stop") {
         b[3] = 0x00;
-    } else if (action == "right") {
+    } else if (act == "right") {
         b[3] = 0x01;
         b[4] = spd;
-    } else if (action == "left") {
+    } else if (act == "left") {
         b[3] = 0x02;
         b[4] = spd;
-    } else if (action == "down") {
+    } else if (act == "down") {
         b[3] = 0x04;
         b[5] = spd;
-    } else if (action == "up") {
+    } else if (act == "up") {
         b[3] = 0x08;
         b[5] = spd;
-    } else if (action == "zoom_in") {
+    } else if (act == "zoom_in") {
         b[3] = 0x10;
         b[6] = static_cast<uint8_t>((spd >> 4) << 4);
-    } else if (action == "zoom_out") {
+    } else if (act == "zoom_out") {
         b[3] = 0x20;
         b[6] = static_cast<uint8_t>((spd >> 4) << 4);
-    } else if (action == "preset_goto") {
+    } else if (act == "preset_goto") {
         b[3] = 0x82;
         b[5] = static_cast<uint8_t>(std::clamp(presetId, 1, 255));
     }
     int sum = 0;
-    for (int i = 0; i < 7; ++i) sum += b[i];
+    for (uint8_t v : std::span<const uint8_t>(b.data(), 7)) sum += v;
     b[7] = static_cast<uint8_t>(sum & 0xFF);
-    std::ostringstream oss;
-    oss << std::uppercase << std::hex << std::setfill('0');
-    for (int i = 0; i < 8; ++i) oss << std::setw(2) << static_cast<unsigned int>(b[i]);
-    return oss.str();
+    static constexpr std::array<char, 16> kHex = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                                  '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
+    std::string out;
+    out.reserve(16);
+    for (uint8_t v : b) {
+        out.push_back(kHex[v >> 4]);
+        out.push_back(kHex[v & 0x0F]);
+    }
+    return out;
 }
 
 bool Gb28181SipServer::start(std::string& errorOut) {
+    std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex);
     if (m_running.load()) return true;
-    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        errorOut = "Failed to create GB28181 SIP UDP socket";
+
+    auto sock = std::make_shared<UdpSocket>();
+    sock->fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock->fd < 0) {
+        errorOut = "Failed to create GB28181 SIP UDP socket: " + std::string(std::strerror(errno));
         return false;
     }
     int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (::setsockopt(sock->fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+        errorOut = "Failed to set SO_REUSEADDR on GB28181 SIP socket: " +
+                   std::string(std::strerror(errno));
+        return false;
+    }
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -236,90 +315,153 @@ bool Gb28181SipServer::start(std::string& errorOut) {
     if (m_cfg.bindHost.empty() || m_cfg.bindHost == "0.0.0.0") {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (::inet_pton(AF_INET, m_cfg.bindHost.c_str(), &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        errorOut = "Invalid GB28181 bind host: " + m_cfg.bindHost;
+        return false;
     }
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ::close(fd);
-        errorOut = "Failed to bind GB28181 SIP UDP " + m_cfg.bindHost + ":" + std::to_string(m_cfg.port);
+    if (::bind(sock->fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        errorOut = "Failed to bind GB28181 SIP UDP " + m_cfg.bindHost + ":" +
+                   std::to_string(m_cfg.port) + ": " + std::string(std::strerror(errno));
         return false;
     }
 
     sockaddr_in actual{};
     socklen_t alen = sizeof(actual);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&actual), &alen) == 0) {
-        m_boundPort.store(ntohs(actual.sin_port));
+    if (::getsockname(sock->fd, reinterpret_cast<sockaddr*>(&actual), &alen) != 0) {
+        errorOut = "Failed to query bound GB28181 SIP port: " + std::string(std::strerror(errno));
+        return false;
     }
+    m_boundPort.store(ntohs(actual.sin_port));
 
-    m_sockFd = fd;
+    {
+        std::lock_guard<std::mutex> lock(m_socketMutex);
+        m_socket = std::move(sock);
+    }
     m_running.store(true);
-    m_recvThread = std::thread([this] { recvLoop(); });
-    m_reaperThread = std::thread([this] { reaperLoop(); });
+    m_recvThread = std::jthread([this](std::stop_token st) { recvLoop(st); });
+    m_reaperThread = std::jthread([this](std::stop_token st) { reaperLoop(st); });
     spdlog::info("GB28181 SIP server listening on udp://{}:{} (id={})",
                  m_cfg.bindHost, m_boundPort.load(), m_cfg.sipId);
     return true;
 }
 
 void Gb28181SipServer::stop() {
-    if (!m_running.exchange(false)) return;
-    if (m_recvThread.joinable()) m_recvThread.join();
-    if (m_reaperThread.joinable()) m_reaperThread.join();
-    if (m_sockFd >= 0) {
-        ::close(m_sockFd);
-        m_sockFd = -1;
+    std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex);
+    m_running.store(false);
+    if (m_recvThread.joinable()) m_recvThread.request_stop();
+    if (m_reaperThread.joinable()) m_reaperThread.request_stop();
+    if (m_recvThread.joinable() && m_recvThread.get_id() != std::this_thread::get_id()) {
+        m_recvThread.join();
     }
+    if (m_reaperThread.joinable() && m_reaperThread.get_id() != std::this_thread::get_id()) {
+        m_reaperThread.join();
+    }
+    std::lock_guard<std::mutex> sockLock(m_socketMutex);
+    m_socket.reset();
 }
 
-void Gb28181SipServer::sendRaw(const std::string& msg, const std::string& dstIp, uint16_t dstPort) {
-    if (m_sockFd < 0 || dstIp.empty() || dstPort == 0) return;
+bool Gb28181SipServer::sendRaw(std::string_view msg, std::string_view dstIp, uint16_t dstPort) {
+    if (dstIp.empty() || dstPort == 0) return false;
+    std::shared_ptr<UdpSocket> sock;
+    {
+        std::lock_guard<std::mutex> lock(m_socketMutex);
+        sock = m_socket;
+    }
+    if (!sock || sock->fd < 0) return false;
+
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(dstPort);
-    if (::inet_pton(AF_INET, dstIp.c_str(), &dst.sin_addr) != 1) return;
-    ::sendto(m_sockFd, msg.data(), msg.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+    const std::string ip(dstIp);
+    if (::inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) {
+        spdlog::warn("GB28181 drop SIP datagram: invalid destination IP '{}'", ip);
+        return false;
+    }
+    const ssize_t sent = ::sendto(sock->fd, msg.data(), msg.size(), 0,
+                                  reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+    if (sent < 0) {
+        spdlog::warn("GB28181 sendto {}:{} failed: {}", ip, dstPort, std::strerror(errno));
+        return false;
+    }
+    return static_cast<size_t>(sent) == msg.size();
 }
 
-void Gb28181SipServer::recvLoop() {
-    char buf[65536];
-    while (m_running.load()) {
-        pollfd pfd{m_sockFd, POLLIN, 0};
-        if (::poll(&pfd, 1, 100) <= 0) continue;
+void Gb28181SipServer::recvLoop(std::stop_token stopToken) {
+    std::shared_ptr<UdpSocket> sock;
+    {
+        std::lock_guard<std::mutex> lock(m_socketMutex);
+        sock = m_socket;
+    }
+    if (!sock || sock->fd < 0) return;
+
+    std::array<char, 65536> buf{};
+    while (!stopToken.stop_requested() && m_running.load()) {
+        pollfd pfd{sock->fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            spdlog::warn("GB28181 SIP poll failed: {}", std::strerror(errno));
+            break;
+        }
+        if (pr == 0) continue;
+        if ((pfd.revents & POLLIN) == 0) continue;
         sockaddr_in src{};
         socklen_t srcLen = sizeof(src);
-        const ssize_t n = ::recvfrom(m_sockFd, buf, sizeof(buf) - 1, 0,
+        const ssize_t n = ::recvfrom(sock->fd, buf.data(), buf.size(), 0,
                                      reinterpret_cast<sockaddr*>(&src), &srcLen);
-        if (n <= 0) continue;
-        buf[n] = '\0';
-        char ipStr[INET_ADDRSTRLEN] = {};
-        ::inet_ntop(AF_INET, &src.sin_addr, ipStr, sizeof(ipStr));
-        handleDatagram(std::string(buf, static_cast<size_t>(n)), ipStr, ntohs(src.sin_port));
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            spdlog::warn("GB28181 SIP recvfrom failed: {}", std::strerror(errno));
+            continue;
+        }
+        if (n == 0) continue;
+        std::array<char, INET_ADDRSTRLEN> ipStr{};
+        if (!::inet_ntop(AF_INET, &src.sin_addr, ipStr.data(), ipStr.size())) continue;
+        handleDatagram(std::string_view(buf.data(), static_cast<size_t>(n)), ipStr.data(),
+                       ntohs(src.sin_port));
     }
 }
 
-void Gb28181SipServer::reaperLoop() {
-    while (m_running.load()) {
-        for (int i = 0; i < 20 && m_running.load(); ++i) {
+void Gb28181SipServer::reaperLoop(std::stop_token stopToken) {
+    while (!stopToken.stop_requested() && m_running.load()) {
+        for (int i = 0; i < 20; ++i) {
+            if (stopToken.stop_requested() || !m_running.load()) return;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        if (!m_running.load()) break;
+        if (stopToken.stop_requested() || !m_running.load()) break;
         const int64_t now = nowMs();
         const int64_t timeoutMs = static_cast<int64_t>(std::max(30, m_cfg.keepaliveTimeoutSec)) * 1000LL;
         std::vector<std::string> wentOffline;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto it = m_pendingNonces.begin(); it != m_pendingNonces.end();) {
+                if (it->second.expiresAtMs <= now) {
+                    it = m_pendingNonces.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             for (auto& [id, s] : m_sessions) {
-                if (s.status == "online" && s.lastKeepaliveMs > 0 && (now - s.lastKeepaliveMs) > timeoutMs) {
+                if (s.status == "online" && s.lastKeepaliveMs > 0 &&
+                    (now - s.lastKeepaliveMs) > timeoutMs) {
                     s.status = "offline";
                     wentOffline.push_back(id);
                 }
             }
         }
-        if (m_onOffline) {
-            for (const auto& id : wentOffline) m_onOffline(id);
+        if (!wentOffline.empty()) {
+            OfflineCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(m_callbackMutex);
+                cb = m_onOffline;
+            }
+            if (cb) {
+                for (const auto& id : wentOffline) cb(id);
+            }
         }
     }
 }
 
-void Gb28181SipServer::handleDatagram(const std::string& msg,
+void Gb28181SipServer::handleDatagram(std::string_view msg,
                                       const std::string& srcIp,
                                       uint16_t srcPort) {
     std::string startLine;
@@ -329,13 +471,12 @@ void Gb28181SipServer::handleDatagram(const std::string& msg,
     if (startLine.empty()) return;
 
     if (startLine.rfind("SIP/2.0 ", 0) == 0) {
-        int code = 0;
-        try {
-            code = std::stoi(startLine.substr(8));
-        } catch (...) {
-            return;
-        }
-        handleResponse(code, hdrs, body, srcIp, srcPort);
+        const std::string_view rest = trimView(std::string_view(startLine).substr(8));
+        const auto space = rest.find(' ');
+        const std::string_view codeText = space == std::string_view::npos ? rest : rest.substr(0, space);
+        int64_t code = 0;
+        if (!parseInteger(codeText, code) || code < 100 || code > 699) return;
+        handleResponse(static_cast<int>(code), hdrs, body, srcIp, srcPort);
     } else if (startLine.rfind("REGISTER ", 0) == 0) {
         handleRegister(hdrs, srcIp, srcPort);
     } else if (startLine.rfind("MESSAGE ", 0) == 0) {
@@ -359,17 +500,21 @@ void Gb28181SipServer::handleRegister(const std::map<std::string, std::string>& 
         return;
     }
 
-    int expires = 3600;
+    int64_t expiresVal = 3600;
     if (hdrs.count("expires")) {
-        try { expires = std::stoi(hdrs.at("expires")); } catch (...) {}
+        if (!parseInteger(hdrs.at("expires"), expiresVal) || expiresVal < 0 ||
+            expiresVal > 31536000) {
+            expiresVal = 3600;
+        }
     }
+    const int expires = static_cast<int>(expiresVal);
 
     if (!m_cfg.password.empty()) {
         if (!hdrs.count("authorization")) {
             const std::string nonce = framedag_auth::randomHex(12);
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                m_pendingNonces[gbId] = nonce;
+                m_pendingNonces[gbId] = PendingNonce{nonce, nowMs() + kNonceTtlMs};
             }
             const std::string www = "WWW-Authenticate: Digest realm=\"" + m_cfg.realm +
                                     "\",nonce=\"" + nonce + "\",algorithm=MD5\r\n";
@@ -383,15 +528,30 @@ void Gb28181SipServer::handleRegister(const std::map<std::string, std::string>& 
         const std::string uri = parseDigestParam(auth, "uri");
         const std::string resp = toLower(parseDigestParam(auth, "response"));
 
-        std::string expectedNonce;
+        if (realm != m_cfg.realm || user != gbId) {
+            sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
+            return;
+        }
+
+        PendingNonce pending;
+        bool haveNonce = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_pendingNonces.count(gbId)) expectedNonce = m_pendingNonces[gbId];
+            auto it = m_pendingNonces.find(gbId);
+            if (it != m_pendingNonces.end()) {
+                // Nonces are single-use to prevent replay.
+                pending = it->second;
+                m_pendingNonces.erase(it);
+                haveNonce = pending.expiresAtMs >= nowMs() && pending.nonce == nonce;
+            }
         }
-        if (expectedNonce.empty()) expectedNonce = nonce;
+        if (!haveNonce) {
+            sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
+            return;
+        }
         const std::string ha1 = framedag_auth::md5Hex(user + ":" + realm + ":" + m_cfg.password);
         const std::string ha2 = framedag_auth::md5Hex("REGISTER:" + uri);
-        const std::string expected = toLower(framedag_auth::md5Hex(ha1 + ":" + expectedNonce + ":" + ha2));
+        const std::string expected = toLower(framedag_auth::md5Hex(ha1 + ":" + pending.nonce + ":" + ha2));
 
         if (!framedag_auth::constantTimeEquals(resp, expected)) {
             sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
@@ -400,7 +560,7 @@ void Gb28181SipServer::handleRegister(const std::map<std::string, std::string>& 
     }
 
     Gb28181DeviceSession sessionCopy;
-    bool offline = (expires == 0);
+    const bool offline = (expires == 0);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto& s = m_sessions[gbId];
@@ -419,9 +579,19 @@ void Gb28181SipServer::handleRegister(const std::map<std::string, std::string>& 
     sendRaw(buildSipResponse(200, "OK", hdrs, extra, "vf-reg"), srcIp, srcPort);
 
     if (offline) {
-        if (m_onOffline) m_onOffline(gbId);
+        OfflineCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(m_callbackMutex);
+            cb = m_onOffline;
+        }
+        if (cb) cb(gbId);
     } else {
-        if (m_onRegister) m_onRegister(sessionCopy);
+        RegisterCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(m_callbackMutex);
+            cb = m_onRegister;
+        }
+        if (cb) cb(sessionCopy);
     }
 }
 
@@ -429,17 +599,41 @@ void Gb28181SipServer::handleMessage(const std::map<std::string, std::string>& h
                                      const std::string& body,
                                      const std::string& srcIp,
                                      uint16_t srcPort) {
-    sendRaw(buildSipResponse(200, "OK", hdrs), srcIp, srcPort);
-
     const std::string cmdType = extractXmlTag(body, "CmdType");
     const std::string deviceId = extractXmlTag(body, "DeviceID");
     const std::string fromUser = extractSipUser(hdrs.count("from") ? hdrs.at("from") : "");
-    const std::string effectiveId = !fromUser.empty() ? fromUser : deviceId;
+
+    if (fromUser.empty()) {
+        sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_sessions.find(fromUser);
+        if (it == m_sessions.end()) {
+            sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
+            return;
+        }
+        if (!it->second.remoteIp.empty() && it->second.remoteIp != srcIp) {
+            sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
+            return;
+        }
+        if ((cmdType == "Keepalive" || cmdType == "Catalog") && !deviceId.empty() &&
+            deviceId != fromUser) {
+            sendRaw(buildSipResponse(403, "Forbidden", hdrs), srcIp, srcPort);
+            return;
+        }
+    }
+
+    sendRaw(buildSipResponse(200, "OK", hdrs), srcIp, srcPort);
+
+    const std::string effectiveId = fromUser;
 
     if (cmdType == "Keepalive") {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto& s = m_sessions[effectiveId];
-        s.gbDeviceId = effectiveId;
+        auto it = m_sessions.find(effectiveId);
+        if (it == m_sessions.end()) return;
+        auto& s = it->second;
         s.remoteIp = srcIp;
         s.remotePort = srcPort;
         s.lastKeepaliveMs = nowMs();
@@ -465,28 +659,41 @@ void Gb28181SipServer::handleMessage(const std::map<std::string, std::string>& h
         }
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            auto& s = m_sessions[effectiveId];
-            s.gbDeviceId = effectiveId;
+            auto it = m_sessions.find(effectiveId);
+            if (it == m_sessions.end()) return;
+            auto& s = it->second;
             s.remoteIp = srcIp;
             s.remotePort = srcPort;
             s.lastKeepaliveMs = nowMs();
             s.status = "online";
             if (!channels.empty()) s.channels = channels;
         }
-        if (!channels.empty() && m_onCatalog) {
-            m_onCatalog(effectiveId, channels);
+        if (!channels.empty()) {
+            CatalogCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(m_callbackMutex);
+                cb = m_onCatalog;
+            }
+            if (cb) cb(effectiveId, channels);
         }
         return;
     }
 
-    if (cmdType == "Alarm" && m_onAlarm) {
-        m_onAlarm(effectiveId, {
-            {"deviceId", deviceId},
-            {"alarmPriority", extractXmlTag(body, "AlarmPriority")},
-            {"alarmMethod", extractXmlTag(body, "AlarmMethod")},
-            {"alarmTime", extractXmlTag(body, "AlarmTime")},
-            {"alarmDescription", extractXmlTag(body, "AlarmDescription")},
-        });
+    if (cmdType == "Alarm") {
+        AlarmCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(m_callbackMutex);
+            cb = m_onAlarm;
+        }
+        if (cb) {
+            cb(effectiveId, {
+                                 {"deviceId", deviceId},
+                                 {"alarmPriority", extractXmlTag(body, "AlarmPriority")},
+                                 {"alarmMethod", extractXmlTag(body, "AlarmMethod")},
+                                 {"alarmTime", extractXmlTag(body, "AlarmTime")},
+                                 {"alarmDescription", extractXmlTag(body, "AlarmDescription")},
+                             });
+        }
     }
 }
 
@@ -504,6 +711,7 @@ void Gb28181SipServer::handleResponse(int statusCode,
             std::lock_guard<std::mutex> lock(m_mutex);
             auto it = m_dialogs.find(callId);
             if (it != m_dialogs.end()) {
+                if (!it->second.remoteIp.empty() && it->second.remoteIp != srcIp) return;
                 it->second.toTag = extractTag(hdrs.count("to") ? hdrs.at("to") : "");
                 it->second.established = true;
                 dlg = it->second;
@@ -511,8 +719,13 @@ void Gb28181SipServer::handleResponse(int statusCode,
             }
         }
         if (found) {
-            const std::string toHdr = hdrs.count("to") ? hdrs.at("to") : ("<sip:" + dlg.channelId + "@" + m_cfg.realm + ">");
-            const std::string fromHdr = hdrs.count("from") ? hdrs.at("from") : ("<sip:" + m_cfg.sipId + "@" + m_cfg.realm + ">;tag=" + dlg.fromTag);
+            const std::string toHdr = hdrs.count("to")
+                                          ? hdrs.at("to")
+                                          : ("<sip:" + dlg.channelId + "@" + m_cfg.realm + ">");
+            const std::string fromHdr =
+                hdrs.count("from")
+                    ? hdrs.at("from")
+                    : ("<sip:" + m_cfg.sipId + "@" + m_cfg.realm + ">;tag=" + dlg.fromTag);
             std::ostringstream ack;
             ack << "ACK sip:" << dlg.channelId << "@" << srcIp << ":" << srcPort << " SIP/2.0\r\n"
                 << "Via: SIP/2.0/UDP " << m_cfg.bindHost << ":" << m_boundPort.load()
@@ -567,7 +780,10 @@ bool Gb28181SipServer::queryCatalog(const std::string& gbDeviceId, std::string& 
         << "Content-Type: Application/MANSCDP+xml\r\n"
         << "Content-Length: " << body.size() << "\r\n\r\n"
         << body;
-    sendRaw(msg.str(), s.remoteIp, s.remotePort);
+    if (!sendRaw(msg.str(), s.remoteIp, s.remotePort)) {
+        errorOut = "Failed to send GB28181 Catalog query";
+        return false;
+    }
     return true;
 }
 
@@ -633,7 +849,10 @@ bool Gb28181SipServer::sendInvite(const std::string& gbDeviceId,
         m_dialogs[callId] = MediaDialog{callId, gbDeviceId, targetCh, s.remoteIp, s.remotePort,
                                         fromTag, "", 20, ssrc, false};
     }
-    sendRaw(msg.str(), s.remoteIp, s.remotePort);
+    if (!sendRaw(msg.str(), s.remoteIp, s.remotePort)) {
+        errorOut = "Failed to send GB28181 INVITE";
+        return false;
+    }
     callIdOut = callId;
     return true;
 }
@@ -661,7 +880,10 @@ bool Gb28181SipServer::sendBye(const std::string& callId, std::string& errorOut)
         << "Call-ID: " << callId << "\r\n"
         << "CSeq: " << (dlg.cseq + 1) << " BYE\r\n"
         << "Content-Length: 0\r\n\r\n";
-    sendRaw(msg.str(), dlg.remoteIp, dlg.remotePort);
+    if (!sendRaw(msg.str(), dlg.remoteIp, dlg.remotePort)) {
+        errorOut = "Failed to send GB28181 BYE";
+        return false;
+    }
     return true;
 }
 
@@ -704,7 +926,10 @@ bool Gb28181SipServer::sendPtzControl(const std::string& gbDeviceId,
         << "Content-Type: Application/MANSCDP+xml\r\n"
         << "Content-Length: " << body.size() << "\r\n\r\n"
         << body;
-    sendRaw(msg.str(), s.remoteIp, s.remotePort);
+    if (!sendRaw(msg.str(), s.remoteIp, s.remotePort)) {
+        errorOut = "Failed to send GB28181 PTZ control";
+        return false;
+    }
     return true;
 }
 

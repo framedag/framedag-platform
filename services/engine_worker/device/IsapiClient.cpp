@@ -4,11 +4,13 @@
 #include "IsapiClient.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <map>
-#include <regex>
 #include <sstream>
+#include <string_view>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -100,12 +102,58 @@ HttpResult sendWithDigestAuth(http::verb method,
     return res;
 }
 
-std::string parseDigestParam(const std::string& hdr, const std::string& key) {
-    static const std::string kQuotes = "\"";
-    std::regex re(key + R"re(\s*=\s*(?:"([^"]*)"|([^\s,]+)))re", std::regex::icase);
-    std::smatch m;
-    if (std::regex_search(hdr, m, re)) {
-        return m[1].matched ? m[1].str() : m[2].str();
+char asciiLowerChar(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+bool equalsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (asciiLowerChar(a[i]) != asciiLowerChar(b[i])) return false;
+    }
+    return true;
+}
+
+std::string parseDigestParam(std::string_view hdr, std::string_view key) {
+    size_t i = 0;
+    while (i < hdr.size()) {
+        while (i < hdr.size() &&
+               (hdr[i] == ' ' || hdr[i] == '\t' || hdr[i] == ',' || hdr[i] == '\r' ||
+                hdr[i] == '\n')) {
+            ++i;
+        }
+        if (i >= hdr.size()) break;
+        const size_t nameStart = i;
+        while (i < hdr.size() && hdr[i] != '=' && hdr[i] != ',' && hdr[i] != ' ' &&
+               hdr[i] != '\t' && hdr[i] != '\r' && hdr[i] != '\n') {
+            ++i;
+        }
+        const std::string_view name = hdr.substr(nameStart, i - nameStart);
+        while (i < hdr.size() && (hdr[i] == ' ' || hdr[i] == '\t')) ++i;
+        if (name.empty() || i >= hdr.size() || hdr[i] != '=') {
+            // Scheme token (e.g. "Digest") or malformed parameter; continue scanning.
+            if (i == nameStart) ++i;
+            continue;
+        }
+        ++i;
+        while (i < hdr.size() && (hdr[i] == ' ' || hdr[i] == '\t')) ++i;
+        if (i >= hdr.size()) return {};
+        std::string value;
+        if (hdr[i] == '"' || hdr[i] == '\'') {
+            const char quote = hdr[i++];
+            const size_t valueStart = i;
+            while (i < hdr.size() && hdr[i] != quote) ++i;
+            value.assign(hdr.substr(valueStart, i - valueStart));
+            if (i < hdr.size()) ++i;
+        } else {
+            const size_t valueStart = i;
+            while (i < hdr.size() && hdr[i] != ',' && hdr[i] != ' ' && hdr[i] != '\t' &&
+                   hdr[i] != '\r' && hdr[i] != '\n') {
+                ++i;
+            }
+            value.assign(hdr.substr(valueStart, i - valueStart));
+        }
+        if (equalsIgnoreCase(name, key)) return value;
     }
     return {};
 }
@@ -114,19 +162,18 @@ std::string formatIsoUtcNow() {
     auto now = std::chrono::system_clock::now();
     std::time_t tt = std::chrono::system_clock::to_time_t(now);
     std::tm utc{};
-    gmtime_r(&tt, &utc);
-    char buf[64] = {};
-    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return std::string(buf);
+    if (!gmtime_r(&tt, &utc)) return {};
+    std::array<char, 64> buf{};
+    std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return std::string(buf.data());
 }
 
-int parseIntOr(const std::string& s, int fallback) {
+int parseIntOr(std::string_view s, int fallback) {
     if (s.empty()) return fallback;
-    try {
-        return std::stoi(s);
-    } catch (...) {
-        return fallback;
-    }
+    int value = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return fallback;
+    return value;
 }
 
 } // namespace

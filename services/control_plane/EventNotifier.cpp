@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
-#include <sstream>
+#include <optional>
+#include <string_view>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
@@ -19,6 +21,7 @@
 
 #include "Crypto.h"
 #include "Event.h"
+#include "PolicyEngine.h"
 
 namespace framedag_cp {
 
@@ -30,21 +33,20 @@ using tcp = net::ip::tcp;
 
 namespace {
 
-std::string lower(std::string s)
+std::string lower(std::string_view sv)
 {
-    std::transform(s.begin(), s.end(), s.begin(),
+    std::string out(sv);
+    std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
+    return out;
 }
 
-bool wildcardMatch(const std::string& pattern, const std::string& value)
+std::string jsonStr(const nlohmann::json& j, const char* key, const std::string& fallback = {})
 {
-    if (pattern.empty() || pattern == "*") return true;
-    if (pattern == value) return true;
-    if (pattern.size() > 1 && pattern.back() == '*') {
-        return value.rfind(pattern.substr(0, pattern.size() - 1), 0) == 0;
-    }
-    return false;
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_string()) return fallback;
+    return it->get<std::string>();
 }
 
 std::string hexOf(std::string_view raw)
@@ -59,55 +61,109 @@ std::string hexOf(std::string_view raw)
     return out;
 }
 
+std::optional<uint16_t> parsePort(std::string_view text)
+{
+    if (text.empty()) return std::nullopt;
+    uint32_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value == 0 || value > 65535u) {
+        return std::nullopt;
+    }
+    return static_cast<uint16_t>(value);
+}
+
 struct ParsedUrl {
     bool valid = false;
     bool tls = false;
     std::string scheme;
     std::string host;
     std::string port;
+    uint16_t portNum = 0;
+    std::string hostHeader;
     std::string target = "/";
 };
 
-ParsedUrl parseUrl(const std::string& url)
+ParsedUrl parseUrl(std::string_view url)
 {
     ParsedUrl out;
-    const size_t sep = url.find("://");
-    if (sep == std::string::npos) return out;
+    const auto sep = url.find("://");
+    if (sep == std::string_view::npos) return out;
     out.scheme = lower(url.substr(0, sep));
     if (out.scheme == "http") {
         out.tls = false;
         out.port = "80";
+        out.portNum = 80;
     } else if (out.scheme == "https") {
         out.tls = true;
         out.port = "443";
+        out.portNum = 443;
     } else {
         return out;
     }
-    const std::string rest = url.substr(sep + 3);
-    const size_t slash = rest.find('/');
-    const std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
-    out.target = slash == std::string::npos ? "/" : rest.substr(slash);
+
+    const std::string_view rest = url.substr(sep + 3);
+    const auto slash = rest.find('/');
+    const std::string_view authority =
+        slash == std::string_view::npos ? rest : rest.substr(0, slash);
+    out.target = slash == std::string_view::npos ? "/" : std::string(rest.substr(slash));
     if (authority.empty()) return out;
-    const size_t at = authority.rfind('@');
-    const std::string hostPort = at == std::string::npos ? authority : authority.substr(at + 1);
-    if (!hostPort.empty() && hostPort.front() == '[') {
-        const size_t close = hostPort.find(']');
-        if (close == std::string::npos) return out;
-        out.host = hostPort.substr(1, close - 1);
-        if (close + 1 < hostPort.size() && hostPort[close + 1] == ':') {
-            out.port = hostPort.substr(close + 2);
+
+    const auto at = authority.rfind('@');
+    const std::string_view hostPort = at == std::string_view::npos ? authority : authority.substr(at + 1);
+    if (hostPort.empty()) return out;
+
+    std::string_view hostView;
+    std::string_view portView;
+    if (hostPort.front() == '[') {
+        const auto close = hostPort.find(']');
+        if (close == std::string_view::npos || close <= 1) return out;
+        hostView = hostPort.substr(1, close - 1);
+        if (close + 1 < hostPort.size()) {
+            if (hostPort[close + 1] != ':') return out;
+            portView = hostPort.substr(close + 2);
+            if (portView.empty()) return out;
         }
     } else {
-        const size_t colon = hostPort.rfind(':');
-        if (colon == std::string::npos) {
-            out.host = hostPort;
+        const auto colon = hostPort.rfind(':');
+        if (colon == std::string_view::npos) {
+            hostView = hostPort;
         } else {
-            out.host = hostPort.substr(0, colon);
-            out.port = hostPort.substr(colon + 1);
+            if (hostPort.find(':') != colon) return out; // unbracketed IPv6 is invalid
+            hostView = hostPort.substr(0, colon);
+            portView = hostPort.substr(colon + 1);
+            if (portView.empty()) return out;
         }
     }
-    out.valid = !out.host.empty() && !out.port.empty();
+    if (hostView.empty()) return out;
+    out.host = std::string(hostView);
+    if (!portView.empty()) {
+        auto port = parsePort(portView);
+        if (!port) return out;
+        out.portNum = *port;
+        out.port = std::string(portView);
+    }
+    const bool ipv6 = out.host.find(':') != std::string::npos;
+    out.hostHeader = (ipv6 ? ("[" + out.host + "]") : out.host) + ":" + out.port;
+    out.valid = true;
     return out;
+}
+
+// Reuse the synchronous I/O and TLS client contexts per worker thread to avoid
+// reconstructing SSL_CTX and io_context on every delivery attempt.
+net::io_context& threadIoContext()
+{
+    thread_local net::io_context ioc;
+    return ioc;
+}
+
+ssl::context& threadSslContext()
+{
+    struct Holder {
+        ssl::context ctx{ssl::context::tls_client};
+        Holder() { ctx.set_default_verify_paths(); }
+    };
+    thread_local Holder holder;
+    return holder.ctx;
 }
 
 void prepareRequestHeaders(http::request<http::string_body>& req,
@@ -119,13 +175,14 @@ void prepareRequestHeaders(http::request<http::string_body>& req,
                            const std::string& eventType,
                            const std::string& deliveryId)
 {
-    req.set(http::field::host, parsed.host + ":" + parsed.port);
+    req.set(http::field::host, parsed.hostHeader);
     req.set(http::field::user_agent, "FrameDAG-Event-Dispatcher/1.0");
     req.set(http::field::content_type, "application/json");
     if (extraHeaders.is_object()) {
         for (const auto& [k, v] : extraHeaders.items()) {
             if (!v.is_string()) continue;
-            if (lower(k) == "host" || lower(k) == "content-type") continue;
+            const std::string key = lower(k);
+            if (key == "host" || key == "content-type") continue;
             req.set(k, v.get<std::string>());
         }
     }
@@ -146,41 +203,51 @@ void prepareRequestHeaders(http::request<http::string_body>& req,
 bool eventSubscriptionMatches(const nlohmann::json& sub, const nlohmann::json& event)
 {
     if (!sub.is_object() || !event.is_object()) return false;
-    if (sub.contains("enabled") && !sub["enabled"].get<bool>()) return false;
-    const std::string dep = sub.value("deploymentId", "");
-    if (!dep.empty() && dep != event.value("deploymentId", "")) return false;
-    const std::string minSev = sub.value("minSeverity", "info");
-    if (framedag_core::severityRank(event.value("severity", "info")) <
+    if (sub.contains("enabled")) {
+        if (!sub["enabled"].is_boolean() || !sub["enabled"].get<bool>()) return false;
+    }
+    if (sub.contains("deploymentId") && !sub["deploymentId"].is_string()) return false;
+    const std::string dep = jsonStr(sub, "deploymentId");
+    if (!dep.empty() && dep != jsonStr(event, "deploymentId")) return false;
+
+    if (sub.contains("minSeverity") && !sub["minSeverity"].is_string()) return false;
+    const std::string minSev = jsonStr(sub, "minSeverity", "info");
+    if (framedag_core::severityRank(jsonStr(event, "severity", "info")) <
         framedag_core::severityRank(minSev)) {
         return false;
     }
-    if (sub.contains("categories") && sub["categories"].is_array() &&
-        !sub["categories"].empty()) {
-        const std::string cat = event.value("category", "");
-        bool ok = false;
-        for (const auto& c : sub["categories"]) {
-            if (c.is_string() && wildcardMatch(c.get<std::string>(), cat)) {
-                ok = true;
-                break;
+
+    if (sub.contains("categories")) {
+        if (!sub["categories"].is_array()) return false;
+        if (!sub["categories"].empty()) {
+            const std::string cat = jsonStr(event, "category");
+            bool ok = false;
+            for (const auto& c : sub["categories"]) {
+                if (c.is_string() && PolicyEngine::wildcardMatch(c.get<std::string>(), cat)) {
+                    ok = true;
+                    break;
+                }
             }
+            if (!ok) return false;
         }
-        if (!ok) return false;
     }
-    if (sub.contains("eventTypes") && sub["eventTypes"].is_array() &&
-        !sub["eventTypes"].empty()) {
-        const std::string et = event.value("eventType", "");
-        const std::string kind = event.value("kind", "");
-        bool ok = false;
-        for (const auto& t : sub["eventTypes"]) {
-            if (!t.is_string()) continue;
-            const std::string pat = t.get<std::string>();
-            if (wildcardMatch(pat, et) || wildcardMatch(pat, kind) ||
-                pat == event.value("category", "")) {
-                ok = true;
-                break;
+    if (sub.contains("eventTypes")) {
+        if (!sub["eventTypes"].is_array()) return false;
+        if (!sub["eventTypes"].empty()) {
+            const std::string et = jsonStr(event, "eventType");
+            const std::string kind = jsonStr(event, "kind");
+            bool ok = false;
+            for (const auto& t : sub["eventTypes"]) {
+                if (!t.is_string()) continue;
+                const std::string pat = t.get<std::string>();
+                if (PolicyEngine::wildcardMatch(pat, et) || PolicyEngine::wildcardMatch(pat, kind) ||
+                    pat == jsonStr(event, "category")) {
+                    ok = true;
+                    break;
+                }
             }
+            if (!ok) return false;
         }
-        if (!ok) return false;
     }
     return true;
 }
@@ -191,9 +258,12 @@ nlohmann::json buildWebhookPayload(const nlohmann::json& event,
                                    int64_t nowMs)
 {
     nlohmann::json ev = event;
-    if (ev.contains("snapshotPath")) ev.erase("snapshotPath");
-    if (ev.value("hasSnapshot", false)) {
-        ev["snapshotUrl"] = "/v1/events/" + ev.value("id", "") + "/snapshot";
+    if (ev.is_object()) {
+        if (ev.contains("snapshotPath")) ev.erase("snapshotPath");
+        if (ev.contains("hasSnapshot") && ev["hasSnapshot"].is_boolean() &&
+            ev["hasSnapshot"].get<bool>()) {
+            ev["snapshotUrl"] = "/v1/events/" + jsonStr(ev, "id") + "/snapshot";
+        }
     }
     return nlohmann::json{
         {"schemaVersion", "1.0"},
@@ -210,7 +280,8 @@ WebhookPostResult postEventWebhook(const std::string& url,
                                    int timeoutMs,
                                    const std::string& eventId,
                                    const std::string& eventType,
-                                   const std::string& deliveryId)
+                                   const std::string& deliveryId,
+                                   const std::function<bool()>& shouldCancel)
 {
     WebhookPostResult result;
     const ParsedUrl parsed = parseUrl(url);
@@ -218,10 +289,20 @@ WebhookPostResult postEventWebhook(const std::string& url,
         result.error = "invalid webhook url";
         return result;
     }
+    auto cancelled = [&] { return shouldCancel && shouldCancel(); };
+    if (cancelled()) {
+        result.error = "cancelled";
+        return result;
+    }
     try {
-        net::io_context ioc;
+        net::io_context& ioc = threadIoContext();
         tcp::resolver resolver(ioc);
-        const auto endpoints = resolver.resolve(parsed.host, parsed.port);
+        boost::system::error_code resolveEc;
+        const auto endpoints = resolver.resolve(parsed.host, parsed.port, resolveEc);
+        if (resolveEc) {
+            result.error = "resolve failed: " + resolveEc.message();
+            return result;
+        }
         const auto timeout = std::chrono::milliseconds(std::max(100, timeoutMs));
         http::response<http::string_body> res;
 
@@ -229,20 +310,26 @@ WebhookPostResult postEventWebhook(const std::string& url,
             beast::tcp_stream stream(ioc);
             stream.expires_after(timeout);
             stream.connect(endpoints);
+            if (cancelled()) {
+                result.error = "cancelled";
+                return result;
+            }
             http::request<http::string_body> req{http::verb::post, parsed.target, 11};
             prepareRequestHeaders(req, parsed, body, secret, extraHeaders, eventId, eventType,
                                   deliveryId);
             stream.expires_after(timeout);
             http::write(stream, req);
+            if (cancelled()) {
+                result.error = "cancelled";
+                return result;
+            }
             beast::flat_buffer buf;
             stream.expires_after(timeout);
             http::read(stream, buf, res);
             boost::system::error_code ec;
             stream.socket().shutdown(tcp::socket::shutdown_both, ec);
         } else {
-            ssl::context ctx(ssl::context::tls_client);
-            ctx.set_default_verify_paths();
-            beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
+            beast::ssl_stream<beast::tcp_stream> stream(ioc, threadSslContext());
             stream.set_verify_mode(ssl::verify_peer);
             stream.set_verify_callback(ssl::host_name_verification(parsed.host));
             if (!SSL_set_tlsext_host_name(stream.native_handle(), parsed.host.c_str())) {
@@ -251,6 +338,10 @@ WebhookPostResult postEventWebhook(const std::string& url,
             }
             beast::get_lowest_layer(stream).expires_after(timeout);
             beast::get_lowest_layer(stream).connect(endpoints);
+            if (cancelled()) {
+                result.error = "cancelled";
+                return result;
+            }
             beast::get_lowest_layer(stream).expires_after(timeout);
             stream.handshake(ssl::stream_base::client);
             http::request<http::string_body> req{http::verb::post, parsed.target, 11};
@@ -258,6 +349,10 @@ WebhookPostResult postEventWebhook(const std::string& url,
                                   deliveryId);
             beast::get_lowest_layer(stream).expires_after(timeout);
             http::write(stream, req);
+            if (cancelled()) {
+                result.error = "cancelled";
+                return result;
+            }
             beast::flat_buffer buf;
             beast::get_lowest_layer(stream).expires_after(timeout);
             http::read(stream, buf, res);

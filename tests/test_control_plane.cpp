@@ -3,13 +3,17 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
-#include <mutex>
 #include <fstream>
 #include <grpcpp/grpcpp.h>
-#include <thread>
-#include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/connect.hpp>
@@ -23,11 +27,15 @@
 #include "ControlPlaneServer.h"
 #include "Crypto.h"
 #include "WorkerService.h"
+#include "test_support.h"
 
 namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
+
+using namespace framedag_test;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -46,6 +54,7 @@ HttpResp httpCall(uint16_t port,
     net::io_context ioc;
     tcp::resolver resolver(ioc);
     beast::tcp_stream stream(ioc);
+    stream.expires_after(5s);
     stream.connect(resolver.resolve("127.0.0.1", std::to_string(port)));
 
     http::request<http::string_body> req{method, target, 11};
@@ -55,10 +64,12 @@ HttpResp httpCall(uint16_t port,
     if (!cookie.empty()) req.set(http::field::cookie, cookie);
     req.body() = body;
     req.prepare_payload();
+    stream.expires_after(5s);
     http::write(stream, req);
 
     beast::flat_buffer buf;
     http::response<http::string_body> res;
+    stream.expires_after(5s);
     http::read(stream, buf, res);
 
     HttpResp out;
@@ -108,11 +119,6 @@ WsReadResult wsReadOneFrame(uint16_t port, const std::string& target) {
     return out;
 }
 
-std::string readBytes(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-}
-
 } // namespace
 
 TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
@@ -121,46 +127,35 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         "FRAMEDAG_OIDC_ISSUER", "FRAMEDAG_OIDC_CLIENT_ID", "FRAMEDAG_OIDC_CLIENT_SECRET",
         "FRAMEDAG_GB28181_PASSWORD", "FRAMEDAG_GB28181_SIP_ID",
     };
-    struct EnvGuard {
-        std::vector<std::pair<std::string, std::optional<std::string>>> saved;
-        explicit EnvGuard(const std::vector<std::string>& keys) {
-            for (const auto& k : keys) {
-                if (const char* v = std::getenv(k.c_str())) saved.emplace_back(k, std::string(v));
-                else saved.emplace_back(k, std::nullopt);
-                unsetenv(k.c_str());
-            }
-        }
-        ~EnvGuard() {
-            for (const auto& [k, v] : saved) {
-                if (v) setenv(k.c_str(), v->c_str(), 1);
-                else unsetenv(k.c_str());
-            }
-        }
-    } guard(names);
+    EnvGuard guard(names);
+    TempDir cfgBase("framedag_cfg_test");
+    ASSERT_TRUE(cfgBase.valid());
 
     {
+        const auto defaultDirPath = cfgBase.path() / "cfg_default";
         framedag_cp::ControlPlaneConfig cfg;
-        cfg.dataDir = "/tmp/framedag_cfg_default";
+        cfg.dataDir = defaultDirPath.string();
         cfg.oidcClientId = "client-a";
         cfg.finalizeDefaults();
-        EXPECT_EQ(cfg.dbPath, "/tmp/framedag_cfg_default/framedag.db");
-        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/framedag_cfg_default/jwt_ed25519.pem");
-        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/framedag_cfg_default/device_master.key");
+        EXPECT_EQ(cfg.dbPath, (defaultDirPath / "framedag.db").string());
+        EXPECT_EQ(cfg.jwtKeyPath, (defaultDirPath / "jwt_ed25519.pem").string());
+        EXPECT_EQ(cfg.credentialKeyPath, (defaultDirPath / "device_master.key").string());
         EXPECT_EQ(cfg.oidcAudience, "client-a");
     }
 
-    setenv("FRAMEDAG_DATA_DIR", "/tmp/framedag_cfg_env", 1);
-    setenv("FRAMEDAG_ADMIN_PASSWORD", "env-password", 1);
-    setenv("FRAMEDAG_ADMIN_USER", "env-admin", 1);
-    setenv("FRAMEDAG_OIDC_ISSUER", "https://issuer.env", 1);
-    setenv("FRAMEDAG_OIDC_CLIENT_ID", "env-client", 1);
-    setenv("FRAMEDAG_OIDC_CLIENT_SECRET", "env-secret", 1);
-    setenv("FRAMEDAG_GB28181_PASSWORD", "env-gb-password", 1);
-    setenv("FRAMEDAG_GB28181_SIP_ID", "34020000002000009999", 1);
+    const auto envDataDir = (cfgBase.path() / "cfg_env").string();
+    guard.set("FRAMEDAG_DATA_DIR", envDataDir);
+    guard.set("FRAMEDAG_ADMIN_PASSWORD", "env-password");
+    guard.set("FRAMEDAG_ADMIN_USER", "env-admin");
+    guard.set("FRAMEDAG_OIDC_ISSUER", "https://issuer.env");
+    guard.set("FRAMEDAG_OIDC_CLIENT_ID", "env-client");
+    guard.set("FRAMEDAG_OIDC_CLIENT_SECRET", "env-secret");
+    guard.set("FRAMEDAG_GB28181_PASSWORD", "env-gb-password");
+    guard.set("FRAMEDAG_GB28181_SIP_ID", "34020000002000009999");
     {
         framedag_cp::ControlPlaneConfig cfg;
         cfg.finalizeDefaults();
-        EXPECT_EQ(cfg.dataDir, "/tmp/framedag_cfg_env");
+        EXPECT_EQ(cfg.dataDir, envDataDir);
         EXPECT_EQ(cfg.adminPassword, "env-password");
         EXPECT_EQ(cfg.adminUser, "env-admin");
         EXPECT_EQ(cfg.oidcIssuer, "https://issuer.env");
@@ -169,23 +164,28 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         EXPECT_EQ(cfg.oidcClientSecret, "env-secret");
         EXPECT_EQ(cfg.gb28181Password, "env-gb-password");
         EXPECT_EQ(cfg.gb28181SipId, "34020000002000009999");
-        EXPECT_EQ(cfg.dbPath, "/tmp/framedag_cfg_env/framedag.db");
+        EXPECT_EQ(cfg.dbPath, (std::filesystem::path(envDataDir) / "framedag.db").string());
     }
 
-    for (const auto& k : names) unsetenv(k.c_str());
+    for (const auto& k : names) guard.unset(k);
     {
+        const auto argsDirPath = cfgBase.path() / "args";
+        const std::string argsDir = argsDirPath.string();
+        const std::string argsDb = (argsDirPath / "custom.db").string();
+        const std::string argsJwt = (argsDirPath / "jwt.pem").string();
+        const std::string argsKey = (argsDirPath / "master.key").string();
         framedag_cp::ControlPlaneConfig cfg;
         std::vector<std::string> args = {
             "framedag_control_plane",
             "--host", "0.0.0.0", "--port", "4100",
             "--grpc-host", "127.0.0.2", "--grpc-port", "51081",
-            "--data-dir", "/tmp/framedag_args", "--db", "/tmp/framedag_args/custom.db",
-            "--jwt-key", "/tmp/framedag_args/jwt.pem",
+            "--data-dir", argsDir, "--db", argsDb,
+            "--jwt-key", argsJwt,
             "--admin-user", "root", "--admin-password", "root-password",
             "--oidc-issuer", "https://issuer.args", "--oidc-audience", "aud-args",
             "--oidc-client-id", "client-args", "--oidc-client-secret", "secret-args",
             "--oidc-jwks-uri", "https://issuer.args/jwks", "--static-jwks", "{\"keys\":[]}",
-            "--cookie-secure", "--credential-key", "/tmp/framedag_args/master.key",
+            "--cookie-secure", "--credential-key", argsKey,
             "--gb28181-disable", "--gb28181-host", "0.0.0.0", "--gb28181-port", "15060",
             "--gb28181-sip-id", "34020000002000001111", "--gb28181-realm", "realm-args",
             "--gb28181-password", "gb-password", "--gb28181-auto-adopt",
@@ -199,9 +199,9 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         EXPECT_EQ(cfg.httpPort, 4100);
         EXPECT_EQ(cfg.grpcHost, "127.0.0.2");
         EXPECT_EQ(cfg.grpcPort, 51081);
-        EXPECT_EQ(cfg.dataDir, "/tmp/framedag_args");
-        EXPECT_EQ(cfg.dbPath, "/tmp/framedag_args/custom.db");
-        EXPECT_EQ(cfg.jwtKeyPath, "/tmp/framedag_args/jwt.pem");
+        EXPECT_EQ(cfg.dataDir, argsDir);
+        EXPECT_EQ(cfg.dbPath, argsDb);
+        EXPECT_EQ(cfg.jwtKeyPath, argsJwt);
         EXPECT_EQ(cfg.adminUser, "root");
         EXPECT_EQ(cfg.adminPassword, "root-password");
         EXPECT_EQ(cfg.oidcIssuer, "https://issuer.args");
@@ -211,7 +211,7 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
         EXPECT_EQ(cfg.oidcJwksUri, "https://issuer.args/jwks");
         EXPECT_EQ(cfg.staticJwksJson, "{\"keys\":[]}");
         EXPECT_TRUE(cfg.cookieSecure);
-        EXPECT_EQ(cfg.credentialKeyPath, "/tmp/framedag_args/master.key");
+        EXPECT_EQ(cfg.credentialKeyPath, argsKey);
         EXPECT_FALSE(cfg.gb28181Enabled);
         EXPECT_EQ(cfg.gb28181Host, "0.0.0.0");
         EXPECT_EQ(cfg.gb28181Port, 15060);
@@ -241,9 +241,8 @@ TEST(ControlPlaneConfigTest, ArgsEnvironmentAndDefaults) {
 }
 
 TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport) {
-    const auto tmpDir =
-        std::filesystem::temp_directory_path() / ("framedag_cp_test_" + framedag_auth::randomHex(4));
-    std::filesystem::create_directories(tmpDir);
+    TempDir tmpDir("framedag_cp_test");
+    ASSERT_TRUE(tmpDir.valid());
 
     framedag_cp::ControlPlaneConfig cfg;
     cfg.httpHost = "127.0.0.1";
@@ -256,6 +255,7 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     cfg.finalizeDefaults();
 
     framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
     std::string err;
     ASSERT_TRUE(cp.start(err)) << err;
     const uint16_t httpPort = cp.boundHttpPort();
@@ -268,8 +268,13 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     wcfg.grpcPort = 0;
     wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
     wcfg.controlPlaneAddress = "127.0.0.1:" + std::to_string(grpcPort);
+    std::unique_ptr<grpc::Server> wserver;
     framedag_engine::WorkerService wsvc(wcfg);
     std::vector<std::string> werr;
+    ScopeExit workerGuard([&] {
+        wsvc.shutdown();
+        if (wserver) wserver->Shutdown();
+    });
     ASSERT_TRUE(wsvc.init(werr));
 
     int workerPort = 0;
@@ -278,29 +283,12 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     wb.SetMaxSendMessageSize(64 * 1024 * 1024);
     wb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &workerPort);
     wb.RegisterService(&wsvc);
-    auto wserver = wb.BuildAndStart();
+    wserver = wb.BuildAndStart();
     ASSERT_NE(wserver, nullptr);
     wsvc.startHeartbeatLoop(static_cast<uint16_t>(workerPort));
 
-    struct CleanupGuard {
-        framedag_engine::WorkerService& wsvc;
-        grpc::Server* wserver;
-        framedag_cp::ControlPlaneServer& cp;
-        std::filesystem::path tmpDir;
-        ~CleanupGuard() {
-            wsvc.shutdown();
-            if (wserver) wserver->Shutdown();
-            cp.stop();
-            std::error_code ec;
-            std::filesystem::remove_all(tmpDir, ec);
-        }
-    } cleanup{wsvc, wserver.get(), cp, tmpDir};
-
     // Wait for registration
-    for (int i = 0; i < 30; ++i) {
-        if (!cp.store().listWorkers().empty()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
+    ASSERT_TRUE(pollFor(5s, [&] { return !cp.store().listWorkers().empty(); }, 50ms));
     ASSERT_FALSE(cp.store().listWorkers().empty());
 
     // 1. Health & unauthorized guard
@@ -346,8 +334,10 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     EXPECT_GE(nlohmann::json::parse(pipesRes.body)["pipelines"].size(), 2u);
 
     // 5. Upload ONNX model + Benchmark
-    const std::string modelBytes =
-        readBytes(std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx");
+    const auto modelBytesOpt =
+        readFileBinary(std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx");
+    ASSERT_TRUE(modelBytesOpt.has_value());
+    const std::string& modelBytes = *modelBytesOpt;
     auto mdlRes = httpCall(
         httpPort, http::verb::post, "/v1/models",
         nlohmann::json({{"name", "test_yolo.onnx"},
@@ -439,16 +429,16 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     ASSERT_EQ(patchRes.status, 200) << patchRes.body;
     EXPECT_TRUE(nlohmann::json::parse(patchRes.body).value("liveUpdated", false));
 
-    // Wait briefly for events / hard examples from running test_pattern
+    // Wait for events / hard examples from running test_pattern
     nlohmann::json eventList;
-    for (int attempt = 0; attempt < 40; ++attempt) {
+    const bool gotEvents = pollFor(8s, [&] {
         auto evRes = httpCall(httpPort, http::verb::get, "/v1/events?limit=10", "", token);
-        if (evRes.status == 200) {
-            eventList = nlohmann::json::parse(evRes.body);
-            if (!eventList["events"].empty()) break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
+        if (evRes.status != 200) return false;
+        eventList = nlohmann::json::parse(evRes.body, nullptr, false);
+        return !eventList.is_discarded() && eventList.contains("events") &&
+               !eventList["events"].empty();
+    }, 100ms);
+    ASSERT_TRUE(gotEvents) << "Timed out waiting for deployment events";
     ASSERT_TRUE(eventList.contains("events"));
     ASSERT_FALSE(eventList["events"].empty());
 
@@ -576,107 +566,6 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     EXPECT_EQ(httpCall(httpPort, http::verb::post,
                        "/v1/streams/stream-conveyor-demo/stop", "{}", token).status,
               200);
-
-    // 8b. Multi-stream / multi-input deployment (barrier-synced StreamHub inputs)
-    {
-        nlohmann::json multiDag = {
-            {"schema_version", "1.0"},
-            {"id", "multi-input-e2e"},
-            {"execution_mode", "realtime_stream"},
-            {"nodes",
-             nlohmann::json::array({
-                 {{"id", "src"},
-                  {"type", "source.test_pattern"},
-                  {"config", {{"width", 640}, {"height", 360}}}},
-                 {{"id", "probe"},
-                  {"type", "python.sandbox_op"},
-                  {"config",
-                   {{"operator", "multi_input_probe_py"},
-                    {"timeout_ms", 5000},
-                    {"max_inputs", 2},
-                    {"label", "two_stream_probe"}}}},
-             })},
-            {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "probe"}}})},
-        };
-        auto multiDepRes = httpCall(
-            httpPort, http::verb::post, "/v1/deployments",
-            nlohmann::json({{"pipelineId", "python-sandbox-demo"},
-                            {"name", "Multi Stream Probe"},
-                            {"dag", multiDag},
-                            {"inputs",
-                             nlohmann::json::array({
-                                 {{"name", "front_cam"}, {"streamId", "stream-conveyor-demo"}},
-                                 {{"name", "rear_cam"}, {"streamId", "stream-entrance-demo"}},
-                             })},
-                            {"autoStart", true}})
-                .dump(),
-            token);
-        ASSERT_EQ(multiDepRes.status, 201) << multiDepRes.body;
-        auto multiDep = nlohmann::json::parse(multiDepRes.body);
-        const std::string multiDepId = multiDep.value("id", "");
-        EXPECT_EQ(multiDep.value("streamId", ""), "stream-conveyor-demo");
-        ASSERT_TRUE(multiDep.contains("inputs"));
-        ASSERT_EQ(multiDep["inputs"].size(), 2u);
-        EXPECT_EQ(multiDep["inputs"][0].value("name", ""), "front_cam");
-        EXPECT_EQ(multiDep["inputs"][0].value("streamId", ""), "stream-conveyor-demo");
-        EXPECT_EQ(multiDep["inputs"][1].value("name", ""), "rear_cam");
-        EXPECT_EQ(multiDep["inputs"][1].value("streamId", ""), "stream-entrance-demo");
-        // Source node was rebased to managed_stream with both input bindings.
-        bool foundManagedSource = false;
-        for (const auto& n : multiDep["dag"]["nodes"]) {
-            if (n.value("type", "") == "source.managed_stream") {
-                foundManagedSource = true;
-                const auto& cfg = n["config"];
-                EXPECT_EQ(cfg.value("stream_id", ""), "stream-conveyor-demo");
-                ASSERT_TRUE(cfg.contains("inputs"));
-                ASSERT_EQ(cfg["inputs"].size(), 2u);
-                EXPECT_EQ(cfg["inputs"][1].value("name", ""), "rear_cam");
-                EXPECT_EQ(cfg["inputs"][1].value("stream_id", ""), "stream-entrance-demo");
-            }
-        }
-        EXPECT_TRUE(foundManagedSource);
-
-        nlohmann::json evList;
-        for (int attempt = 0; attempt < 80; ++attempt) {
-            auto evRes = httpCall(
-                httpPort, http::verb::get,
-                "/v1/events?eventType=algorithm.multi_input&deploymentId=" + multiDepId +
-                    "&limit=5",
-                "", token);
-            if (evRes.status == 200) {
-                evList = nlohmann::json::parse(evRes.body);
-                if (evList.contains("events") && !evList["events"].empty()) break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-        ASSERT_TRUE(evList.contains("events"));
-        ASSERT_FALSE(evList["events"].empty())
-            << "Timed out waiting for algorithm.multi_input from multi-stream deployment";
-        const auto& mev = evList["events"][0];
-        EXPECT_EQ(mev.value("eventType", ""), "algorithm.multi_input");
-        EXPECT_EQ(mev.value("deploymentId", ""), multiDepId);
-        EXPECT_EQ(mev.value("nodeId", ""), "probe");
-        EXPECT_EQ(mev.value("streamId", ""), "stream-conveyor-demo");
-        const auto payload = mev.value("payload", nlohmann::json::object());
-        EXPECT_EQ(payload.value("input_count", 0), 2);
-        EXPECT_EQ(payload.value("mode", ""), "multi_input");
-        ASSERT_EQ(payload["inputs"].size(), 2u);
-        EXPECT_EQ(payload["inputs"][0].value("name", ""), "front_cam");
-        EXPECT_EQ(payload["inputs"][0].value("stream_id", ""), "stream-conveyor-demo");
-        EXPECT_EQ(payload["inputs"][1].value("name", ""), "rear_cam");
-        EXPECT_EQ(payload["inputs"][1].value("stream_id", ""), "stream-entrance-demo");
-
-        auto stopMulti = httpCall(httpPort, http::verb::post,
-                                  "/v1/deployments/" + multiDepId + "/stop", "{}", token);
-        EXPECT_EQ(stopMulti.status, 200) << stopMulti.body;
-        auto startMulti = httpCall(httpPort, http::verb::post,
-                                   "/v1/deployments/" + multiDepId + "/start", "{}", token);
-        EXPECT_EQ(startMulti.status, 200) << startMulti.body;
-        EXPECT_EQ(nlohmann::json::parse(startMulti.body).value("status", ""), "running");
-        auto delMulti = httpCall(httpPort, http::verb::delete_,
-                                 "/v1/deployments/" + multiDepId, "", token);
-        EXPECT_EQ(delMulti.status, 200) << delMulti.body;
-    }
 
     // 9. Policies CRUD + Simulate + Trigger fire + Deployment Override
     auto polList = httpCall(httpPort, http::verb::get, "/v1/policies", "", token);
@@ -813,17 +702,166 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
     auto depDeleteRes = httpCall(httpPort, http::verb::delete_, "/v1/deployments/" + depId, "", token);
     ASSERT_EQ(depDeleteRes.status, 200) << depDeleteRes.body;
     EXPECT_EQ(httpCall(httpPort, http::verb::get, "/v1/deployments/" + depId, "", token).status, 404);
-    wsvc.shutdown();
-    wserver->Shutdown();
-    cp.stop();
-    std::error_code ec;
-    std::filesystem::remove_all(tmpDir, ec);
+}
+
+TEST(ControlPlaneIntegrationTest, MultiStreamInputDeployment) {
+    TempDir tmpDir("framedag_cp_multi");
+    ASSERT_TRUE(tmpDir.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t httpPort = cp.boundHttpPort();
+    const uint16_t grpcPort = cp.boundGrpcPort();
+
+    framedag_engine::WorkerConfig wcfg;
+    wcfg.workerId = "test-worker-multi";
+    wcfg.grpcIp = "127.0.0.1";
+    wcfg.grpcPort = 0;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
+    wcfg.controlPlaneAddress = "127.0.0.1:" + std::to_string(grpcPort);
+    std::unique_ptr<grpc::Server> wserver;
+    framedag_engine::WorkerService wsvc(wcfg);
+    std::vector<std::string> werr;
+    ScopeExit workerGuard([&] {
+        wsvc.shutdown();
+        if (wserver) wserver->Shutdown();
+    });
+    ASSERT_TRUE(wsvc.init(werr));
+
+    int workerPort = 0;
+    grpc::ServerBuilder wb;
+    wb.SetMaxReceiveMessageSize(64 * 1024 * 1024);
+    wb.SetMaxSendMessageSize(64 * 1024 * 1024);
+    wb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &workerPort);
+    wb.RegisterService(&wsvc);
+    wserver = wb.BuildAndStart();
+    ASSERT_NE(wserver, nullptr);
+    wsvc.startHeartbeatLoop(static_cast<uint16_t>(workerPort));
+    ASSERT_TRUE(pollFor(5s, [&] { return !cp.store().listWorkers().empty(); }, 50ms));
+
+    auto loginRes = httpCall(
+        httpPort, http::verb::post, "/v1/auth/login",
+        nlohmann::json({{"username", "admin"}, {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(loginRes.status, 200) << loginRes.body;
+    const std::string token =
+        nlohmann::json::parse(loginRes.body).value("accessToken", "");
+    ASSERT_FALSE(token.empty());
+
+    // Multi-stream / multi-input deployment (barrier-synced StreamHub inputs)
+    nlohmann::json multiDag = {
+        {"schema_version", "1.0"},
+        {"id", "multi-input-e2e"},
+        {"execution_mode", "realtime_stream"},
+        {"nodes",
+         nlohmann::json::array({
+             {{"id", "src"},
+              {"type", "source.test_pattern"},
+              {"config", {{"width", 640}, {"height", 360}}}},
+             {{"id", "probe"},
+              {"type", "python.sandbox_op"},
+              {"config",
+               {{"operator", "multi_input_probe_py"},
+                {"timeout_ms", 5000},
+                {"max_inputs", 2},
+                {"label", "two_stream_probe"}}}},
+         })},
+        {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "probe"}}})},
+    };
+    auto multiDepRes = httpCall(
+        httpPort, http::verb::post, "/v1/deployments",
+        nlohmann::json({{"pipelineId", "python-sandbox-demo"},
+                        {"name", "Multi Stream Probe"},
+                        {"dag", multiDag},
+                        {"inputs",
+                         nlohmann::json::array({
+                             {{"name", "front_cam"}, {"streamId", "stream-conveyor-demo"}},
+                             {{"name", "rear_cam"}, {"streamId", "stream-entrance-demo"}},
+                         })},
+                        {"autoStart", true}})
+            .dump(),
+        token);
+    ASSERT_EQ(multiDepRes.status, 201) << multiDepRes.body;
+    auto multiDep = nlohmann::json::parse(multiDepRes.body);
+    const std::string multiDepId = multiDep.value("id", "");
+    EXPECT_EQ(multiDep.value("streamId", ""), "stream-conveyor-demo");
+    ASSERT_TRUE(multiDep.contains("inputs"));
+    ASSERT_EQ(multiDep["inputs"].size(), 2u);
+    EXPECT_EQ(multiDep["inputs"][0].value("name", ""), "front_cam");
+    EXPECT_EQ(multiDep["inputs"][0].value("streamId", ""), "stream-conveyor-demo");
+    EXPECT_EQ(multiDep["inputs"][1].value("name", ""), "rear_cam");
+    EXPECT_EQ(multiDep["inputs"][1].value("streamId", ""), "stream-entrance-demo");
+    // Source node was rebased to managed_stream with both input bindings.
+    bool foundManagedSource = false;
+    for (const auto& n : multiDep["dag"]["nodes"]) {
+        if (n.value("type", "") == "source.managed_stream") {
+            foundManagedSource = true;
+            const auto& cfgNode = n["config"];
+            EXPECT_EQ(cfgNode.value("stream_id", ""), "stream-conveyor-demo");
+            ASSERT_TRUE(cfgNode.contains("inputs"));
+            ASSERT_EQ(cfgNode["inputs"].size(), 2u);
+            EXPECT_EQ(cfgNode["inputs"][1].value("name", ""), "rear_cam");
+            EXPECT_EQ(cfgNode["inputs"][1].value("stream_id", ""), "stream-entrance-demo");
+        }
+    }
+    EXPECT_TRUE(foundManagedSource);
+
+    nlohmann::json evList;
+    const bool gotMultiEvent = pollFor(12s, [&] {
+        auto evRes = httpCall(
+            httpPort, http::verb::get,
+            "/v1/events?eventType=algorithm.multi_input&deploymentId=" + multiDepId +
+                "&limit=5",
+            "", token);
+        if (evRes.status != 200) return false;
+        evList = nlohmann::json::parse(evRes.body, nullptr, false);
+        return !evList.is_discarded() && evList.contains("events") &&
+               !evList["events"].empty();
+    }, 100ms);
+    ASSERT_TRUE(gotMultiEvent)
+        << "Timed out waiting for algorithm.multi_input from multi-stream deployment";
+    ASSERT_TRUE(evList.contains("events"));
+    ASSERT_FALSE(evList["events"].empty());
+    const auto& mev = evList["events"][0];
+    EXPECT_EQ(mev.value("eventType", ""), "algorithm.multi_input");
+    EXPECT_EQ(mev.value("deploymentId", ""), multiDepId);
+    EXPECT_EQ(mev.value("nodeId", ""), "probe");
+    EXPECT_EQ(mev.value("streamId", ""), "stream-conveyor-demo");
+    const auto payload = mev.value("payload", nlohmann::json::object());
+    EXPECT_EQ(payload.value("input_count", 0), 2);
+    EXPECT_EQ(payload.value("mode", ""), "multi_input");
+    ASSERT_EQ(payload["inputs"].size(), 2u);
+    EXPECT_EQ(payload["inputs"][0].value("name", ""), "front_cam");
+    EXPECT_EQ(payload["inputs"][0].value("stream_id", ""), "stream-conveyor-demo");
+    EXPECT_EQ(payload["inputs"][1].value("name", ""), "rear_cam");
+    EXPECT_EQ(payload["inputs"][1].value("stream_id", ""), "stream-entrance-demo");
+
+    auto stopMulti = httpCall(httpPort, http::verb::post,
+                              "/v1/deployments/" + multiDepId + "/stop", "{}", token);
+    EXPECT_EQ(stopMulti.status, 200) << stopMulti.body;
+    auto startMulti = httpCall(httpPort, http::verb::post,
+                               "/v1/deployments/" + multiDepId + "/start", "{}", token);
+    EXPECT_EQ(startMulti.status, 200) << startMulti.body;
+    EXPECT_EQ(nlohmann::json::parse(startMulti.body).value("status", ""), "running");
+    auto delMulti = httpCall(httpPort, http::verb::delete_,
+                             "/v1/deployments/" + multiDepId, "", token);
+    EXPECT_EQ(delMulti.status, 200) << delMulti.body;
 }
 
 TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
-    const auto tmpDir =
-        std::filesystem::temp_directory_path() / ("framedag_cp_api_" + framedag_auth::randomHex(4));
-    std::filesystem::create_directories(tmpDir);
+    TempDir tmpDir("framedag_cp_api");
+    ASSERT_TRUE(tmpDir.valid());
 
     framedag_cp::ControlPlaneConfig cfg;
     cfg.httpHost = "127.0.0.1";
@@ -837,18 +875,10 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
     cfg.finalizeDefaults();
 
     framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
     std::string err;
     ASSERT_TRUE(cp.start(err)) << err;
     const uint16_t port = cp.boundHttpPort();
-    struct Cleanup {
-        framedag_cp::ControlPlaneServer& cp;
-        std::filesystem::path dir;
-        ~Cleanup() {
-            cp.stop();
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    } cleanup{cp, tmpDir};
 
     auto call = [&](http::verb method, const std::string& target, const std::string& body = "",
                     const std::string& bearer = "", const std::string& cookie = "") {
@@ -1192,9 +1222,8 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
 }
 
 TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
-    const auto tmpDir =
-        std::filesystem::temp_directory_path() / ("framedag_event_test_" + framedag_auth::randomHex(4));
-    std::filesystem::create_directories(tmpDir);
+    TempDir tmpDir("framedag_event_test");
+    ASSERT_TRUE(tmpDir.valid());
     {
         std::ofstream ofs(tmpDir / "mask.png", std::ios::binary);
         ofs << "mask-png-bytes";
@@ -1211,6 +1240,7 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
     cfg.finalizeDefaults();
 
     framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
     std::string err;
     ASSERT_TRUE(cp.start(err)) << err;
     const uint16_t httpPort = cp.boundHttpPort();
@@ -1224,67 +1254,25 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
         std::string eventId;
         std::string eventType;
     };
-    net::io_context hookIoc;
-    tcp::acceptor hookAcceptor(hookIoc,
-                               tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
-    hookAcceptor.non_blocking(true);
-    const uint16_t hookPort = hookAcceptor.local_endpoint().port();
-    std::atomic<bool> hookStop{false};
     std::mutex hookMu;
     std::condition_variable hookCv;
     std::vector<CapturedHook> hooks;
-    std::thread hookThread([&] {
-        while (!hookStop.load(std::memory_order_acquire)) {
-            tcp::socket sock(hookIoc);
-            boost::system::error_code ec;
-            hookAcceptor.accept(sock, ec);
-            if (ec) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                continue;
-            }
-            beast::flat_buffer buf;
-            http::request<http::string_body> req;
-            http::read(sock, buf, req, ec);
-            if (!ec) {
-                CapturedHook cap;
-                cap.target = std::string(req.target());
-                cap.body = req.body();
-                cap.signature = std::string(req["X-FrameDAG-Signature"]);
-                cap.eventId = std::string(req["X-FrameDAG-Event-Id"]);
-                cap.eventType = std::string(req["X-FrameDAG-Event-Type"]);
-                {
-                    std::lock_guard<std::mutex> l(hookMu);
-                    hooks.push_back(std::move(cap));
-                }
-                hookCv.notify_all();
-                http::response<http::string_body> res{http::status::ok, 11};
-                res.set(http::field::content_type, "application/json");
-                res.body() = R"({"received":true})";
-                res.prepare_payload();
-                http::write(sock, res, ec);
-            }
-            boost::system::error_code sec;
-            sock.shutdown(tcp::socket::shutdown_both, sec);
-            sock.close(sec);
+    LoopbackHttpServer hookServer([&](const HttpRequestView& req) -> HttpResponseSpec {
+        CapturedHook cap;
+        cap.target = req.target;
+        cap.body = req.body;
+        cap.signature = req.header("X-FrameDAG-Signature");
+        cap.eventId = req.header("X-FrameDAG-Event-Id");
+        cap.eventType = req.header("X-FrameDAG-Event-Type");
+        {
+            std::lock_guard<std::mutex> l(hookMu);
+            hooks.push_back(std::move(cap));
         }
+        hookCv.notify_all();
+        return makeJsonResponse(200, R"({"received":true})");
     });
-
-    struct CleanupGuard {
-        std::atomic<bool>& hookStop;
-        std::thread& hookThread;
-        tcp::acceptor& hookAcceptor;
-        framedag_cp::ControlPlaneServer& cp;
-        std::filesystem::path tmpDir;
-        ~CleanupGuard() {
-            hookStop.store(true, std::memory_order_release);
-            if (hookThread.joinable()) hookThread.join();
-            boost::system::error_code ec;
-            hookAcceptor.close(ec);
-            cp.stop();
-            std::error_code rm;
-            std::filesystem::remove_all(tmpDir, rm);
-        }
-    } cleanup{hookStop, hookThread, hookAcceptor, cp, tmpDir};
+    ASSERT_TRUE(hookServer.valid());
+    const uint16_t hookPort = hookServer.port();
 
     auto loginRes = httpCall(
         httpPort, http::verb::post, "/v1/auth/login",
@@ -1324,18 +1312,18 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
     bool wsReady = false;
     std::vector<nlohmann::json> wsEvents;
     std::string wsError;
-    std::thread wsThread([&] {
+    std::jthread wsThread([&] {
         try {
             net::io_context ioc;
             tcp::resolver resolver(ioc);
             beast::websocket::stream<beast::tcp_stream> ws(ioc);
             auto& lowest = beast::get_lowest_layer(ws);
-            lowest.expires_after(std::chrono::seconds(6));
+            lowest.expires_after(6s);
             lowest.connect(resolver.resolve("127.0.0.1", std::to_string(httpPort)));
             ws.handshake("127.0.0.1:" + std::to_string(httpPort),
                          "/v1/ws/events?token=" + token + "&minSeverity=info");
             beast::flat_buffer buf;
-            lowest.expires_after(std::chrono::seconds(6));
+            lowest.expires_after(6s);
             ws.read(buf);
             auto hello = nlohmann::json::parse(beast::buffers_to_string(buf.data()));
             {
@@ -1346,7 +1334,7 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
             wsCv.notify_all();
             for (int i = 0; i < 2; ++i) {
                 buf.consume(buf.size());
-                lowest.expires_after(std::chrono::seconds(6));
+                lowest.expires_after(6s);
                 ws.read(buf);
                 auto msg = nlohmann::json::parse(beast::buffers_to_string(buf.data()));
                 if (msg.value("type", "") == "event") {
@@ -1464,8 +1452,9 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
     // Webhook delivery: only inference.detection matches; signed payload verified.
     {
         std::unique_lock<std::mutex> l(hookMu);
-        ASSERT_TRUE(hookCv.wait_for(l, std::chrono::seconds(4), [&] { return !hooks.empty(); }));
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        ASSERT_TRUE(waitForCv(hookCv, l, 4s, [&] { return !hooks.empty(); }));
+        EXPECT_FALSE(hookCv.wait_for(l, 250ms, [&] { return hooks.size() > 1; }))
+            << "Unexpected extra webhook delivery";
         ASSERT_EQ(hooks.size(), 1u);
         const auto& cap = hooks[0];
         EXPECT_EQ(cap.target, "/hook");
@@ -1615,19 +1604,17 @@ TEST(ControlPlaneIntegrationTest, EventEnvelopeQueryAnalyticsWebhookAndWs) {
 
     // Delivery history endpoints (async worker may still be writing -> poll).
     nlohmann::json deliveries;
-    for (int i = 0; i < 30; ++i) {
+    const bool gotDelivery = pollFor(5s, [&] {
         auto delRes = httpCall(
             httpPort, http::verb::get,
             "/v1/events/deliveries?eventId=ev_test_1", "", token);
-        if (delRes.status == 200) {
-            deliveries = nlohmann::json::parse(delRes.body);
-            if (!deliveries["deliveries"].empty() &&
-                deliveries["deliveries"][0].value("status", "") == "delivered") {
-                break;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+        if (delRes.status != 200) return false;
+        deliveries = nlohmann::json::parse(delRes.body, nullptr, false);
+        return !deliveries.is_discarded() && deliveries.contains("deliveries") &&
+               !deliveries["deliveries"].empty() &&
+               deliveries["deliveries"][0].value("status", "") == "delivered";
+    }, 50ms);
+    ASSERT_TRUE(gotDelivery) << "Timed out waiting for webhook delivery history";
     ASSERT_FALSE(deliveries["deliveries"].empty());
     const auto& dl = deliveries["deliveries"][0];
     EXPECT_EQ(dl.value("status", ""), "delivered");

@@ -1,7 +1,17 @@
 find_package(GTest REQUIRED)
+find_package(OpenCV REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(SQLite3 REQUIRED)
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(Threads REQUIRED)
 find_package(nlohmann_json 3 REQUIRED)
+find_package(PkgConfig REQUIRED)
+
+pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+pkg_check_modules(NICE REQUIRED IMPORTED_TARGET nice)
+pkg_check_modules(SRTP2 REQUIRED IMPORTED_TARGET libsrtp2)
+pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 
 # Generate deterministic ONNX test models at configure time
 set(FRAMEDAG_TEST_MODELS_DIR "${CMAKE_CURRENT_BINARY_DIR}/models")
@@ -13,76 +23,152 @@ if(NOT _gen_res EQUAL 0)
   message(FATAL_ERROR "Failed to generate ONNX test models")
 endif()
 
-add_executable(test_framedag_core test_framedag_core.cpp)
-target_link_libraries(test_framedag_core PRIVATE framedag_core framedag_auth GTest::gtest_main)
-add_test(NAME framedag_core_and_auth COMMAND test_framedag_core)
+# Shared helper for test executables: wires shared test headers/dependencies,
+# ORT BUILD_RPATH and CTest timeout/labels in one place.
+function(framedag_add_test target source test_name)
+  cmake_parse_arguments(ARG "" "TIMEOUT;LABELS" "LIBRARIES;DEFINITIONS" ${ARGN})
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 180)
+  endif()
 
-add_executable(test_engine_and_ort test_engine_and_ort.cpp)
-target_link_libraries(test_engine_and_ort PRIVATE framedag_engine_lib GTest::gtest_main)
-target_compile_definitions(test_engine_and_ort PRIVATE
-  FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-  FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
-  FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
+  add_executable(${target} ${source})
+  target_include_directories(${target} PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${FRAMEDAG_ORT_DIR}/include"
+    ${OpenCV_INCLUDE_DIRS}
+  )
+  target_link_directories(${target} PRIVATE "${FRAMEDAG_ORT_DIR}/lib")
+  target_link_libraries(${target} PRIVATE
+    ${ARG_LIBRARIES}
+    ${OpenCV_LIBS}
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+    GTest::gtest_main
+  )
+  if(ARG_DEFINITIONS)
+    target_compile_definitions(${target} PRIVATE ${ARG_DEFINITIONS})
+  endif()
+  set_target_properties(${target} PROPERTIES
+    BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib"
+  )
+  add_test(NAME ${test_name} COMMAND ${target})
+  set_tests_properties(${test_name} PROPERTIES
+    TIMEOUT ${ARG_TIMEOUT}
+    LABELS "${ARG_LABELS}"
+  )
+endfunction()
+
+framedag_add_test(test_framedag_core test_framedag_core.cpp framedag_core_and_auth
+  TIMEOUT 120
+  LABELS unit
+  LIBRARIES
+    framedag_core
+    framedag_auth
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    Boost::system
 )
-set_target_properties(test_engine_and_ort PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME engine_and_ort COMMAND test_engine_and_ort)
 
-add_executable(test_python_sandbox test_python_sandbox.cpp)
-target_link_libraries(test_python_sandbox PRIVATE framedag_core GTest::gtest_main)
-target_compile_definitions(test_python_sandbox PRIVATE
-  FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-  FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
+framedag_add_test(test_engine_and_ort test_engine_and_ort.cpp engine_and_ort
+  TIMEOUT 300
+  LABELS integration
+  LIBRARIES
+    framedag_engine_lib
+    framedag_ort
+    onnxruntime
+    PkgConfig::GRPC
+  DEFINITIONS
+    FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+    FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
+    FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
-add_test(NAME python_shm_sandbox COMMAND test_python_sandbox)
 
-add_executable(test_stream_hub test_stream_hub.cpp)
-target_link_libraries(test_stream_hub PRIVATE framedag_engine_lib GTest::gtest_main)
-set_target_properties(test_stream_hub PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME stream_hub_and_ffmpeg COMMAND test_stream_hub)
-
-add_executable(test_whep_native test_whep_native.cpp)
-target_link_libraries(test_whep_native PRIVATE framedag_engine_lib Boost::system GTest::gtest_main)
-set_target_properties(test_whep_native PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME whep_native_client COMMAND test_whep_native)
-
-add_executable(test_policy_engine test_policy_engine.cpp)
-target_link_libraries(test_policy_engine PRIVATE framedag_control_plane_lib framedag_engine_lib GTest::gtest_main)
-set_target_properties(test_policy_engine PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME policy_engine_and_triggers COMMAND test_policy_engine)
-
-add_executable(test_device_discovery test_device_discovery.cpp)
-target_link_libraries(test_device_discovery PRIVATE framedag_engine_lib framedag_auth GTest::gtest_main)
-set_target_properties(test_device_discovery PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME device_discovery_and_vault COMMAND test_device_discovery)
-
-add_executable(test_onvif_and_isapi test_onvif_and_isapi.cpp)
-target_link_libraries(test_onvif_and_isapi PRIVATE framedag_engine_lib Boost::system GTest::gtest_main)
-set_target_properties(test_onvif_and_isapi PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME onvif_and_isapi_clients COMMAND test_onvif_and_isapi)
-
-add_executable(test_gb28181_native test_gb28181_native.cpp)
-target_link_libraries(test_gb28181_native PRIVATE framedag_control_plane_lib framedag_engine_lib GTest::gtest_main)
-set_target_properties(test_gb28181_native PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME gb28181_native_sip_and_ps COMMAND test_gb28181_native)
-
-add_executable(test_control_plane test_control_plane.cpp)
-target_link_libraries(test_control_plane PRIVATE
-  framedag_control_plane_lib
-  framedag_engine_lib
-  Boost::system
-  GTest::gtest_main
+framedag_add_test(test_python_sandbox test_python_sandbox.cpp python_shm_sandbox
+  TIMEOUT 180
+  LABELS integration
+  LIBRARIES
+    framedag_core
+  DEFINITIONS
+    FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+    FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
-target_compile_definitions(test_control_plane PRIVATE
-  FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-  FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
-)
-set_target_properties(test_control_plane PROPERTIES BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib")
-add_test(NAME control_plane_integration COMMAND test_control_plane)
 
-add_executable(test_foundation_models test_foundation_models.cpp)
-target_link_libraries(test_foundation_models PRIVATE framedag_core GTest::gtest_main)
-target_compile_definitions(test_foundation_models PRIVATE
-  FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+framedag_add_test(test_stream_hub test_stream_hub.cpp stream_hub_and_ffmpeg
+  TIMEOUT 180
+  LABELS integration
+  LIBRARIES
+    framedag_engine_lib
+    PkgConfig::FFMPEG
 )
-add_test(NAME foundation_models COMMAND test_foundation_models)
-set_tests_properties(foundation_models PROPERTIES TIMEOUT 300)
+
+framedag_add_test(test_whep_native test_whep_native.cpp whep_native_client
+  TIMEOUT 180
+  LABELS integration
+  LIBRARIES
+    framedag_engine_lib
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    PkgConfig::FFMPEG
+    PkgConfig::NICE
+    PkgConfig::SRTP2
+    PkgConfig::GLIB2
+)
+
+framedag_add_test(test_policy_engine test_policy_engine.cpp policy_engine_and_triggers
+  TIMEOUT 120
+  LABELS unit
+  LIBRARIES
+    framedag_control_plane_lib
+    framedag_engine_lib
+)
+
+framedag_add_test(test_device_discovery test_device_discovery.cpp device_discovery_and_vault
+  TIMEOUT 180
+  LABELS unit
+  LIBRARIES
+    framedag_engine_lib
+    framedag_auth
+)
+
+framedag_add_test(test_onvif_and_isapi test_onvif_and_isapi.cpp onvif_and_isapi_clients
+  TIMEOUT 120
+  LABELS unit
+  LIBRARIES
+    framedag_engine_lib
+)
+
+framedag_add_test(test_gb28181_native test_gb28181_native.cpp gb28181_native_sip_and_ps
+  TIMEOUT 180
+  LABELS integration
+  LIBRARIES
+    framedag_control_plane_lib
+    framedag_engine_lib
+    framedag_auth
+    PkgConfig::FFMPEG
+)
+
+framedag_add_test(test_control_plane test_control_plane.cpp control_plane_integration
+  TIMEOUT 300
+  LABELS integration
+  LIBRARIES
+    framedag_control_plane_lib
+    framedag_engine_lib
+    Boost::system
+    PkgConfig::GRPC
+    SQLite::SQLite3
+    OpenSSL::SSL
+    OpenSSL::Crypto
+  DEFINITIONS
+    FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+    FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
+)
+
+framedag_add_test(test_foundation_models test_foundation_models.cpp foundation_models
+  TIMEOUT 300
+  LABELS integration
+  LIBRARIES
+    framedag_core
+  DEFINITIONS
+    FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
+)

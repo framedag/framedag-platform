@@ -4,89 +4,108 @@
 #include "PluginLoader.h"
 
 #include <dlfcn.h>
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
+#include <system_error>
+#include <vector>
 
 namespace framedag_core {
 
-PluginLoader::~PluginLoader()
+void DlHandleDeleter::operator()(void* handle) const noexcept
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto it = m_handles.rbegin(); it != m_handles.rend(); ++it) {
-        if (*it) {
-            dlclose(*it);
-        }
+    if (handle) {
+        ::dlclose(handle);
     }
-    m_handles.clear();
-    m_operators.clear();
 }
+
+PluginLoader::~PluginLoader() = default;
 
 bool PluginLoader::loadPluginFile(const std::string& soPath, std::string& errorOut)
 {
-    void* handle = dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    DlHandle handle(::dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL));
     if (!handle) {
-        const char* err = dlerror();
+        const char* err = ::dlerror();
         errorOut = std::string("dlopen failed for ") + soPath + ": " + (err ? err : "unknown");
         return false;
     }
 
-    dlerror();
-    auto* sym = dlsym(handle, "framedag_register_operators");
-    const char* symErr = dlerror();
+    ::dlerror();
+    void* sym = ::dlsym(handle.get(), "framedag_register_operators");
+    const char* symErr = ::dlerror();
     if (!sym || symErr) {
         errorOut = std::string("Missing framedag_register_operators in ") + soPath;
-        dlclose(handle);
         return false;
     }
 
-    auto registerFn = reinterpret_cast<FrameDAGRegisterOperatorsFn>(sym);
+    FrameDAGRegisterOperatorsFn registerFn = nullptr;
+    static_assert(sizeof(registerFn) == sizeof(sym));
+    std::memcpy(&registerFn, &sym, sizeof(registerFn));
     size_t count = 0;
     const FrameDAGOperatorDescriptorV1* descs = registerFn(&count);
     if (!descs || count == 0) {
         errorOut = std::string("Plugin returned no operators: ") + soPath;
-        dlclose(handle);
+        return false;
+    }
+
+    std::vector<std::pair<std::string, LoadedOperator>> entries;
+    entries.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& d = descs[i];
+        if (d.abi_version != FRAMEDAG_OPERATOR_ABI_VERSION || !d.type_id || !d.create ||
+            !d.process || !d.destroy) {
+            continue;
+        }
+        entries.emplace_back(d.type_id, LoadedOperator{&d, soPath});
+    }
+    if (entries.empty()) {
+        errorOut = std::string("Plugin registered no valid operators: ") + soPath;
         return false;
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (size_t i = 0; i < count; ++i) {
-        const auto& d = descs[i];
-        if (d.abi_version != FRAMEDAG_OPERATOR_ABI_VERSION || !d.type_id || !d.create || !d.process ||
-            !d.destroy) {
-            continue;
-        }
-        m_operators[d.type_id] = LoadedOperator{&d, soPath};
+    m_handles.push_back(std::move(handle));
+    for (auto& [typeId, op] : entries) {
+        m_operators[typeId] = std::move(op);
     }
-    m_handles.push_back(handle);
     return true;
 }
 
 int PluginLoader::loadPluginsFromDir(const std::string& dirPath,
                                      std::vector<std::string>& errorsOut)
 {
-    if (!std::filesystem::exists(dirPath) || !std::filesystem::is_directory(dirPath)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dirPath, ec) || ec ||
+        !std::filesystem::is_directory(dirPath, ec) || ec) {
         errorsOut.push_back("Plugin directory does not exist: " + dirPath);
         return 0;
     }
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const auto& p = entry.path();
+        if (p.extension() != ".so") continue;
+        if (p.filename().string().find("framedag_plugin") == std::string::npos) continue;
+        candidates.push_back(p);
+    }
+    std::ranges::sort(candidates);
     int loaded = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dirPath)) {
-        if (!entry.is_regular_file()) continue;
-        const auto name = entry.path().filename().string();
-        if (entry.path().extension() != ".so") continue;
-        if (name.find("framedag_plugin") == std::string::npos) continue;
+    for (const auto& path : candidates) {
         std::string err;
-        if (loadPluginFile(entry.path().string(), err)) {
+        if (loadPluginFile(path.string(), err)) {
             ++loaded;
         } else {
-            errorsOut.push_back(err);
+            errorsOut.push_back(std::move(err));
         }
     }
     return loaded;
 }
 
-const FrameDAGOperatorDescriptorV1* PluginLoader::findOperator(const std::string& typeId) const
+const FrameDAGOperatorDescriptorV1* PluginLoader::findOperator(std::string_view typeId) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_operators.find(typeId);
+    auto it = m_operators.find(std::string(typeId));
     return it == m_operators.end() ? nullptr : it->second.descriptor;
 }
 

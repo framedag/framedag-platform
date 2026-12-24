@@ -7,8 +7,12 @@
 #include <cctype>
 #include <mutex>
 #include <set>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "DhipScanner.h"
 #include "MdnsAndLocalScanner.h"
@@ -18,8 +22,9 @@
 namespace framedag_device {
 
 namespace {
-std::string normKey(std::string s) {
+std::string normKey(std::string_view s) {
     std::string out;
+    out.reserve(s.size());
     for (unsigned char c : s) {
         if (std::isalnum(c)) out.push_back(static_cast<char>(std::tolower(c)));
     }
@@ -37,8 +42,7 @@ std::string deviceFingerprint(const DiscoveredDeviceInfo& d) {
 std::vector<DiscoveredDeviceInfo> DeviceScannerHub::scan(
     const DeviceScanOptions& opts,
     const std::function<void(const DiscoveredDeviceInfo&)>& onFound) {
-    std::set<std::string> protos;
-    for (const auto& p : opts.protocols) protos.insert(p);
+    std::set<std::string> protos(opts.protocols.begin(), opts.protocols.end());
     if (protos.empty()) {
         protos = {"hik_sadp", "onvif", "dahua_dhip", "mdns", "v4l2"};
     }
@@ -49,30 +53,43 @@ std::vector<DiscoveredDeviceInfo> DeviceScannerHub::scan(
 
     auto emit = [&](const DiscoveredDeviceInfo& dev) {
         const std::string fp = deviceFingerprint(dev);
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!seen.insert(fp).second) return;
-        merged.push_back(dev);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!seen.insert(fp).second) return;
+            merged.push_back(dev);
+        }
+        // Invoke external callback outside the internal lock to avoid re-entrancy/deadlocks.
         if (onFound) onFound(dev);
     };
 
-    std::vector<std::thread> threads;
+    std::vector<std::jthread> threads;
+    auto addThread = [&](auto fn) {
+        threads.emplace_back([fn = std::move(fn)]() mutable noexcept {
+            try {
+                fn();
+            } catch (...) {
+                // A failing scanner must not take down the whole discovery pass.
+            }
+        });
+    };
+
     if (protos.count("hik_sadp")) {
-        threads.emplace_back([&]() { SADPScanner::scan(opts, emit); });
+        addThread([&]() { SADPScanner::scan(opts, emit); });
     }
     if (protos.count("onvif")) {
-        threads.emplace_back([&]() { OnvifClient::discover(opts, emit); });
+        addThread([&]() { OnvifClient::discover(opts, emit); });
     }
     if (protos.count("dahua_dhip")) {
-        threads.emplace_back([&]() { DhipScanner::scan(opts, emit); });
+        addThread([&]() { DhipScanner::scan(opts, emit); });
     }
     if (protos.count("mdns")) {
-        threads.emplace_back([&]() { MdnsAndLocalScanner::scanMdns(opts, emit); });
+        addThread([&]() { MdnsAndLocalScanner::scanMdns(opts, emit); });
     }
     if (protos.count("v4l2")) {
-        threads.emplace_back([&]() { MdnsAndLocalScanner::scanV4l2(emit); });
+        addThread([&]() { MdnsAndLocalScanner::scanV4l2(emit); });
     }
     if (protos.count("cidr") && !opts.cidr.empty()) {
-        threads.emplace_back([&]() { MdnsAndLocalScanner::scanCidr(opts, emit); });
+        addThread([&]() { MdnsAndLocalScanner::scanCidr(opts, emit); });
     }
     for (auto& t : threads) {
         if (t.joinable()) t.join();

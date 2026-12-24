@@ -4,12 +4,16 @@
 #include "LiveStreamIn.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
-#include <sstream>
+#include <memory>
+#include <string_view>
 
+#include "FFmpegVideoDecoder.h"
 #include "MediaSource.h"
 
 extern "C" {
+#include <libavformat/avformat.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 }
@@ -25,50 +29,93 @@ int64_t nowMs() {
 }
 
 std::string ffErr(int ret) {
-    char buf[256] = {};
-    av_strerror(ret, buf, sizeof(buf));
-    return std::string(buf);
+    std::array<char, 256> buf{};
+    av_strerror(ret, buf.data(), buf.size());
+    return std::string(buf.data());
 }
 
-std::string injectAuthIntoUri(const std::string& uri, const nlohmann::json& auth) {
-    if (!auth.is_object()) return uri;
+std::string injectAuthIntoUri(std::string_view uri, const nlohmann::json& auth) {
+    if (!auth.is_object()) return std::string(uri);
     const std::string user = auth.value("username", "");
     const std::string pass = auth.value("password", "");
-    if (user.empty()) return uri;
+    if (user.empty()) return std::string(uri);
     const auto schemePos = uri.find("://");
-    if (schemePos == std::string::npos) return uri;
+    if (schemePos == std::string_view::npos) return std::string(uri);
     const auto afterScheme = schemePos + 3;
     const auto slashPos = uri.find('/', afterScheme);
     const auto atPos = uri.find('@', afterScheme);
-    if (atPos != std::string::npos && (slashPos == std::string::npos || atPos < slashPos)) {
-        return uri; // URI already carries credentials
+    if (atPos != std::string_view::npos &&
+        (slashPos == std::string_view::npos || atPos < slashPos)) {
+        return std::string(uri); // URI already carries credentials
     }
     std::string creds = user;
     if (!pass.empty()) creds += ":" + pass;
-    return uri.substr(0, afterScheme) + creds + "@" + uri.substr(afterScheme);
+    return std::string(uri.substr(0, afterScheme)) + creds + "@" +
+           std::string(uri.substr(afterScheme));
 }
 
-AVDictionary* buildInputOptions(const StreamConfig& cfg) {
-    AVDictionary* opts = nullptr;
-    if (cfg.protocol == "rtsp" || cfg.uri.rfind("rtsp://", 0) == 0 ||
-        cfg.uri.rfind("rtsps://", 0) == 0) {
+struct DictDeleter {
+    void operator()(AVDictionary* dict) const noexcept {
+        if (dict) av_dict_free(&dict);
+    }
+};
+
+struct FormatContextFreeDeleter {
+    void operator()(AVFormatContext* ctx) const noexcept {
+        if (ctx) avformat_free_context(ctx);
+    }
+};
+
+struct FormatContextCloseDeleter {
+    void operator()(AVFormatContext* ctx) const noexcept {
+        if (ctx) avformat_close_input(&ctx);
+    }
+};
+
+struct PacketDeleter {
+    void operator()(AVPacket* pkt) const noexcept {
+        if (pkt) av_packet_free(&pkt);
+    }
+};
+
+using DictPtr = std::unique_ptr<AVDictionary, DictDeleter>;
+using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
+
+struct InputOptionsResult {
+    DictPtr dict;
+    std::string error;
+};
+
+InputOptionsResult buildInputOptions(const StreamConfig& cfg) {
+    InputOptionsResult out;
+    AVDictionary* raw = nullptr;
+    auto setOpt = [&](const char* key, const char* value) {
+        if (!out.error.empty()) return;
+        const int rc = av_dict_set(&raw, key, value, 0);
+        if (rc < 0) {
+            out.error = "Failed to set FFmpeg option " + std::string(key) + ": " + ffErr(rc);
+        }
+    };
+    if (cfg.protocol == "rtsp" || cfg.uri.starts_with("rtsp://") ||
+        cfg.uri.starts_with("rtsps://")) {
         const std::string transport = cfg.extra.value("transport", "tcp");
-        av_dict_set(&opts, "rtsp_transport", transport.c_str(), 0);
-        av_dict_set(&opts, "stimeout", "5000000", 0);
-        av_dict_set(&opts, "fflags", "nobuffer", 0);
-        av_dict_set(&opts, "flags", "low_delay", 0);
-    } else if (cfg.protocol == "srt" || cfg.uri.rfind("srt://", 0) == 0) {
-        av_dict_set(&opts, "latency", "200000", 0);
+        setOpt("rtsp_transport", transport.c_str());
+        setOpt("stimeout", "5000000");
+        setOpt("fflags", "nobuffer");
+        setOpt("flags", "low_delay");
+    } else if (cfg.protocol == "srt" || cfg.uri.starts_with("srt://")) {
+        setOpt("latency", "200000");
     } else if (cfg.protocol == "rtmp" || cfg.protocol == "http_flv" || cfg.protocol == "hls") {
-        av_dict_set(&opts, "fflags", "nobuffer", 0);
+        setOpt("fflags", "nobuffer");
     } else if (cfg.protocol == "v4l2") {
         const std::string sz = std::to_string(cfg.extra.value("width", 640)) + "x" +
                                std::to_string(cfg.extra.value("height", 480));
-        av_dict_set(&opts, "video_size", sz.c_str(), 0);
+        setOpt("video_size", sz.c_str());
         const std::string fps = std::to_string(cfg.extra.value("target_fps", 15));
-        av_dict_set(&opts, "framerate", fps.c_str(), 0);
+        setOpt("framerate", fps.c_str());
     }
-    return opts;
+    out.dict.reset(raw);
+    return out;
 }
 
 double resolveStreamFps(const AVStream* st) {
@@ -82,7 +129,7 @@ double resolveStreamFps(const AVStream* st) {
     return 0.0;
 }
 
-const AVInputFormat* inputFormatFor(const StreamConfig& cfg) {
+auto inputFormatFor(const StreamConfig& cfg) -> decltype(av_find_input_format("")) {
     if (cfg.protocol == "v4l2") {
         return av_find_input_format("video4linux2");
     }
@@ -98,7 +145,7 @@ LiveStreamIn::~LiveStreamIn() {
 }
 
 std::string LiveStreamIn::buildEffectiveUri(const StreamConfig& cfg) {
-    if (cfg.uri.rfind("file://", 0) == 0) {
+    if (cfg.uri.starts_with("file://")) {
         return cfg.uri.substr(7);
     }
     return injectAuthIntoUri(cfg.uri, cfg.auth);
@@ -133,9 +180,9 @@ void LiveStreamIn::emitState(const std::string& status,
     }
 }
 
-void LiveStreamIn::interruptibleSleep(std::atomic<bool>& running, int totalMs) {
+void LiveStreamIn::interruptibleSleep(std::stop_token stopToken, int totalMs) {
     int slept = 0;
-    while (running.load(std::memory_order_acquire) && slept < totalMs) {
+    while (!stopToken.stop_requested() && slept < totalMs) {
         const int step = std::min(50, totalMs - slept);
         std::this_thread::sleep_for(std::chrono::milliseconds(step));
         slept += step;
@@ -146,24 +193,32 @@ bool LiveStreamIn::start() {
     if (m_running.exchange(true, std::memory_order_acq_rel)) {
         return true;
     }
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
+    m_timeout = std::make_unique<TimeoutHandler>();
     m_decodedFrames.store(0, std::memory_order_release);
     if (m_cfg.protocol == "test_pattern") {
-        m_thread = std::thread([this] { testPatternLoop(); });
+        m_thread = std::jthread([this](std::stop_token st) { testPatternLoop(st); });
     } else {
-        m_thread = std::thread([this] { receiveLoop(); });
+        m_thread = std::jthread([this](std::stop_token st) { receiveLoop(st); });
     }
     return true;
 }
 
 void LiveStreamIn::stop() {
     m_running.store(false, std::memory_order_release);
-    m_timeout.stop();
+    if (m_timeout) m_timeout->stop();
     if (m_thread.joinable()) {
+        m_thread.request_stop();
         m_thread.join();
     }
 }
 
-void LiveStreamIn::testPatternLoop() {
+void LiveStreamIn::testPatternLoop(std::stop_token stopToken) {
+    const auto active = [&] {
+        return !stopToken.stop_requested() && m_running.load(std::memory_order_acquire);
+    };
     MediaSource src;
     std::string err;
     nlohmann::json cfg = m_cfg.extra;
@@ -184,7 +239,7 @@ void LiveStreamIn::testPatternLoop() {
     auto lastStatus = std::chrono::steady_clock::now();
     uint64_t framesInWin = 0;
 
-    while (m_running.load(std::memory_order_acquire)) {
+    while (active()) {
         const auto t0 = std::chrono::steady_clock::now();
         framedag_core::ImageBuffer buf;
         uint64_t seq = 0;
@@ -207,14 +262,19 @@ void LiveStreamIn::testPatternLoop() {
             framesInWin = 0;
         }
         const auto elapsed = std::chrono::steady_clock::now() - t0;
-        if (elapsed < interval) {
-            std::this_thread::sleep_for(interval - elapsed);
+        if (elapsed < interval && active()) {
+            const auto remainMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(interval - elapsed).count();
+            if (remainMs > 0) interruptibleSleep(stopToken, static_cast<int>(remainMs));
         }
     }
     emitState("stopped", 0, 0, width, height, "raw_synth", "");
 }
 
-void LiveStreamIn::receiveLoop() {
+void LiveStreamIn::receiveLoop(std::stop_token stopToken) {
+    const auto active = [&] {
+        return !stopToken.stop_requested() && m_running.load(std::memory_order_acquire);
+    };
     const std::string effectiveUri = buildEffectiveUri(m_cfg);
     if (effectiveUri.empty()) {
         emitState("error", 0, 0, 0, 0, "", "Stream URI is empty");
@@ -231,49 +291,60 @@ void LiveStreamIn::receiveLoop() {
     const int maxBackoffMs = std::max(backoffMs, m_cfg.reconnectMaxMs);
     uint64_t seq = 0;
 
-    while (m_running.load(std::memory_order_acquire)) {
+    while (active()) {
         emitState(retries == 0 ? "connecting" : "reconnecting");
 
-        AVFormatContext* fmtCtx = avformat_alloc_context();
-        if (!fmtCtx) {
+        std::unique_ptr<AVFormatContext, FormatContextFreeDeleter> fmtHolder(
+            avformat_alloc_context());
+        if (!fmtHolder) {
             emitState("error", 0, 0, 0, 0, "", "avformat_alloc_context failed");
+            m_running.store(false, std::memory_order_release);
             break;
         }
-        fmtCtx->interrupt_callback = {&TimeoutHandler::checkInterrupt, &m_timeout};
-        m_timeout.reset(8000);
+        fmtHolder->interrupt_callback = {&TimeoutHandler::checkInterrupt, m_timeout.get()};
+        m_timeout->reset(8000);
 
-        AVDictionary* opts = buildInputOptions(m_cfg);
-        int ret = avformat_open_input(&fmtCtx, effectiveUri.c_str(), const_cast<AVInputFormat*>(inputFormatFor(m_cfg)), &opts);
-        av_dict_free(&opts);
-        if (ret < 0 || !fmtCtx) {
-            if (fmtCtx) avformat_close_input(&fmtCtx);
+        auto optRes = buildInputOptions(m_cfg);
+        if (!optRes.error.empty()) {
+            emitState("error", 0, 0, 0, 0, "", optRes.error);
+            m_running.store(false, std::memory_order_release);
+            break;
+        }
+        AVDictionary* rawOpts = optRes.dict.release();
+        AVFormatContext* opened = fmtHolder.release();
+        int ret = avformat_open_input(&opened, effectiveUri.c_str(), inputFormatFor(m_cfg),
+                                      &rawOpts);
+        optRes.dict.reset(rawOpts);
+        if (ret < 0 || !opened) {
+            if (opened) avformat_close_input(&opened);
             const std::string emsg = ffErr(ret);
             ++retries;
             if (m_cfg.reconnectMaxRetries > 0 && retries >= m_cfg.reconnectMaxRetries) {
                 emitState("offline", 0, 0, 0, 0, "", emsg);
+                m_running.store(false, std::memory_order_release);
                 break;
             }
             emitState("reconnecting", 0, 0, 0, 0, "", emsg);
-            interruptibleSleep(m_running, backoffMs);
+            interruptibleSleep(stopToken, backoffMs);
             backoffMs = std::min(maxBackoffMs, backoffMs * 2);
             continue;
         }
+        std::unique_ptr<AVFormatContext, FormatContextCloseDeleter> fmtCtx(opened);
 
-        m_timeout.reset(8000);
-        ret = avformat_find_stream_info(fmtCtx, nullptr);
+        m_timeout->reset(8000);
+        ret = avformat_find_stream_info(fmtCtx.get(), nullptr);
         if (ret < 0) {
-            avformat_close_input(&fmtCtx);
             ++retries;
             emitState("reconnecting", 0, 0, 0, 0, "", ffErr(ret));
-            interruptibleSleep(m_running, backoffMs);
+            interruptibleSleep(stopToken, backoffMs);
             backoffMs = std::min(maxBackoffMs, backoffMs * 2);
             continue;
         }
 
-        const int vIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        const int vIdx = av_find_best_stream(fmtCtx.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         if (vIdx < 0) {
-            avformat_close_input(&fmtCtx);
             emitState("error", 0, 0, 0, 0, "", "No video stream found");
+            m_running.store(false, std::memory_order_release);
             break;
         }
 
@@ -281,8 +352,8 @@ void LiveStreamIn::receiveLoop() {
         FFmpegVideoDecoder decoder;
         std::string decErr;
         if (!decoder.initFromCodecParameters(vst->codecpar, decErr)) {
-            avformat_close_input(&fmtCtx);
             emitState("error", 0, 0, 0, 0, "", decErr);
+            m_running.store(false, std::memory_order_release);
             break;
         }
 
@@ -298,16 +369,21 @@ void LiveStreamIn::receiveLoop() {
         backoffMs = std::max(200, m_cfg.reconnectInitialMs);
         emitState("online", nominalFps, fmtCtx->bit_rate / 1000, width, height, codec, "");
 
-        AVPacket* pkt = av_packet_alloc();
+        PacketPtr pkt(av_packet_alloc());
+        if (!pkt) {
+            emitState("error", 0, 0, 0, 0, codec, "av_packet_alloc failed");
+            m_running.store(false, std::memory_order_release);
+            break;
+        }
         auto lastStatus = std::chrono::steady_clock::now();
         uint64_t framesInWin = 0;
         uint64_t bytesInWin = 0;
         bool cleanEof = false;
 
-        while (m_running.load(std::memory_order_acquire)) {
+        while (active()) {
             const auto t0 = std::chrono::steady_clock::now();
-            m_timeout.reset(5000);
-            ret = av_read_frame(fmtCtx, pkt);
+            m_timeout->reset(5000);
+            ret = av_read_frame(fmtCtx.get(), pkt.get());
             if (ret < 0) {
                 if (ret == AVERROR_EOF) {
                     cleanEof = true;
@@ -321,7 +397,7 @@ void LiveStreamIn::receiveLoop() {
             }
             if (pkt->stream_index == vIdx) {
                 bytesInWin += static_cast<uint64_t>(std::max(0, pkt->size));
-                auto img = decoder.decodeAvPacket(pkt);
+                auto img = decoder.decodeAvPacket(pkt.get());
                 if (img && !img->empty()) {
                     m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
                     ++framesInWin;
@@ -334,13 +410,19 @@ void LiveStreamIn::receiveLoop() {
                     if (cb) cb(img, seq);
                     if (isFile) {
                         const auto elapsed = std::chrono::steady_clock::now() - t0;
-                        if (elapsed < filePace) {
-                            std::this_thread::sleep_for(filePace - elapsed);
+                        if (elapsed < filePace && active()) {
+                            const auto remainMs =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(filePace -
+                                                                                     elapsed)
+                                    .count();
+                            if (remainMs > 0) {
+                                interruptibleSleep(stopToken, static_cast<int>(remainMs));
+                            }
                         }
                     }
                 }
             }
-            av_packet_unref(pkt);
+            av_packet_unref(pkt.get());
 
             const auto now = std::chrono::steady_clock::now();
             const double winSec = std::chrono::duration<double>(now - lastStatus).count();
@@ -355,10 +437,7 @@ void LiveStreamIn::receiveLoop() {
             }
         }
 
-        av_packet_free(&pkt);
-        avformat_close_input(&fmtCtx);
-
-        if (!m_running.load(std::memory_order_acquire)) {
+        if (!active()) {
             emitState("stopped", 0, 0, width, height, codec, "");
             return;
         }
@@ -378,7 +457,7 @@ void LiveStreamIn::receiveLoop() {
             return;
         }
         emitState("reconnecting", 0, 0, width, height, codec, "stream_interrupted");
-        interruptibleSleep(m_running, backoffMs);
+        interruptibleSleep(stopToken, backoffMs);
         backoffMs = std::min(maxBackoffMs, backoffMs * 2);
     }
 }
@@ -417,32 +496,38 @@ bool LiveStreamIn::probe(const StreamConfig& cfg,
 
     TimeoutHandler th;
     th.reset(std::max(1000, timeoutMs));
-    AVFormatContext* fmtCtx = avformat_alloc_context();
-    if (!fmtCtx) {
+    std::unique_ptr<AVFormatContext, FormatContextFreeDeleter> fmtHolder(
+        avformat_alloc_context());
+    if (!fmtHolder) {
         errorOut = "avformat_alloc_context failed";
         return false;
     }
-    fmtCtx->interrupt_callback = {&TimeoutHandler::checkInterrupt, &th};
+    fmtHolder->interrupt_callback = {&TimeoutHandler::checkInterrupt, &th};
 
-    AVDictionary* opts = buildInputOptions(cfg);
-    int ret = avformat_open_input(&fmtCtx, effectiveUri.c_str(), const_cast<AVInputFormat*>(inputFormatFor(cfg)), &opts);
-    av_dict_free(&opts);
-    if (ret < 0 || !fmtCtx) {
-        if (fmtCtx) avformat_close_input(&fmtCtx);
+    auto optRes = buildInputOptions(cfg);
+    if (!optRes.error.empty()) {
+        errorOut = optRes.error;
+        return false;
+    }
+    AVDictionary* rawOpts = optRes.dict.release();
+    AVFormatContext* opened = fmtHolder.release();
+    int ret = avformat_open_input(&opened, effectiveUri.c_str(), inputFormatFor(cfg), &rawOpts);
+    optRes.dict.reset(rawOpts);
+    if (ret < 0 || !opened) {
+        if (opened) avformat_close_input(&opened);
         errorOut = "open_input failed: " + ffErr(ret);
         return false;
     }
+    std::unique_ptr<AVFormatContext, FormatContextCloseDeleter> fmtCtx(opened);
 
-    ret = avformat_find_stream_info(fmtCtx, nullptr);
+    ret = avformat_find_stream_info(fmtCtx.get(), nullptr);
     if (ret < 0) {
-        avformat_close_input(&fmtCtx);
         errorOut = "find_stream_info failed: " + ffErr(ret);
         return false;
     }
 
-    const int vIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    const int vIdx = av_find_best_stream(fmtCtx.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (vIdx < 0) {
-        avformat_close_input(&fmtCtx);
         errorOut = "No video stream found";
         return false;
     }
@@ -456,24 +541,26 @@ bool LiveStreamIn::probe(const StreamConfig& cfg,
     FFmpegVideoDecoder decoder;
     std::string decErr;
     if (decoder.initFromCodecParameters(vst->codecpar, decErr)) {
-        AVPacket* pkt = av_packet_alloc();
+        PacketPtr pkt(av_packet_alloc());
+        if (!pkt) {
+            errorOut = "av_packet_alloc failed";
+            return false;
+        }
         for (int tries = 0; tries < 60 && outInfo.firstFrameJpeg.empty(); ++tries) {
             th.reset(std::max(1000, timeoutMs));
-            if (av_read_frame(fmtCtx, pkt) < 0) break;
+            if (av_read_frame(fmtCtx.get(), pkt.get()) < 0) break;
             if (pkt->stream_index == vIdx) {
-                auto img = decoder.decodeAvPacket(pkt);
+                auto img = decoder.decodeAvPacket(pkt.get());
                 if (img && !img->empty()) {
                     outInfo.width = img->width();
                     outInfo.height = img->height();
                     outInfo.firstFrameJpeg = img->encodeJpeg(80);
                 }
             }
-            av_packet_unref(pkt);
+            av_packet_unref(pkt.get());
         }
-        av_packet_free(&pkt);
     }
 
-    avformat_close_input(&fmtCtx);
     return true;
 }
 

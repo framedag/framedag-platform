@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -76,6 +77,9 @@ public:
     static std::string maskUriCredentials(const std::string& uri);
 
 private:
+    enum class ActivationState { Active, Cooldown, Standby, ManualForceOn, ManualSuppressed, SuspendedOffline };
+    enum class ActionMode { ComputeGate, FpsProfile, AlertGate };
+
     struct LatchState {
         int64_t activeUntilMs = 0;
         int64_t cooldownUntilMs = 0;
@@ -83,9 +87,21 @@ private:
         std::string lastReason;
     };
 
+    struct LatchKey {
+        std::string deploymentId;
+        std::string ruleId;
+
+        bool operator==(const LatchKey&) const = default;
+    };
+
+    struct LatchKeyHash {
+        size_t operator()(const LatchKey& key) const noexcept;
+    };
+
+    void pruneLatchesLocked(int64_t nowMs);
+
     std::mutex m_mutex;
-    // Key: "<deploymentId>::<ruleId>"
-    std::unordered_map<std::string, LatchState> m_latches;
+    std::unordered_map<LatchKey, LatchState, LatchKeyHash> m_latches;
 };
 
 } // namespace framedag_cp

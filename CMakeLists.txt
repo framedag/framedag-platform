@@ -9,7 +9,16 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(FRAMEDAG_BUILD_TESTS "Build FrameDAG GTest unit and integration tests" ON)
+option(FRAMEDAG_ENABLE_WARNINGS "Enable compiler warning flags" ON)
 set(FRAMEDAG_ORT_DIR "${CMAKE_SOURCE_DIR}/third_party/onnxruntime" CACHE PATH "Path to unpacked ONNX Runtime C++ SDK")
+
+if(FRAMEDAG_ENABLE_WARNINGS)
+  if(MSVC)
+    add_compile_options(/W4)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-Wall -Wextra -Wpedantic)
+  endif()
+endif()
 
 find_package(OpenCV REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -19,6 +28,9 @@ find_package(SQLite3 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(nlohmann_json 3 REQUIRED)
 find_package(Boost REQUIRED COMPONENTS system)
+
+find_path(FRAMEDAG_ORT_INCLUDE_DIR onnxruntime_cxx_api.h HINTS "${FRAMEDAG_ORT_DIR}/include" REQUIRED)
+find_library(FRAMEDAG_ORT_LIBRARY NAMES onnxruntime HINTS "${FRAMEDAG_ORT_DIR}/lib" REQUIRED)
 
 pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)

@@ -4,6 +4,7 @@
 #include "StreamHub.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "Gb28181StreamIn.h"
 #include "LiveStreamIn.h"
@@ -12,11 +13,24 @@
 namespace framedag_engine {
 
 namespace {
+
+using namespace std::chrono_literals;
+
 int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
+
+bool streamConfigEquals(const StreamConfig& a, const StreamConfig& b) {
+    return a.streamId == b.streamId && a.protocol == b.protocol && a.uri == b.uri &&
+           a.auth == b.auth && a.ingestMode == b.ingestMode &&
+           a.lifecycleMode == b.lifecycleMode && a.idleTimeoutSec == b.idleTimeoutSec &&
+           a.preRollSec == b.preRollSec && a.reconnectInitialMs == b.reconnectInitialMs &&
+           a.reconnectMaxMs == b.reconnectMaxMs &&
+           a.reconnectMaxRetries == b.reconnectMaxRetries && a.extra == b.extra;
+}
+
 } // namespace
 
 StreamSubscriber::StreamSubscriber(std::string streamId, StreamSubscriberOptions opts)
@@ -30,17 +44,18 @@ void StreamSubscriber::setTargetFps(int fps) {
 }
 
 void StreamSubscriber::close() {
-    m_closed.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_closed = true;
     m_cv.notify_all();
 }
 
 void StreamSubscriber::push(const HubFrame& frame) {
-    if (m_closed.load(std::memory_order_acquire)) return;
     const auto now = std::chrono::steady_clock::now();
     const int fps = m_targetFps.load(std::memory_order_acquire);
     const auto minGap = std::chrono::milliseconds(std::max(1, 1000 / std::max(1, fps)));
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_closed) return;
     if (m_lastAccept.time_since_epoch().count() > 0 && now - m_lastAccept < minGap) {
         return; // Independent per-subscriber FPS throttling
     }
@@ -60,8 +75,8 @@ void StreamSubscriber::push(const HubFrame& frame) {
 
 bool StreamSubscriber::pop(HubFrame& out, int timeoutMs) {
     std::unique_lock<std::mutex> lock(m_mutex);
-    m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] {
-        return m_closed.load(std::memory_order_acquire) || !m_queue.empty();
+    m_cv.wait_for(lock, std::chrono::milliseconds(std::max(0, timeoutMs)), [&] {
+        return m_closed || !m_queue.empty();
     });
     if (m_queue.empty()) return false;
     out = std::move(m_queue.front());
@@ -70,7 +85,7 @@ bool StreamSubscriber::pop(HubFrame& out, int timeoutMs) {
 }
 
 StreamHub::StreamHub() {
-    m_reaperThread = std::thread([this] { reaperLoop(); });
+    m_reaperThread = std::jthread([this](std::stop_token st) { reaperLoop(std::move(st)); });
 }
 
 StreamHub::~StreamHub() {
@@ -78,9 +93,17 @@ StreamHub::~StreamHub() {
 }
 
 void StreamHub::shutdown() {
-    if (!m_alive.exchange(false, std::memory_order_acq_rel)) return;
-    if (m_reaperThread.joinable()) m_reaperThread.join();
+    {
+        std::lock_guard<std::mutex> lock(m_reaperMutex);
+        if (!m_alive.exchange(false, std::memory_order_acq_rel)) return;
+    }
+    if (m_reaperThread.joinable()) {
+        m_reaperThread.request_stop();
+        m_reaperCv.notify_all();
+        m_reaperThread.join();
+    }
 
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
     std::vector<std::shared_ptr<Session>> sessions;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -91,7 +114,7 @@ void StreamHub::shutdown() {
         }
         m_sessions.clear();
     }
-    for (auto& s : sessions) stopSessionIngest(s);
+    for (auto& s : sessions) stopSessionIngestNoLock(s);
 }
 
 void StreamHub::setStatusCallback(StatusCallback cb) {
@@ -99,73 +122,141 @@ void StreamHub::setStatusCallback(StatusCallback cb) {
     m_onStatus = std::move(cb);
 }
 
-std::unique_ptr<IStreamIn> StreamHub::createIngest(const StreamConfig& cfg) {
+std::shared_ptr<IStreamIn> StreamHub::createIngest(const StreamConfig& cfg) {
     if (cfg.protocol == "whep" || cfg.ingestMode == "webrtc") {
-        return std::make_unique<WhepStreamIn>(cfg);
+        return std::make_shared<WhepStreamIn>(cfg);
     }
     if (cfg.protocol == "gb28181") {
-        return std::make_unique<Gb28181StreamIn>(cfg);
+        return std::make_shared<Gb28181StreamIn>(cfg);
     }
-    return std::make_unique<LiveStreamIn>(cfg);
+    return std::make_shared<LiveStreamIn>(cfg);
 }
 
-void StreamHub::startSessionLocked(const std::shared_ptr<Session>& s) {
-    if (s->running) return;
-    s->ingest = createIngest(s->cfg);
-    s->ingest->setFrameCallback(
-        [this, s](std::shared_ptr<const framedag_core::ImageBuffer> img, uint64_t seq) {
-            onFrame(s, std::move(img), seq);
+void StreamHub::wireIngestCallbacks(const std::shared_ptr<Session>& s,
+                                    const std::shared_ptr<IStreamIn>& ing) {
+    std::weak_ptr<Session> weakSession = s;
+    std::weak_ptr<IStreamIn> weakIngest = ing;
+    ing->setFrameCallback(
+        [this, weakSession, weakIngest](std::shared_ptr<const framedag_core::ImageBuffer> img,
+                                        uint64_t seq) {
+            const auto session = weakSession.lock();
+            const auto source = weakIngest.lock();
+            if (!session || !source) return;
+            onFrame(session, source, std::move(img), seq);
         });
-    s->ingest->setStateCallback([this, s](const StreamStatusUpdate& upd) {
+    ing->setStateCallback([this, weakSession, weakIngest](const StreamStatusUpdate& upd) {
+        const auto session = weakSession.lock();
+        const auto source = weakIngest.lock();
+        if (!session || !source) return;
         StatusCallback cb;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            s->status = upd.status;
-            if (upd.fps > 0) s->fps = upd.fps;
-            if (upd.bitrateKbps > 0) s->bitrateKbps = upd.bitrateKbps;
-            if (upd.width > 0) s->width = upd.width;
-            if (upd.height > 0) s->height = upd.height;
-            if (!upd.codec.empty()) s->codec = upd.codec;
+            if (session->ingest != source) return; // stale callback from stopped ingest
+            session->status = upd.status;
+            if (upd.fps > 0) session->fps = upd.fps;
+            if (upd.bitrateKbps > 0) session->bitrateKbps = upd.bitrateKbps;
+            if (upd.width > 0) session->width = upd.width;
+            if (upd.height > 0) session->height = upd.height;
+            if (!upd.codec.empty()) session->codec = upd.codec;
             cb = m_onStatus;
         }
         if (cb) cb(upd);
     });
-    s->running = true;
-    s->status = "connecting";
-    s->ingest->start();
 }
 
-void StreamHub::stopSessionIngest(const std::shared_ptr<Session>& s) {
-    std::unique_ptr<IStreamIn> ing;
+bool StreamHub::startSession(const std::shared_ptr<Session>& s,
+                             const StreamConfig& cfg,
+                             std::string& errorOut) {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!s->running) return;
+        if (s->running) return true;
+        s->cfg = cfg;
+    }
+    auto ing = createIngest(cfg);
+    if (!ing) {
+        errorOut = "Failed to create stream ingest";
+        return false;
+    }
+    wireIngestCallbacks(s, ing);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (s->running) return true;
+        s->ingest = ing;
+        s->running = true;
+        s->status = "connecting";
+    }
+    // Intentionally call start() without holding m_mutex: start() may
+    // synchronously invoke state callbacks which need m_mutex.
+    if (!ing->start()) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (s->ingest == ing) s->ingest.reset();
+            s->running = false;
+            s->status = "error";
+        }
+        if (errorOut.empty()) errorOut = "Failed to start stream ingest";
+        return false;
+    }
+    return true;
+}
+
+void StreamHub::stopSessionIngestNoLock(const std::shared_ptr<Session>& s) {
+    std::shared_ptr<IStreamIn> ing;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ing = std::move(s->ingest);
+        s->ingest.reset();
+        if (!s->running && !ing) return;
         s->running = false;
         s->status = "idle";
-        ing = std::move(s->ingest);
     }
     if (ing) ing->stop();
 }
 
-bool StreamHub::startStream(const StreamConfig& cfg, std::string& /*errorOut*/) {
-    std::shared_ptr<Session> toRestart;
+void StreamHub::stopSessionIngest(const std::shared_ptr<Session>& s) {
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    stopSessionIngestNoLock(s);
+}
+
+bool StreamHub::startStream(const StreamConfig& cfg, std::string& errorOut) {
+    if (cfg.streamId.empty()) {
+        errorOut = "stream_id is required";
+        return false;
+    }
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    std::shared_ptr<Session> s;
+    bool restart = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_sessions.find(cfg.streamId);
         if (it == m_sessions.end()) {
-            auto s = std::make_shared<Session>();
+            s = std::make_shared<Session>();
             s->cfg = cfg;
             m_sessions[cfg.streamId] = s;
-            startSessionLocked(s);
-            return true;
-        }
-        auto s = it->second;
-        s->cfg = cfg;
-        if (!s->running) {
-            startSessionLocked(s);
+        } else {
+            s = it->second;
+            if (s->running && streamConfigEquals(s->cfg, cfg)) {
+                errorOut.clear();
+                return true;
+            }
+            restart = s->running;
+            if (!restart) s->cfg = cfg;
         }
     }
-    return true;
+    if (restart) {
+        stopSessionIngestNoLock(s);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        s->preRoll.clear();
+        s->latest = {};
+        s->decodedFrames.store(0, std::memory_order_release);
+        s->width = 0;
+        s->height = 0;
+        s->fps = 0.0;
+        s->bitrateKbps = 0;
+        s->codec.clear();
+    }
+    errorOut.clear();
+    return startSession(s, cfg, errorOut);
 }
 
 bool StreamHub::openGb28181Receiver(const std::string& streamId,
@@ -176,7 +267,6 @@ bool StreamHub::openGb28181Receiver(const std::string& streamId,
                                     std::string& listenIpOut,
                                     uint16_t& listenPortOut,
                                     std::string& errorOut) {
-    std::shared_ptr<Session> oldSession;
     StreamConfig cfg;
     cfg.streamId = streamId;
     cfg.protocol = "gb28181";
@@ -189,7 +279,7 @@ bool StreamHub::openGb28181Receiver(const std::string& streamId,
         {"use_tcp", useTcp},
     };
 
-    auto gb = std::make_unique<Gb28181StreamIn>(cfg);
+    auto gb = std::make_shared<Gb28181StreamIn>(cfg);
     if (!gb->prepareSocket(errorOut)) {
         return false;
     }
@@ -197,49 +287,44 @@ bool StreamHub::openGb28181Receiver(const std::string& streamId,
     listenPortOut = gb->boundPort();
     cfg.extra["listen_port"] = static_cast<int>(listenPortOut);
 
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    std::shared_ptr<Session> oldSession;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (auto it = m_sessions.find(streamId); it != m_sessions.end()) {
             oldSession = it->second;
         }
     }
-    if (oldSession && oldSession->running) {
-        stopSessionIngest(oldSession);
-    }
+    if (oldSession) stopSessionIngestNoLock(oldSession);
 
-    Gb28181StreamIn* gbRaw = nullptr;
     std::shared_ptr<Session> s;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         s = oldSession ? oldSession : std::make_shared<Session>();
         s->cfg = cfg;
-        gbRaw = gb.get();
-        s->ingest = std::move(gb);
-        s->ingest->setFrameCallback(
-            [this, s](std::shared_ptr<const framedag_core::ImageBuffer> img, uint64_t seq) {
-                onFrame(s, std::move(img), seq);
-            });
-        s->ingest->setStateCallback([this, s](const StreamStatusUpdate& upd) {
-            StatusCallback cb;
-            {
-                std::lock_guard<std::mutex> l(m_mutex);
-                s->status = upd.status;
-                if (upd.fps > 0) s->fps = upd.fps;
-                if (upd.width > 0) s->width = upd.width;
-                if (upd.height > 0) s->height = upd.height;
-                if (!upd.codec.empty()) s->codec = upd.codec;
-                cb = m_onStatus;
-            }
-            if (cb) cb(upd);
-        });
+        s->ingest = gb;
         s->running = true;
         s->status = "connecting";
+        s->preRoll.clear();
+        s->latest = {};
+        s->decodedFrames.store(0, std::memory_order_release);
+        s->width = 0;
+        s->height = 0;
+        s->fps = 0.0;
+        s->bitrateKbps = 0;
+        s->codec.clear();
         m_sessions[streamId] = s;
     }
-    if (!gbRaw->start()) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        s->running = false;
-        s->status = "error";
+    wireIngestCallbacks(s, gb);
+    // Keep a local shared_ptr so the ingest remains alive while start() runs,
+    // even if another thread later stops/replaces the session.
+    if (!gb->start()) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (s->ingest == gb) s->ingest.reset();
+            s->running = false;
+            s->status = "error";
+        }
         errorOut = "Failed to start GB28181 media receiver";
         return false;
     }
@@ -256,14 +341,19 @@ void StreamHub::stopStream(const std::string& streamId) {
     }
     stopSessionIngest(s);
     StatusCallback cb;
+    StreamStatusUpdate upd;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         s->status = "stopped";
         cb = m_onStatus;
+        upd.streamId = streamId;
+        upd.status = "stopped";
+        upd.width = s->width;
+        upd.height = s->height;
+        upd.codec = s->codec;
+        upd.timestampMs = nowMs();
     }
-    if (cb) {
-        cb(StreamStatusUpdate{streamId, "stopped", 0, 0, s->width, s->height, s->codec, "", nowMs()});
-    }
+    if (cb) cb(upd);
 }
 
 bool StreamHub::hasStream(const std::string& streamId) const {
@@ -277,23 +367,37 @@ bool StreamHub::isStreamRunning(const std::string& streamId) const {
     return it != m_sessions.end() && it->second->running;
 }
 
-std::shared_ptr<StreamSubscriber> StreamHub::subscribe(const std::string& streamId,
-                                                       const StreamSubscriberOptions& opts,
-                                                       const StreamConfig* autoStartCfg) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sessions.find(streamId);
-    if (it == m_sessions.end()) {
-        if (!autoStartCfg) return nullptr;
-        auto s = std::make_shared<Session>();
-        s->cfg = *autoStartCfg;
-        m_sessions[streamId] = s;
-        it = m_sessions.find(streamId);
+std::shared_ptr<StreamSubscriber> StreamHub::subscribe(
+    const std::string& streamId,
+    const StreamSubscriberOptions& opts,
+    const StreamConfig* autoStartCfg) {
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
+    std::shared_ptr<Session> s;
+    std::shared_ptr<StreamSubscriber> sub;
+    StreamConfig cfgForStart;
+    bool needStart = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_sessions.find(streamId);
+        if (it == m_sessions.end()) {
+            if (!autoStartCfg) return nullptr;
+            s = std::make_shared<Session>();
+            s->cfg = *autoStartCfg;
+            s->cfg.streamId = streamId;
+            m_sessions[streamId] = s;
+            it = m_sessions.find(streamId);
+        } else {
+            s = it->second;
+        }
+        sub = std::make_shared<StreamSubscriber>(streamId, opts);
+        s->subscribers.push_back(sub);
+        needStart = !s->running;
+        if (needStart) cfgForStart = s->cfg;
     }
-    auto s = it->second;
-    auto sub = std::make_shared<StreamSubscriber>(streamId, opts);
-    s->subscribers.push_back(sub);
-    if (!s->running) {
-        startSessionLocked(s);
+    if (needStart) {
+        std::string startErr;
+        // startSession releases m_mutex before invoking ingest start/callbacks.
+        startSession(s, cfgForStart, startErr);
     }
     return sub;
 }
@@ -312,15 +416,17 @@ void StreamHub::unsubscribe(const std::shared_ptr<StreamSubscriber>& sub) {
 }
 
 void StreamHub::onFrame(const std::shared_ptr<Session>& s,
+                        const std::shared_ptr<IStreamIn>& source,
                         std::shared_ptr<const framedag_core::ImageBuffer> img,
                         uint64_t seq) {
     if (!img || img->empty()) return;
     HubFrame hf{std::move(img), seq, nowMs()};
-    s->decodedFrames.fetch_add(1, std::memory_order_relaxed);
 
     std::vector<std::shared_ptr<StreamSubscriber>> subs;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (s->ingest != source) return; // stale frame from a replaced/stopped ingest
+        s->decodedFrames.fetch_add(1, std::memory_order_relaxed);
         s->latest = hf;
         s->width = hf.image->width();
         s->height = hf.image->height();
@@ -329,9 +435,10 @@ void StreamHub::onFrame(const std::shared_ptr<Session>& s,
         if (s->cfg.preRollSec > 0) {
             const auto now = std::chrono::steady_clock::now();
             if (s->lastPreRoll.time_since_epoch().count() == 0 ||
-                now - s->lastPreRoll >= std::chrono::milliseconds(200)) {
+                now - s->lastPreRoll >= 200ms) {
                 s->lastPreRoll = now;
-                const size_t maxKeep = static_cast<size_t>(std::max(1, s->cfg.preRollSec) * 5);
+                const size_t maxKeep =
+                    static_cast<size_t>(std::max(1, s->cfg.preRollSec) * 5);
                 s->preRoll.push_back(hf);
                 while (s->preRoll.size() > maxKeep) s->preRoll.pop_front();
             }
@@ -348,7 +455,7 @@ std::vector<HubFrame> StreamHub::copyPreRollFrames(const std::string& streamId) 
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(streamId);
     if (it == m_sessions.end()) return {};
-    return std::vector<HubFrame>(it->second->preRoll.begin(), it->second->preRoll.end());
+    return {it->second->preRoll.begin(), it->second->preRoll.end()};
 }
 
 StreamSnapshot StreamHub::latestSnapshot(const std::string& streamId) const {
@@ -388,9 +495,15 @@ size_t StreamHub::subscriberCount(const std::string& streamId) const {
     return it == m_sessions.end() ? 0 : it->second->subscribers.size();
 }
 
-void StreamHub::reaperLoop() {
-    while (m_alive.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+void StreamHub::reaperLoop(std::stop_token st) {
+    std::unique_lock<std::mutex> waitLock(m_reaperMutex);
+    while (m_alive.load(std::memory_order_acquire) && !st.stop_requested()) {
+        m_reaperCv.wait_for(waitLock, 500ms, [&] {
+            return !m_alive.load(std::memory_order_acquire) || st.stop_requested();
+        });
+        if (!m_alive.load(std::memory_order_acquire) || st.stop_requested()) break;
+        waitLock.unlock();
+
         std::vector<std::shared_ptr<Session>> toStop;
         const auto now = std::chrono::steady_clock::now();
         {
@@ -398,8 +511,9 @@ void StreamHub::reaperLoop() {
             for (auto& [_, s] : m_sessions) {
                 if (s->running && s->cfg.lifecycleMode == "on_demand" &&
                     s->subscribers.empty()) {
-                    const int timeoutSec = std::max(1, s->cfg.idleTimeoutSec);
-                    if (now - s->lastSubscriberLeft >= std::chrono::seconds(timeoutSec)) {
+                    const auto timeout =
+                        std::chrono::seconds(std::max(1, s->cfg.idleTimeoutSec));
+                    if (now - s->lastSubscriberLeft >= timeout) {
                         toStop.push_back(s);
                     }
                 }
@@ -408,15 +522,20 @@ void StreamHub::reaperLoop() {
         for (auto& s : toStop) {
             stopSessionIngest(s);
             StatusCallback cb;
+            StreamStatusUpdate upd;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 cb = m_onStatus;
+                upd.streamId = s->cfg.streamId;
+                upd.status = "idle";
+                upd.width = s->width;
+                upd.height = s->height;
+                upd.codec = s->codec;
+                upd.timestampMs = nowMs();
             }
-            if (cb) {
-                cb(StreamStatusUpdate{s->cfg.streamId, "idle", 0, 0, s->width, s->height,
-                                      s->codec, "", nowMs()});
-            }
+            if (cb) cb(upd);
         }
+        waitLock.lock();
     }
 }
 

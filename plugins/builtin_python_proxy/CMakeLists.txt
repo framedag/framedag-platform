@@ -15,12 +15,15 @@ target_compile_definitions(framedag_plugin_python
     FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
 
+find_library(FRAMEDAG_RT_LIBRARY NAMES rt)
 target_link_libraries(framedag_plugin_python
   PRIVATE
     nlohmann_json::nlohmann_json
-    rt
     Threads::Threads
 )
+if(FRAMEDAG_RT_LIBRARY)
+  target_link_libraries(framedag_plugin_python PRIVATE "${FRAMEDAG_RT_LIBRARY}")
+endif()
 
 set_target_properties(framedag_plugin_python PROPERTIES
   CXX_VISIBILITY_PRESET hidden

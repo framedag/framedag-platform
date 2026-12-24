@@ -12,8 +12,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -53,7 +55,7 @@ private:
     std::atomic<int> m_targetFps{15};
     size_t m_capacity = 4;
     bool m_dropOldest = true;
-    std::atomic<bool> m_closed{false};
+    bool m_closed = false; // protected by m_mutex
     std::atomic<uint64_t> m_dropped{0};
 
     std::mutex m_mutex;
@@ -118,7 +120,7 @@ public:
 private:
     struct Session {
         StreamConfig cfg;
-        std::unique_ptr<IStreamIn> ingest;
+        std::shared_ptr<IStreamIn> ingest;
         bool running = false;
         std::string status = "idle";
         double fps = 0.0;
@@ -135,20 +137,33 @@ private:
         HubFrame latest;
     };
 
-    std::unique_ptr<IStreamIn> createIngest(const StreamConfig& cfg);
-    void startSessionLocked(const std::shared_ptr<Session>& s);
+    std::shared_ptr<IStreamIn> createIngest(const StreamConfig& cfg);
+    void wireIngestCallbacks(const std::shared_ptr<Session>& s,
+                             const std::shared_ptr<IStreamIn>& ing);
+    // startSession/stopSessionIngestNoLock must be called with m_lifecycleMutex held.
+    bool startSession(const std::shared_ptr<Session>& s,
+                      const StreamConfig& cfg,
+                      std::string& errorOut);
+    void stopSessionIngestNoLock(const std::shared_ptr<Session>& s);
     void stopSessionIngest(const std::shared_ptr<Session>& s);
     void onFrame(const std::shared_ptr<Session>& s,
+                 const std::shared_ptr<IStreamIn>& source,
                  std::shared_ptr<const framedag_core::ImageBuffer> img,
                  uint64_t seq);
-    void reaperLoop();
+    void reaperLoop(std::stop_token st);
 
     mutable std::mutex m_mutex;
     std::unordered_map<std::string, std::shared_ptr<Session>> m_sessions;
     StatusCallback m_onStatus;
 
+    // Serializes ingest start/stop transitions without holding m_mutex across
+    // potentially blocking IStreamIn::start()/stop() calls.
+    std::mutex m_lifecycleMutex;
+
     std::atomic<bool> m_alive{true};
-    std::thread m_reaperThread;
+    std::mutex m_reaperMutex;
+    std::condition_variable m_reaperCv;
+    std::jthread m_reaperThread;
 };
 
 } // namespace framedag_engine

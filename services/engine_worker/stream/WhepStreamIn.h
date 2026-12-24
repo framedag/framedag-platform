@@ -8,6 +8,8 @@
 #define FRAMEDAG_STREAM_WHEP_STREAM_IN_H_
 
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -15,7 +17,6 @@
 #include <thread>
 #include <vector>
 
-#include "FFmpegVideoDecoder.h"
 #include "IStreamIn.h"
 
 namespace framedag_engine {
@@ -45,6 +46,7 @@ public:
 
     // Public helpers used by unit tests (RFC 6184 H.264 / RFC 7741 VP8 depacketizers)
     struct H264Depacketizer {
+        static constexpr size_t kMaxFrameBytes = 4 * 1024 * 1024;
         std::vector<uint8_t> frameBuf;
         std::vector<uint8_t> fuaBuf;
         bool inFua = false;
@@ -62,11 +64,14 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<uint64_t> m_decodedFrames{0};
     std::atomic<uint64_t> m_rtpPackets{0};
-    std::thread m_thread;
+    std::jthread m_thread;
 
     mutable std::mutex m_cbMutex;
     FrameCallback m_onFrame;
     StateCallback m_onState;
+
+    std::mutex m_stopMutex;
+    std::condition_variable m_stopCv;
 
     void emitState(const std::string& status,
                    double fps = 0.0,

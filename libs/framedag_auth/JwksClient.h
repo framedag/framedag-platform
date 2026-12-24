@@ -6,9 +6,11 @@
 #define FRAMEDAG_AUTH_JWKS_CLIENT_H_
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 

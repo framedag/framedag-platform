@@ -6,6 +6,8 @@
 
 #include <string>
 
+#include <nlohmann/json.hpp>
+
 #include "DeviceTypes.h"
 
 namespace framedag_device {

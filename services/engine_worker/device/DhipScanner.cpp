@@ -3,6 +3,8 @@
 
 #include "DhipScanner.h"
 
+#include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
@@ -14,7 +16,35 @@
 namespace framedag_device {
 
 namespace {
-constexpr uint8_t kDhipHeaderPrefix[4] = {0x20, 0x00, 0x00, 0x00};
+
+class ScopedFd {
+public:
+    explicit ScopedFd(int fd = -1) : m_fd(fd) {}
+    ~ScopedFd() { reset(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : m_fd(other.release()) {}
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) reset(other.release());
+        return *this;
+    }
+    int get() const { return m_fd; }
+    bool valid() const { return m_fd >= 0; }
+    int release() {
+        const int fd = m_fd;
+        m_fd = -1;
+        return fd;
+    }
+    void reset(int fd = -1) {
+        if (m_fd >= 0) ::close(m_fd);
+        m_fd = fd;
+    }
+
+private:
+    int m_fd = -1;
+};
+
+constexpr std::array<uint8_t, 4> kDhipHeaderPrefix{0x20, 0x00, 0x00, 0x00};
 
 void writeLe32(uint8_t* dst, uint32_t v) {
     dst[0] = static_cast<uint8_t>(v & 0xFF);
@@ -28,7 +58,7 @@ std::vector<uint8_t> DhipScanner::buildDiscoveryPacket() {
     const std::string body =
         R"JSON({"method":"DHDiscover.search","params":{"mac":"","uni":1}})JSON";
     std::vector<uint8_t> pkt(32 + body.size(), 0);
-    std::memcpy(pkt.data(), kDhipHeaderPrefix, 4);
+    std::memcpy(pkt.data(), kDhipHeaderPrefix.data(), kDhipHeaderPrefix.size());
     pkt[4] = 'D';
     pkt[5] = 'H';
     pkt[6] = 'I';
@@ -98,26 +128,27 @@ std::vector<DiscoveredDeviceInfo> DhipScanner::scan(
     const DeviceScanOptions& opts,
     const std::function<void(const DiscoveredDeviceInfo&)>& onFound) {
     std::vector<DiscoveredDeviceInfo> results;
-    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return results;
+    ScopedFd fd(::socket(AF_INET, SOCK_DGRAM, 0));
+    if (!fd.valid()) return results;
 
     int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     int ttl = 2;
-    ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    ::setsockopt(fd.get(), IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     if (opts.loopbackOnly || !opts.targetIpOverride.empty()) {
         int loop = 1;
-        ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+        ::setsockopt(fd.get(), IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
     }
 
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
-    bindAddr.sin_addr.s_addr = opts.targetIpOverride.empty()
-                                   ? htonl(INADDR_ANY)
-                                   : ::inet_addr(opts.targetIpOverride.c_str());
+    if (opts.targetIpOverride.empty()) {
+        bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, opts.targetIpOverride.c_str(), &bindAddr.sin_addr) != 1) {
+        return results;
+    }
     bindAddr.sin_port = 0;
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) < 0) {
-        ::close(fd);
+    if (::bind(fd.get(), reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) < 0) {
         return results;
     }
 
@@ -128,40 +159,42 @@ std::vector<DiscoveredDeviceInfo> DhipScanner::scan(
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(targetPort);
-    ::inet_pton(AF_INET, targetIp.c_str(), &dst.sin_addr);
+    if (::inet_pton(AF_INET, targetIp.c_str(), &dst.sin_addr) != 1) return results;
 
     const auto pkt = buildDiscoveryPacket();
-    ::sendto(fd, pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+    if (::sendto(fd.get(), pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr*>(&dst),
+                 sizeof(dst)) < 0) {
+        return results;
+    }
 
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::max(200, opts.timeoutMs));
-    uint8_t buf[8192];
+    std::array<uint8_t, 8192> buf{};
     while (std::chrono::steady_clock::now() < deadline) {
         const int remain = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - std::chrono::steady_clock::now())
                 .count());
         if (remain <= 0) break;
-        pollfd pfd{fd, POLLIN, 0};
+        pollfd pfd{fd.get(), POLLIN, 0};
         if (::poll(&pfd, 1, std::min(remain, 200)) <= 0) continue;
         sockaddr_in src{};
         socklen_t srcLen = sizeof(src);
-        const ssize_t n = ::recvfrom(fd, buf, sizeof(buf), 0,
+        const ssize_t n = ::recvfrom(fd.get(), buf.data(), buf.size(), 0,
                                      reinterpret_cast<sockaddr*>(&src), &srcLen);
         if (n <= 0) continue;
         DiscoveredDeviceInfo dev;
-        if (parseDiscoveryPacket(buf, static_cast<size_t>(n), dev)) {
+        if (parseDiscoveryPacket(buf.data(), static_cast<size_t>(n), dev)) {
             if (dev.host.empty()) {
-                char ipStr[INET_ADDRSTRLEN] = {};
-                ::inet_ntop(AF_INET, &src.sin_addr, ipStr, sizeof(ipStr));
-                dev.host = ipStr;
+                std::array<char, INET_ADDRSTRLEN> ipStr{};
+                ::inet_ntop(AF_INET, &src.sin_addr, ipStr.data(), ipStr.size());
+                dev.host = ipStr.data();
             }
             if (onFound) onFound(dev);
             results.push_back(std::move(dev));
         }
     }
 
-    ::close(fd);
     return results;
 }
 

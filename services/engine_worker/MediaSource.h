@@ -6,25 +6,35 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
-#include <nlohmann/json.hpp>
-#include <opencv2/videoio.hpp>
+#include <nlohmann/json_fwd.hpp>
 
-#include "ImageBuffer.h"
+namespace cv {
+class VideoCapture;
+}
+
+namespace framedag_core {
+class ImageBuffer;
+}
 
 namespace framedag_engine {
 
 class MediaSource {
 public:
-    MediaSource() = default;
-    ~MediaSource() = default;
+    MediaSource();
+    ~MediaSource();
+
+    MediaSource(const MediaSource&) = delete;
+    MediaSource& operator=(const MediaSource&) = delete;
 
     bool configure(const std::string& sourceType,
                    const nlohmann::json& config,
                    std::string& errorOut);
     bool nextFrame(framedag_core::ImageBuffer& outFrame, uint64_t& frameIdOut);
     int targetFps() const { return m_targetFps; }
+    const std::string& lastError() const { return m_lastError; }
 
 private:
     framedag_core::ImageBuffer renderTestPatternFrame(uint64_t seq) const;
@@ -34,9 +44,10 @@ private:
     int m_height = 480;
     int m_targetFps = 10;
     std::string m_url;
-    cv::VideoCapture m_cap;
-    framedag_core::ImageBuffer m_staticImage;
+    std::unique_ptr<cv::VideoCapture> m_cap;
+    std::unique_ptr<framedag_core::ImageBuffer> m_staticImage;
     std::atomic<uint64_t> m_seq{0};
+    std::string m_lastError;
 };
 
 } // namespace framedag_engine

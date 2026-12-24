@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -46,11 +47,50 @@ struct EventThrottleState {
     std::string lastSignature;
 };
 
+// RAII owner for a plugin operator instance. Destroy ordering is tied to the
+// NodeInstance lifetime even when init() fails midway through configure().
+class PluginOperatorHandle {
+public:
+    PluginOperatorHandle() = default;
+    PluginOperatorHandle(const FrameDAGOperatorDescriptorV1* d, void* h)
+        : desc(d), handle(h) {}
+    ~PluginOperatorHandle() { reset(); }
+
+    PluginOperatorHandle(const PluginOperatorHandle&) = delete;
+    PluginOperatorHandle& operator=(const PluginOperatorHandle&) = delete;
+
+    PluginOperatorHandle(PluginOperatorHandle&& other) noexcept
+        : desc(other.desc), handle(other.handle) {
+        other.desc = nullptr;
+        other.handle = nullptr;
+    }
+    PluginOperatorHandle& operator=(PluginOperatorHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            desc = other.desc;
+            handle = other.handle;
+            other.desc = nullptr;
+            other.handle = nullptr;
+        }
+        return *this;
+    }
+
+    void reset() {
+        if (desc && handle && desc->destroy) {
+            desc->destroy(handle);
+        }
+        handle = nullptr;
+        desc = nullptr;
+    }
+
+    const FrameDAGOperatorDescriptorV1* desc = nullptr;
+    void* handle = nullptr;
+};
+
 struct NodeInstance {
     std::string id;
     std::string type;
-    const FrameDAGOperatorDescriptorV1* desc = nullptr;
-    void* handle = nullptr;
+    PluginOperatorHandle op;
     nlohmann::json config;
     EventPolicySettings eventPolicy;
     std::unordered_map<std::string, EventThrottleState> eventThrottle;
@@ -112,6 +152,9 @@ public:
     void setActivation(const ActivationUpdate& upd);
 
     OverlaySnapshot latestSnapshot() const;
+    std::shared_ptr<const OverlaySnapshot> latestSnapshotShared() const;
+    bool latestSnapshotIfNewer(uint64_t sinceFrameId,
+                               std::shared_ptr<const OverlaySnapshot>& out) const;
     double currentFps() const { return m_fps.load(std::memory_order_acquire); }
     uint64_t executedFrames() const { return m_executedFrames.load(std::memory_order_acquire); }
 
@@ -124,8 +167,8 @@ public:
 
 private:
     static bool isVirtualSourceOrSink(const std::string& type);
-    void sourceLoop();
-    void processLoop();
+    void sourceLoop(std::stop_token st);
+    void processLoop(std::stop_token st);
     void executePacket(framedag_core::FramePacket& pkt,
                        std::vector<framedag::common::NodeDebugOutput>* debugOut,
                        std::vector<framedag::common::FrameDAGEvent>* eventsOut);
@@ -144,6 +187,9 @@ private:
         std::shared_ptr<StreamSubscriber> subscriber;
     };
 
+    // m_bindingMutex guards all stream binding/source configuration fields
+    // against concurrent access from gRPC activation/config threads.
+    mutable std::mutex m_bindingMutex;
     StreamHub* m_streamHub = nullptr;
     std::string m_streamId;
     bool m_hasAutoStartCfg = false;
@@ -173,17 +219,18 @@ private:
     std::string m_activationReason = "always_active";
     MotionDetector m_motionDetector;
 
-    std::thread m_sourceThread;
-    std::thread m_processThread;
+    std::jthread m_sourceThread;
+    std::jthread m_processThread;
 
     // Bounded queue (realtime_stream -> drop_oldest, strict_deterministic -> block_and_preserve)
     std::mutex m_qMutex;
     std::condition_variable m_qNotEmpty;
     std::condition_variable m_qNotFull;
     std::deque<framedag_core::FramePacket> m_queue;
+    bool m_flushPreRollRequested = false; // guarded by m_qMutex
 
     mutable std::mutex m_snapMutex;
-    OverlaySnapshot m_latest;
+    std::shared_ptr<const OverlaySnapshot> m_latest;
 };
 
 } // namespace framedag_engine

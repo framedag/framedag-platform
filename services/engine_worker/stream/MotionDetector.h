@@ -26,13 +26,17 @@ public:
     void reset();
 
 private:
-    mutable std::mutex m_mutex;
+    mutable std::mutex m_cfgMutex;
     MotionConfig m_cfg;
+    uint64_t m_cfgGeneration = 0;
+
+    mutable std::mutex m_stateMutex;
     cv::Mat m_prevGray;
     cv::Mat m_roiMask;
     int m_maskW = 0;
     int m_maskH = 0;
     int64_t m_activeUntilMs = 0;
+    uint64_t m_stateGeneration = 0;
 };
 
 } // namespace framedag_engine

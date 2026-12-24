@@ -5,6 +5,7 @@
 #ifndef FRAMEDAG_AUTH_CRYPTO_H_
 #define FRAMEDAG_AUTH_CRYPTO_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@ std::string randomHex(size_t byteCount);
 std::string randomBase64Url(size_t byteCount);
 
 std::string sha256Hex(std::string_view input);
+// Legacy asset/signature helpers retained for protocol compatibility.
 std::string md5Hex(std::string_view input);
 std::string sha1Raw(std::string_view input);
 std::string hmacSha256Raw(std::string_view key, std::string_view message);
@@ -49,7 +51,7 @@ struct ParsedApiKey {
     std::string secret;
 };
 
-GeneratedApiKey generateApiKey(const std::string& preferredId = "");
+GeneratedApiKey generateApiKey(std::string_view preferredId = "");
 std::optional<ParsedApiKey> parseApiKey(std::string_view token);
 bool isApiKeyFormat(std::string_view token);
 

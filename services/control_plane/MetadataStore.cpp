@@ -7,14 +7,149 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <string_view>
+#include <unordered_map>
 
 #include <sqlite3.h>
+#include <spdlog/spdlog.h>
 
 #include "Crypto.h"
 #include "Event.h"
 #include "PolicyEngine.h"
 
 namespace framedag_cp {
+
+SqliteDb::~SqliteDb() {
+    close();
+}
+
+SqliteDb::SqliteDb(SqliteDb&& other) noexcept : m_db(other.m_db) {
+    other.m_db = nullptr;
+}
+
+SqliteDb& SqliteDb::operator=(SqliteDb&& other) noexcept {
+    if (this != &other) {
+        close();
+        m_db = other.m_db;
+        other.m_db = nullptr;
+    }
+    return *this;
+}
+
+bool SqliteDb::open(const std::string& path, std::string& errorOut) {
+    close();
+    sqlite3* db = nullptr;
+    const int rc = sqlite3_open(path.c_str(), &db);
+    if (rc != SQLITE_OK) {
+        errorOut = db ? sqlite3_errmsg(db) : "sqlite3_open failed";
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    m_db = db;
+    return true;
+}
+
+void SqliteDb::close() noexcept {
+    if (m_db) {
+        sqlite3_close(m_db);
+        m_db = nullptr;
+    }
+}
+
+SqliteStmt::SqliteStmt(sqlite3_stmt* stmt) noexcept : m_stmt(stmt) {}
+
+SqliteStmt::~SqliteStmt() {
+    reset();
+}
+
+SqliteStmt::SqliteStmt(SqliteStmt&& other) noexcept : m_stmt(other.m_stmt) {
+    other.m_stmt = nullptr;
+}
+
+SqliteStmt& SqliteStmt::operator=(SqliteStmt&& other) noexcept {
+    if (this != &other) {
+        reset();
+        m_stmt = other.m_stmt;
+        other.m_stmt = nullptr;
+    }
+    return *this;
+}
+
+void SqliteStmt::reset() noexcept {
+    if (m_stmt) {
+        sqlite3_finalize(m_stmt);
+        m_stmt = nullptr;
+    }
+}
+
+bool SqliteStmt::prepare(sqlite3* db, std::string_view sql) {
+    reset();
+    if (!db) return false;
+    sqlite3_stmt* stmt = nullptr;
+    const int rc = sqlite3_prepare_v2(db, sql.data(), static_cast<int>(sql.size()), &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+        if (stmt) sqlite3_finalize(stmt);
+        return false;
+    }
+    m_stmt = stmt;
+    return true;
+}
+
+bool SqliteStmt::bindText(int idx, std::string_view value) {
+    if (!m_stmt) return false;
+    const char* data = value.empty() ? "" : value.data();
+    return sqlite3_bind_text(m_stmt, idx, data, static_cast<int>(value.size()), SQLITE_TRANSIENT) ==
+           SQLITE_OK;
+}
+
+bool SqliteStmt::bindInt(int idx, int value) {
+    return m_stmt && sqlite3_bind_int(m_stmt, idx, value) == SQLITE_OK;
+}
+
+bool SqliteStmt::bindInt64(int idx, int64_t value) {
+    return m_stmt && sqlite3_bind_int64(m_stmt, idx, value) == SQLITE_OK;
+}
+
+bool SqliteStmt::bindDouble(int idx, double value) {
+    return m_stmt && sqlite3_bind_double(m_stmt, idx, value) == SQLITE_OK;
+}
+
+int SqliteStmt::step() noexcept {
+    return m_stmt ? sqlite3_step(m_stmt) : SQLITE_MISUSE;
+}
+
+bool SqliteStmt::exec() noexcept {
+    return step() == SQLITE_DONE;
+}
+
+SqliteTransaction::SqliteTransaction(sqlite3* db, bool immediate)
+    : m_db(db), m_immediate(immediate) {}
+
+SqliteTransaction::~SqliteTransaction() {
+    if (m_active) rollback();
+}
+
+bool SqliteTransaction::begin() {
+    if (!m_db || m_active) return false;
+    const char* sql = m_immediate ? "BEGIN IMMEDIATE;" : "BEGIN;";
+    if (sqlite3_exec(m_db, sql, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    m_active = true;
+    return true;
+}
+
+bool SqliteTransaction::commit() {
+    if (!m_db || !m_active) return false;
+    if (sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    m_active = false;
+    return true;
+}
+
+void SqliteTransaction::rollback() noexcept {
+    if (!m_db || !m_active) return;
+    sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    m_active = false;
+}
 
 namespace {
 
@@ -43,16 +178,97 @@ nlohmann::json parseJsonOr(const std::string& s, nlohmann::json fallback) {
     return parsed.is_discarded() ? std::move(fallback) : std::move(parsed);
 }
 
-void bindText(sqlite3_stmt* stmt, int idx, const std::string& s) {
-    sqlite3_bind_text(stmt, idx, s.c_str(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
+std::string jsonStr(const nlohmann::json& j, const char* key, const std::string& fallback = {}) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_string()) return fallback;
+    return it->get<std::string>();
 }
 
-struct StmtGuard {
-    sqlite3_stmt* stmt = nullptr;
-    ~StmtGuard() {
-        if (stmt) sqlite3_finalize(stmt);
+int jsonInt(const nlohmann::json& j, const char* key, int fallback) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number_integer()) return fallback;
+    return it->get<int>();
+}
+
+
+bool jsonBool(const nlohmann::json& j, const char* key, bool fallback) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_boolean()) return fallback;
+    return it->get<bool>();
+}
+
+nlohmann::json jsonValueOr(const nlohmann::json& j, const char* key,
+                           const nlohmann::json& fallback) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return fallback;
+    return *it;
+}
+
+std::string jsonStrEither(const nlohmann::json& j, const char* primary, const char* alias,
+                          const std::string& fallback) {
+    if (j.is_object()) {
+        if (auto it = j.find(primary); it != j.end() && it->is_string()) {
+            return it->get<std::string>();
+        }
+        if (alias) {
+            if (auto it = j.find(alias); it != j.end() && it->is_string()) {
+                return it->get<std::string>();
+            }
+        }
     }
-};
+    return fallback;
+}
+
+int jsonIntEither(const nlohmann::json& j, const char* primary, const char* alias,
+                  int fallback) {
+    if (j.is_object()) {
+        if (auto it = j.find(primary); it != j.end() && it->is_number_integer()) {
+            return it->get<int>();
+        }
+        if (alias) {
+            if (auto it = j.find(alias); it != j.end() && it->is_number_integer()) {
+                return it->get<int>();
+            }
+        }
+    }
+    return fallback;
+}
+
+std::unordered_map<std::string, int> computeStreamBoundCounts(sqlite3* db) {
+    std::unordered_map<std::string, int> counts;
+    SqliteStmt cs;
+    if (!cs.prepare(db, "SELECT stream_id, inputs_json FROM deployments;")) return counts;
+    while (cs.step() == SQLITE_ROW) {
+        const std::string primary = colText(cs, 0);
+        std::unordered_map<std::string, bool> seen;
+        if (!primary.empty()) {
+            ++counts[primary];
+            seen[primary] = true;
+        }
+        auto inputs = parseJsonOr(colText(cs, 1), nlohmann::json::array());
+        if (!inputs.is_array()) continue;
+        for (const auto& inp : inputs) {
+            if (!inp.is_object()) continue;
+            const std::string sid = jsonStr(inp, "streamId",
+                                            jsonStr(inp, "stream_id", jsonStr(inp, "stream")));
+            if (sid.empty() || seen.count(sid)) continue;
+            seen[sid] = true;
+            ++counts[sid];
+        }
+    }
+    return counts;
+}
+
+bool bindText(sqlite3_stmt* stmt, int idx, std::string_view s) {
+    if (!stmt) return false;
+    const char* data = s.empty() ? "" : s.data();
+    return sqlite3_bind_text(stmt, idx, data, static_cast<int>(s.size()), SQLITE_TRANSIENT) ==
+           SQLITE_OK;
+}
 
 } // namespace
 
@@ -60,10 +276,7 @@ MetadataStore::MetadataStore(std::string dbPath) : m_dbPath(std::move(dbPath)) {
 
 MetadataStore::~MetadataStore() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_db) {
-        sqlite3_close(m_db);
-        m_db = nullptr;
-    }
+    m_db.close();
 }
 
 bool MetadataStore::execSql(const char* sql, std::string& errorOut) {
@@ -100,8 +313,7 @@ bool MetadataStore::init(const std::string& seedAdminUser,
         return false;
     }
 
-    if (sqlite3_open(m_dbPath.c_str(), &m_db) != SQLITE_OK) {
-        errorOut = m_db ? sqlite3_errmsg(m_db) : "sqlite3_open failed";
+    if (!m_db.open(m_dbPath, errorOut)) {
         return false;
     }
 
@@ -481,7 +693,7 @@ CREATE TABLE IF NOT EXISTS device_channels (
     sqlite3_stmt* checkStmt = nullptr;
     if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM admin_users WHERE username = ?;", -1,
                            &checkStmt, nullptr) == SQLITE_OK) {
-        StmtGuard g{checkStmt};
+        SqliteStmt g{checkStmt};
         bindText(checkStmt, 1, seedAdminUser);
         if (sqlite3_step(checkStmt) == SQLITE_ROW && sqlite3_column_int(checkStmt, 0) == 0) {
             const std::string pwdHash = framedag_auth::hashPasswordScrypt(seedAdminPassword);
@@ -491,7 +703,7 @@ CREATE TABLE IF NOT EXISTS device_channels (
                     "INSERT INTO admin_users (id, username, password_hash, role, created_at) "
                     "VALUES (?, ?, ?, 'admin', ?);",
                     -1, &ins, nullptr) == SQLITE_OK) {
-                StmtGuard gi{ins};
+                SqliteStmt gi{ins};
                 bindText(ins, 1, "usr_" + framedag_auth::randomHex(6));
                 bindText(ins, 2, seedAdminUser);
                 bindText(ins, 3, pwdHash);
@@ -513,7 +725,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
         SQLITE_OK) {
         return;
     }
-    StmtGuard g{cnt};
+    SqliteStmt g{cnt};
     if (sqlite3_step(cnt) != SQLITE_ROW || sqlite3_column_int(cnt, 0) > 0) {
         return;
     }
@@ -609,7 +821,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
                 "INSERT INTO pipelines (id, name, description, current_version, dag_json, "
                 "created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?);",
                 -1, &s, nullptr) == SQLITE_OK) {
-            StmtGuard gs{s};
+            SqliteStmt gs{s};
             bindText(s, 1, id);
             bindText(s, 2, name);
             bindText(s, 3, desc);
@@ -624,7 +836,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
                 "INSERT INTO pipeline_versions (id, pipeline_id, version, dag_json, note, "
                 "created_at) VALUES (?, ?, 1, ?, 'seed', ?);",
                 -1, &sv, nullptr) == SQLITE_OK) {
-            StmtGuard gv{sv};
+            SqliteStmt gv{sv};
             bindText(sv, 1, "pv_" + framedag_auth::randomHex(6));
             bindText(sv, 2, id);
             bindText(sv, 3, dagStr);
@@ -649,7 +861,7 @@ std::optional<AdminUserRecord> MetadataStore::findUserByUsername(const std::stri
             -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, username);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     AdminUserRecord r;
@@ -670,7 +882,7 @@ std::optional<AdminUserRecord> MetadataStore::findUserById(const std::string& id
             -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     AdminUserRecord r;
@@ -696,7 +908,7 @@ bool MetadataStore::upsertUser(const std::string& id,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     bindText(stmt, 2, username);
     bindText(stmt, 3, passwordHash);
@@ -715,7 +927,7 @@ bool MetadataStore::insertRefreshSession(const RefreshSessionRecord& rec) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, rec.id);
     bindText(stmt, 2, rec.userId);
     bindText(stmt, 3, rec.tokenHash);
@@ -737,7 +949,7 @@ std::optional<RefreshSessionRecord> MetadataStore::findRefreshSessionByHash(
             -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, tokenHash);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     RefreshSessionRecord r;
@@ -758,7 +970,7 @@ bool MetadataStore::revokeRefreshSession(const std::string& id) {
                            &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     return sqlite3_step(stmt) == SQLITE_DONE;
 }
@@ -770,7 +982,7 @@ bool MetadataStore::revokeRefreshFamily(const std::string& familyId) {
                            -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, familyId);
     return sqlite3_step(stmt) == SQLITE_DONE;
 }
@@ -785,7 +997,7 @@ bool MetadataStore::insertApiKey(const ApiKeyRecord& rec) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, rec.id);
     bindText(stmt, 2, rec.name);
     bindText(stmt, 3, rec.prefix);
@@ -809,7 +1021,7 @@ std::optional<ApiKeyRecord> MetadataStore::findApiKeyById(const std::string& id)
             -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     ApiKeyRecord r;
@@ -842,7 +1054,7 @@ std::vector<ApiKeyRecord> MetadataStore::listApiKeys() {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return out;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         ApiKeyRecord r;
         r.id = colText(stmt, 0);
@@ -872,7 +1084,7 @@ bool MetadataStore::touchApiKeyLastUsed(const std::string& id, int64_t ts) {
                            nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     sqlite3_bind_int64(stmt, 1, ts);
     bindText(stmt, 2, id);
     return sqlite3_step(stmt) == SQLITE_DONE;
@@ -885,7 +1097,7 @@ bool MetadataStore::revokeApiKey(const std::string& id) {
                            nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -906,7 +1118,7 @@ bool MetadataStore::appendAuditLog(const std::string& actor,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, actor);
     bindText(stmt, 2, actorType);
     bindText(stmt, 3, action);
@@ -928,7 +1140,7 @@ nlohmann::json MetadataStore::listAuditLogs(int limit) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     sqlite3_bind_int(stmt, 1, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         arr.push_back({
@@ -962,7 +1174,7 @@ bool MetadataStore::upsertWorker(const WorkerRecord& w) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, w.id);
     bindText(stmt, 2, w.host);
     sqlite3_bind_int(stmt, 3, static_cast<int>(w.grpcPort));
@@ -994,7 +1206,7 @@ bool MetadataStore::updateWorkerHeartbeat(const std::string& workerId,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     sqlite3_bind_double(stmt, 1, cpuLoad);
     sqlite3_bind_int(stmt, 2, activeDeployments);
     sqlite3_bind_double(stmt, 3, totalFps);
@@ -1017,7 +1229,7 @@ std::vector<WorkerRecord> MetadataStore::listWorkers() {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return out;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     const int64_t curMs = nowMs();
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         WorkerRecord w;
@@ -1044,24 +1256,73 @@ std::vector<WorkerRecord> MetadataStore::listWorkers() {
 }
 
 std::optional<WorkerRecord> MetadataStore::findWorker(const std::string& workerId) {
-    for (auto& w : listWorkers()) {
-        if (w.id == workerId) return w;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, host, grpc_port, cpu_cores, memory_total_mb, gpu_info, "
+                      "backends_json, operators_json, cpu_load, active_deployments, total_fps, "
+                      "uptime_sec, status, last_seen_ms FROM workers WHERE id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, workerId);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+    const int64_t curMs = nowMs();
+    WorkerRecord w;
+    w.id = colText(stmt, 0);
+    w.host = colText(stmt, 1);
+    w.grpcPort = static_cast<uint32_t>(sqlite3_column_int(stmt, 2));
+    w.cpuCores = static_cast<uint32_t>(sqlite3_column_int(stmt, 3));
+    w.memoryTotalMb = static_cast<uint64_t>(sqlite3_column_int64(stmt, 4));
+    w.gpuInfo = colText(stmt, 5);
+    w.backends = parseJsonOr(colText(stmt, 6), nlohmann::json::array());
+    w.operators = parseJsonOr(colText(stmt, 7), nlohmann::json::array());
+    w.cpuLoad = sqlite3_column_double(stmt, 8);
+    w.activeDeployments = sqlite3_column_int(stmt, 9);
+    w.totalFps = sqlite3_column_double(stmt, 10);
+    w.uptimeSec = sqlite3_column_int64(stmt, 11);
+    w.status = colText(stmt, 12);
+    w.lastSeenMs = sqlite3_column_int64(stmt, 13);
+    if (curMs - w.lastSeenMs > 20000) w.status = "offline";
+    return w;
 }
 
 std::optional<WorkerRecord> MetadataStore::pickActiveWorker() {
-    auto ws = listWorkers();
-    std::optional<WorkerRecord> best;
-    for (auto& w : ws) {
-        if (w.status == "online") {
-            if (!best || w.activeDeployments < best->activeDeployments) {
-                best = w;
-            }
-        }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int64_t curMs = nowMs();
+    auto loadOne = [&](const std::string& sql, bool bindCutoff) -> std::optional<WorkerRecord> {
+        SqliteStmt stmt;
+        if (!stmt.prepare(m_db, sql)) return std::nullopt;
+        if (bindCutoff) stmt.bindInt64(1, curMs - 20000);
+        if (stmt.step() != SQLITE_ROW) return std::nullopt;
+        WorkerRecord w;
+        w.id = colText(stmt, 0);
+        w.host = colText(stmt, 1);
+        w.grpcPort = static_cast<uint32_t>(sqlite3_column_int(stmt, 2));
+        w.cpuCores = static_cast<uint32_t>(sqlite3_column_int(stmt, 3));
+        w.memoryTotalMb = static_cast<uint64_t>(sqlite3_column_int64(stmt, 4));
+        w.gpuInfo = colText(stmt, 5);
+        w.backends = parseJsonOr(colText(stmt, 6), nlohmann::json::array());
+        w.operators = parseJsonOr(colText(stmt, 7), nlohmann::json::array());
+        w.cpuLoad = sqlite3_column_double(stmt, 8);
+        w.activeDeployments = sqlite3_column_int(stmt, 9);
+        w.totalFps = sqlite3_column_double(stmt, 10);
+        w.uptimeSec = sqlite3_column_int64(stmt, 11);
+        w.status = colText(stmt, 12);
+        w.lastSeenMs = sqlite3_column_int64(stmt, 13);
+        if (curMs - w.lastSeenMs > 20000) w.status = "offline";
+        return w;
+    };
+    static const char* kSelect =
+        "SELECT id, host, grpc_port, cpu_cores, memory_total_mb, gpu_info, backends_json, "
+        "operators_json, cpu_load, active_deployments, total_fps, uptime_sec, status, "
+        "last_seen_ms FROM workers ";
+    if (auto best = loadOne(std::string(kSelect) +
+                                "WHERE status='online' AND last_seen_ms >= ? "
+                                "ORDER BY active_deployments ASC, id ASC LIMIT 1;",
+                            true)) {
+        return best;
     }
-    if (!best && !ws.empty()) best = ws.front();
-    return best;
+    return loadOne(std::string(kSelect) + "ORDER BY id ASC LIMIT 1;", false);
 }
 
 bool MetadataStore::insertModel(const nlohmann::json& m) {
@@ -1076,7 +1337,7 @@ bool MetadataStore::insertModel(const nlohmann::json& m) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, m.value("id", ""));
     bindText(stmt, 2, m.value("name", ""));
     bindText(stmt, 3, m.value("version", "v1"));
@@ -1098,54 +1359,107 @@ bool MetadataStore::insertModel(const nlohmann::json& m) {
 }
 
 std::optional<nlohmann::json> MetadataStore::findModel(const std::string& id) {
-    auto models = listModels();
-    for (auto& m : models) {
-        if (m.value("id", "") == id) return m;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, name, version, task, framework, file_path, sha256, size_bytes, "
+                      "input_shape_json, output_shape_json, labels_json, runtime, device, "
+                      "precision, backend_options_json, cache_key, created_at FROM models "
+                      "WHERE id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, id);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+
+    nlohmann::json bms = nlohmann::json::array();
+    SqliteStmt bs;
+    if (bs.prepare(m_db,
+                   "SELECT id, backend, worker_id, fps, p50_ms, p95_ms, p99_ms, input_width, "
+                   "input_height, created_at FROM model_benchmarks WHERE model_id=? "
+                   "ORDER BY created_at DESC LIMIT 10;")) {
+        bs.bindText(1, id);
+        while (bs.step() == SQLITE_ROW) {
+            bms.push_back({
+                {"id", colText(bs, 0)},
+                {"backend", colText(bs, 1)},
+                {"workerId", colText(bs, 2)},
+                {"fps", sqlite3_column_double(bs, 3)},
+                {"p50Ms", sqlite3_column_double(bs, 4)},
+                {"p95Ms", sqlite3_column_double(bs, 5)},
+                {"p99Ms", sqlite3_column_double(bs, 6)},
+                {"inputWidth", sqlite3_column_int(bs, 7)},
+                {"inputHeight", sqlite3_column_int(bs, 8)},
+                {"createdAt", sqlite3_column_int64(bs, 9)},
+            });
+        }
+    }
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"version", colText(stmt, 2)},
+        {"task", colText(stmt, 3)},
+        {"framework", colText(stmt, 4)},
+        {"filePath", colText(stmt, 5)},
+        {"sha256", colText(stmt, 6)},
+        {"sizeBytes", sqlite3_column_int64(stmt, 7)},
+        {"inputShapes", parseJsonOr(colText(stmt, 8), nlohmann::json::array())},
+        {"outputShapes", parseJsonOr(colText(stmt, 9), nlohmann::json::array())},
+        {"labels", parseJsonOr(colText(stmt, 10), nlohmann::json::array())},
+        {"runtime", colText(stmt, 11)},
+        {"device", colText(stmt, 12)},
+        {"precision", colText(stmt, 13)},
+        {"backendOptions", parseJsonOr(colText(stmt, 14), nlohmann::json::object())},
+        {"cacheKey", colText(stmt, 15)},
+        {"createdAt", sqlite3_column_int64(stmt, 16)},
+        {"benchmarks", std::move(bms)},
+    };
 }
 
 nlohmann::json MetadataStore::listModels() {
     std::lock_guard<std::mutex> lock(m_mutex);
     nlohmann::json arr = nlohmann::json::array();
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "SELECT id, name, version, task, framework, file_path, sha256, size_bytes, "
-            "input_shape_json, output_shape_json, labels_json, runtime, device, precision, "
-            "backend_options_json, cache_key, created_at "
-            "FROM models ORDER BY created_at DESC;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        return arr;
-    }
-    StmtGuard g{stmt};
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const std::string id = colText(stmt, 0);
-        nlohmann::json bms = nlohmann::json::array();
-        sqlite3_stmt* bs = nullptr;
-        if (sqlite3_prepare_v2(
-                m_db,
-                "SELECT id, backend, worker_id, fps, p50_ms, p95_ms, p99_ms, input_width, "
-                "input_height, created_at FROM model_benchmarks WHERE model_id=? "
-                "ORDER BY created_at DESC LIMIT 10;",
-                -1, &bs, nullptr) == SQLITE_OK) {
-            StmtGuard gb{bs};
-            bindText(bs, 1, id);
-            while (sqlite3_step(bs) == SQLITE_ROW) {
-                bms.push_back({
-                    {"id", colText(bs, 0)},
-                    {"backend", colText(bs, 1)},
-                    {"workerId", colText(bs, 2)},
-                    {"fps", sqlite3_column_double(bs, 3)},
-                    {"p50Ms", sqlite3_column_double(bs, 4)},
-                    {"p95Ms", sqlite3_column_double(bs, 5)},
-                    {"p99Ms", sqlite3_column_double(bs, 6)},
-                    {"inputWidth", sqlite3_column_int(bs, 7)},
-                    {"inputHeight", sqlite3_column_int(bs, 8)},
-                    {"createdAt", sqlite3_column_int64(bs, 9)},
+
+    std::unordered_map<std::string, nlohmann::json> benchmarksByModel;
+    {
+        SqliteStmt bs;
+        if (bs.prepare(m_db,
+                       "SELECT model_id, id, backend, worker_id, fps, p50_ms, p95_ms, p99_ms, "
+                       "input_width, input_height, created_at FROM model_benchmarks "
+                       "ORDER BY model_id ASC, created_at DESC;")) {
+            while (bs.step() == SQLITE_ROW) {
+                const std::string mid = colText(bs, 0);
+                auto& bucket = benchmarksByModel[mid];
+                if (!bucket.is_array()) bucket = nlohmann::json::array();
+                if (bucket.size() >= 10) continue;
+                bucket.push_back({
+                    {"id", colText(bs, 1)},
+                    {"backend", colText(bs, 2)},
+                    {"workerId", colText(bs, 3)},
+                    {"fps", sqlite3_column_double(bs, 4)},
+                    {"p50Ms", sqlite3_column_double(bs, 5)},
+                    {"p95Ms", sqlite3_column_double(bs, 6)},
+                    {"p99Ms", sqlite3_column_double(bs, 7)},
+                    {"inputWidth", sqlite3_column_int(bs, 8)},
+                    {"inputHeight", sqlite3_column_int(bs, 9)},
+                    {"createdAt", sqlite3_column_int64(bs, 10)},
                 });
             }
         }
+    }
+
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, name, version, task, framework, file_path, sha256, size_bytes, "
+                      "input_shape_json, output_shape_json, labels_json, runtime, device, "
+                      "precision, backend_options_json, cache_key, created_at "
+                      "FROM models ORDER BY created_at DESC;")) {
+        return arr;
+    }
+    while (stmt.step() == SQLITE_ROW) {
+        const std::string id = colText(stmt, 0);
+        auto bit = benchmarksByModel.find(id);
+        nlohmann::json bms =
+            bit == benchmarksByModel.end() ? nlohmann::json::array() : bit->second;
         arr.push_back({
             {"id", id},
             {"name", colText(stmt, 1)},
@@ -1172,22 +1486,20 @@ nlohmann::json MetadataStore::listModels() {
 
 bool MetadataStore::deleteModel(const std::string& id) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    sqlite3_stmt* bs = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM model_benchmarks WHERE model_id=?;", -1, &bs,
-                           nullptr) == SQLITE_OK) {
-        StmtGuard gb{bs};
-        bindText(bs, 1, id);
-        sqlite3_step(bs);
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+    {
+        SqliteStmt delBench;
+        if (!delBench.prepare(m_db, "DELETE FROM model_benchmarks WHERE model_id=?;")) return false;
+        delBench.bindText(1, id);
+        if (!delBench.exec()) return false;
     }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM models WHERE id=?;", -1, &stmt, nullptr) !=
-        SQLITE_OK) {
-        return false;
-    }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, id);
-    sqlite3_step(stmt);
-    return sqlite3_changes(m_db) > 0;
+    SqliteStmt delModel;
+    if (!delModel.prepare(m_db, "DELETE FROM models WHERE id=?;")) return false;
+    delModel.bindText(1, id);
+    if (!delModel.exec()) return false;
+    if (sqlite3_changes(m_db) <= 0) return false;
+    return tx.commit();
 }
 
 bool MetadataStore::insertModelBenchmark(const nlohmann::json& b) {
@@ -1200,7 +1512,7 @@ bool MetadataStore::insertModelBenchmark(const nlohmann::json& b) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, b.value("id", "bm_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, b.value("modelId", ""));
     bindText(stmt, 3, b.value("backend", "cpu"));
@@ -1226,7 +1538,7 @@ nlohmann::json MetadataStore::listModelBenchmarks(const std::string& modelId) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, modelId);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         arr.push_back({
@@ -1252,38 +1564,39 @@ bool MetadataStore::insertPipeline(const nlohmann::json& p, const std::string& n
     const std::string dagStr = p.contains("dag") ? p["dag"].dump() : p.value("dagJson", "{}");
     const int64_t ts = nowMs();
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "INSERT INTO pipelines (id, name, description, current_version, dag_json, created_at, "
-            "updated_at) VALUES (?, ?, ?, 1, ?, ?, ?);",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        return false;
-    }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, id);
-    bindText(stmt, 2, p.value("name", id));
-    bindText(stmt, 3, p.value("description", ""));
-    bindText(stmt, 4, dagStr);
-    sqlite3_bind_int64(stmt, 5, ts);
-    sqlite3_bind_int64(stmt, 6, ts);
-    if (sqlite3_step(stmt) != SQLITE_DONE) return false;
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
 
-    sqlite3_stmt* sv = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "INSERT INTO pipeline_versions (id, pipeline_id, version, dag_json, note, created_at) "
-            "VALUES (?, ?, 1, ?, ?, ?);",
-            -1, &sv, nullptr) == SQLITE_OK) {
-        StmtGuard gv{sv};
-        bindText(sv, 1, "pv_" + framedag_auth::randomHex(6));
-        bindText(sv, 2, id);
-        bindText(sv, 3, dagStr);
-        bindText(sv, 4, note);
-        sqlite3_bind_int64(sv, 5, ts);
-        sqlite3_step(sv);
+    {
+        SqliteStmt ins;
+        if (!ins.prepare(m_db,
+                         "INSERT INTO pipelines (id, name, description, current_version, dag_json, "
+                         "created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?);")) {
+            return false;
+        }
+        ins.bindText(1, id);
+        ins.bindText(2, p.value("name", id));
+        ins.bindText(3, p.value("description", ""));
+        ins.bindText(4, dagStr);
+        ins.bindInt64(5, ts);
+        ins.bindInt64(6, ts);
+        if (!ins.exec()) return false;
     }
-    return true;
+    {
+        SqliteStmt ver;
+        if (!ver.prepare(m_db,
+                         "INSERT INTO pipeline_versions (id, pipeline_id, version, dag_json, note, "
+                         "created_at) VALUES (?, ?, 1, ?, ?, ?);")) {
+            return false;
+        }
+        ver.bindText(1, "pv_" + framedag_auth::randomHex(6));
+        ver.bindText(2, id);
+        ver.bindText(3, dagStr);
+        ver.bindText(4, note);
+        ver.bindInt64(5, ts);
+        if (!ver.exec()) return false;
+    }
+    return tx.commit();
 }
 
 bool MetadataStore::updatePipeline(const std::string& id,
@@ -1292,61 +1605,72 @@ bool MetadataStore::updatePipeline(const std::string& id,
                                    const std::string& dagJson,
                                    const std::string& note) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+
     int curVer = 0;
     {
-        sqlite3_stmt* s = nullptr;
-        if (sqlite3_prepare_v2(m_db, "SELECT current_version FROM pipelines WHERE id=?;", -1, &s,
-                               nullptr) != SQLITE_OK) {
-            return false;
-        }
-        StmtGuard g{s};
-        bindText(s, 1, id);
-        if (sqlite3_step(s) != SQLITE_ROW) return false;
+        SqliteStmt s;
+        if (!s.prepare(m_db, "SELECT current_version FROM pipelines WHERE id=?;")) return false;
+        s.bindText(1, id);
+        if (s.step() != SQLITE_ROW) return false;
         curVer = sqlite3_column_int(s, 0);
     }
     const int nextVer = curVer + 1;
     const int64_t ts = nowMs();
 
-    sqlite3_stmt* u = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "UPDATE pipelines SET name=?, description=?, current_version=?, dag_json=?, updated_at=? "
-            "WHERE id=?;",
-            -1, &u, nullptr) != SQLITE_OK) {
-        return false;
+    {
+        SqliteStmt upd;
+        if (!upd.prepare(m_db,
+                         "UPDATE pipelines SET name=?, description=?, current_version=?, "
+                         "dag_json=?, updated_at=? WHERE id=?;")) {
+            return false;
+        }
+        upd.bindText(1, name);
+        upd.bindText(2, description);
+        upd.bindInt(3, nextVer);
+        upd.bindText(4, dagJson);
+        upd.bindInt64(5, ts);
+        upd.bindText(6, id);
+        if (!upd.exec()) return false;
     }
-    StmtGuard gu{u};
-    bindText(u, 1, name);
-    bindText(u, 2, description);
-    sqlite3_bind_int(u, 3, nextVer);
-    bindText(u, 4, dagJson);
-    sqlite3_bind_int64(u, 5, ts);
-    bindText(u, 6, id);
-    if (sqlite3_step(u) != SQLITE_DONE) return false;
-
-    sqlite3_stmt* sv = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "INSERT INTO pipeline_versions (id, pipeline_id, version, dag_json, note, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?);",
-            -1, &sv, nullptr) == SQLITE_OK) {
-        StmtGuard gv{sv};
-        bindText(sv, 1, "pv_" + framedag_auth::randomHex(6));
-        bindText(sv, 2, id);
-        sqlite3_bind_int(sv, 3, nextVer);
-        bindText(sv, 4, dagJson);
-        bindText(sv, 5, note);
-        sqlite3_bind_int64(sv, 6, ts);
-        sqlite3_step(sv);
+    {
+        SqliteStmt ver;
+        if (!ver.prepare(m_db,
+                         "INSERT INTO pipeline_versions (id, pipeline_id, version, dag_json, note, "
+                         "created_at) VALUES (?, ?, ?, ?, ?, ?);")) {
+            return false;
+        }
+        ver.bindText(1, "pv_" + framedag_auth::randomHex(6));
+        ver.bindText(2, id);
+        ver.bindInt(3, nextVer);
+        ver.bindText(4, dagJson);
+        ver.bindText(5, note);
+        ver.bindInt64(6, ts);
+        if (!ver.exec()) return false;
     }
-    return true;
+    return tx.commit();
 }
 
 std::optional<nlohmann::json> MetadataStore::findPipeline(const std::string& id) {
-    for (auto& p : listPipelines()) {
-        if (p.value("id", "") == id) return p;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, name, description, current_version, dag_json, created_at, "
+                      "updated_at FROM pipelines WHERE id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, id);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"description", colText(stmt, 2)},
+        {"version", sqlite3_column_int(stmt, 3)},
+        {"dag", parseJsonOr(colText(stmt, 4), nlohmann::json::object())},
+        {"createdAt", sqlite3_column_int64(stmt, 5)},
+        {"updatedAt", sqlite3_column_int64(stmt, 6)},
+    };
 }
 
 nlohmann::json MetadataStore::listPipelines() {
@@ -1360,7 +1684,7 @@ nlohmann::json MetadataStore::listPipelines() {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const std::string dagStr = colText(stmt, 4);
         arr.push_back({
@@ -1378,22 +1702,22 @@ nlohmann::json MetadataStore::listPipelines() {
 
 bool MetadataStore::deletePipeline(const std::string& id) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    sqlite3_stmt* sv = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM pipeline_versions WHERE pipeline_id=?;", -1, &sv,
-                           nullptr) == SQLITE_OK) {
-        StmtGuard gv{sv};
-        bindText(sv, 1, id);
-        sqlite3_step(sv);
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+    {
+        SqliteStmt delVer;
+        if (!delVer.prepare(m_db, "DELETE FROM pipeline_versions WHERE pipeline_id=?;")) {
+            return false;
+        }
+        delVer.bindText(1, id);
+        if (!delVer.exec()) return false;
     }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM pipelines WHERE id=?;", -1, &stmt, nullptr) !=
-        SQLITE_OK) {
-        return false;
-    }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, id);
-    sqlite3_step(stmt);
-    return sqlite3_changes(m_db) > 0;
+    SqliteStmt del;
+    if (!del.prepare(m_db, "DELETE FROM pipelines WHERE id=?;")) return false;
+    del.bindText(1, id);
+    if (!del.exec()) return false;
+    if (sqlite3_changes(m_db) <= 0) return false;
+    return tx.commit();
 }
 
 bool MetadataStore::insertDeployment(const nlohmann::json& d) {
@@ -1409,7 +1733,7 @@ bool MetadataStore::insertDeployment(const nlohmann::json& d) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, d.value("id", ""));
     bindText(stmt, 2, d.value("name", ""));
     bindText(stmt, 3, d.value("pipelineId", ""));
@@ -1435,7 +1759,7 @@ bool MetadataStore::updateDeploymentStatus(const std::string& id, const std::str
                            &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, status);
     sqlite3_bind_int64(stmt, 2, nowMs());
     bindText(stmt, 3, id);
@@ -1450,7 +1774,7 @@ bool MetadataStore::updateDeploymentDag(const std::string& id, const std::string
                            &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, dagJson);
     sqlite3_bind_int64(stmt, 2, nowMs());
     bindText(stmt, 3, id);
@@ -1467,7 +1791,7 @@ bool MetadataStore::updateDeploymentPolicy(const std::string& id,
                           : "UPDATE deployments SET policy_id=?, stream_id=?, updated_at=? WHERE id=?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, policyId);
     if (streamId.empty()) {
         sqlite3_bind_int64(stmt, 2, nowMs());
@@ -1490,7 +1814,7 @@ bool MetadataStore::updateDeploymentOverride(const std::string& id,
             &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, overrideJson.dump());
     sqlite3_bind_int64(stmt, 2, nowMs());
     bindText(stmt, 3, id);
@@ -1509,7 +1833,7 @@ bool MetadataStore::updateDeploymentActivation(const std::string& id,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, state);
     bindText(stmt, 2, reason);
     sqlite3_bind_int64(stmt, 3, nowMs());
@@ -1519,10 +1843,37 @@ bool MetadataStore::updateDeploymentActivation(const std::string& id,
 }
 
 std::optional<nlohmann::json> MetadataStore::findDeployment(const std::string& id) {
-    for (auto& d : listDeployments()) {
-        if (d.value("id", "") == id) return d;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, name, pipeline_id, worker_id, status, dag_json, stream_id, "
+                      "policy_id, activation_state, activation_reason, manual_override_json, "
+                      "created_at, updated_at, inputs_json FROM deployments WHERE id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, id);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+    const std::string streamId = colText(stmt, 6);
+    nlohmann::json inputs = parseJsonOr(colText(stmt, 13), nlohmann::json::array());
+    if ((!inputs.is_array() || inputs.empty()) && !streamId.empty()) {
+        inputs = nlohmann::json::array({{{"name", "frame"}, {"streamId", streamId}}});
+    }
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"pipelineId", colText(stmt, 2)},
+        {"workerId", colText(stmt, 3)},
+        {"status", colText(stmt, 4)},
+        {"dag", parseJsonOr(colText(stmt, 5), nlohmann::json::object())},
+        {"streamId", streamId},
+        {"inputs", std::move(inputs)},
+        {"policyId", colText(stmt, 7)},
+        {"activationState", colText(stmt, 8)},
+        {"activationReason", colText(stmt, 9)},
+        {"manualOverride", parseJsonOr(colText(stmt, 10), nlohmann::json::object())},
+        {"createdAt", sqlite3_column_int64(stmt, 11)},
+        {"updatedAt", sqlite3_column_int64(stmt, 12)},
+    };
 }
 
 nlohmann::json MetadataStore::listDeployments() {
@@ -1537,7 +1888,7 @@ nlohmann::json MetadataStore::listDeployments() {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const std::string streamId = colText(stmt, 6);
         nlohmann::json inputs = parseJsonOr(colText(stmt, 13), nlohmann::json::array());
@@ -1571,7 +1922,7 @@ bool MetadataStore::deleteDeployment(const std::string& id) {
         SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -1759,8 +2110,12 @@ nlohmann::json subscriptionRowJson(sqlite3_stmt* stmt, bool includeSecret,
     };
     if (includeSecret && !secretCipher.empty()) {
         std::string plain;
-        if (vault.decrypt(secretCipher, plain)) j["secret"] = plain;
-        else j["secret"] = "";
+        if (vault.decrypt(secretCipher, plain)) {
+            j["secret"] = plain;
+        } else {
+            spdlog::warn("Failed to decrypt webhook secret for subscription {}", colText(stmt, 0));
+            j["secret"] = "";
+        }
     }
     return j;
 }
@@ -1783,7 +2138,7 @@ bool MetadataStore::insertEvent(const nlohmann::json& ev) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     const std::string kind = ev.value("kind", "custom");
     std::string eventType = ev.value("eventType", ev.value("event_type", ""));
     std::string category = ev.value("category", "");
@@ -1844,7 +2199,7 @@ std::optional<nlohmann::json> MetadataStore::findEvent(const std::string& id) {
     if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     return eventRowJson(stmt, true);
@@ -1871,7 +2226,7 @@ nlohmann::json MetadataStore::listEvents(const EventQuery& q, int* totalOut) {
         sqlite3_stmt* cnt = nullptr;
         const std::string countSql = "SELECT COUNT(*) FROM events" + where + ";";
         if (sqlite3_prepare_v2(m_db, countSql.c_str(), -1, &cnt, nullptr) == SQLITE_OK) {
-            StmtGuard gc{cnt};
+            SqliteStmt gc{cnt};
             bindEventParams(cnt, binds);
             *totalOut = sqlite3_step(cnt) == SQLITE_ROW ? sqlite3_column_int(cnt, 0) : 0;
         } else {
@@ -1887,7 +2242,7 @@ nlohmann::json MetadataStore::listEvents(const EventQuery& q, int* totalOut) {
                       " LIMIT ? OFFSET ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindEventParams(stmt, binds);
     sqlite3_bind_int(stmt, static_cast<int>(binds.size()) + 1, limit);
     sqlite3_bind_int(stmt, static_cast<int>(binds.size()) + 2, offset);
@@ -1923,7 +2278,7 @@ nlohmann::json MetadataStore::queryEventStats(const EventQuery& q, int64_t bucke
             "SELECT COUNT(*), COALESCE(AVG(confidence), 0), COALESCE(MIN(confidence), 0), "
             "COALESCE(MAX(confidence), 0) FROM events" + where + ";";
         if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
-            StmtGuard g{stmt};
+            SqliteStmt g{stmt};
             bindEventParams(stmt, binds);
             if (sqlite3_step(stmt) == SQLITE_ROW) {
                 out["total"] = sqlite3_column_int64(stmt, 0);
@@ -1944,7 +2299,7 @@ nlohmann::json MetadataStore::queryEventStats(const EventQuery& q, int64_t bucke
                                 " GROUP BY " + groupBySql + " ORDER BY cnt DESC LIMIT 50;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
-        StmtGuard g{stmt};
+        SqliteStmt g{stmt};
         bindEventParams(stmt, binds);
         (void)cols;
         while (sqlite3_step(stmt) == SQLITE_ROW) arr.push_back(rowFn(stmt));
@@ -2014,7 +2369,7 @@ nlohmann::json MetadataStore::queryEventStats(const EventQuery& q, int64_t bucke
             " GROUP BY bucket_ms ORDER BY bucket_ms ASC LIMIT 1000;";
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
-            StmtGuard g{stmt};
+            SqliteStmt g{stmt};
             sqlite3_bind_int64(stmt, 1, bucket);
             sqlite3_bind_int64(stmt, 2, bucket);
             bindEventParams(stmt, binds, 3);
@@ -2035,7 +2390,7 @@ bool MetadataStore::deleteEvent(const std::string& id) {
         SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -2050,7 +2405,7 @@ bool MetadataStore::updateEventFeedback(const std::string& id,
                           ? "UPDATE events SET feedback=?, is_hard_example=1 WHERE id=?;"
                           : "UPDATE events SET feedback=? WHERE id=?;";
     if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, feedback);
     bindText(stmt, 2, id);
     sqlite3_step(stmt);
@@ -2061,6 +2416,16 @@ bool MetadataStore::updateEventFeedback(const std::string& id,
 
 bool MetadataStore::insertEventSubscription(const nlohmann::json& sub) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string secret = sub.value("secret", "");
+    std::string secretCipher;
+    if (!secret.empty()) {
+        auto encrypted = m_vault.encrypt(secret);
+        if (!encrypted) {
+            spdlog::error("Failed to encrypt webhook subscription secret; aborting insert");
+            return false;
+        }
+        secretCipher = std::move(*encrypted);
+    }
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
             m_db,
@@ -2071,13 +2436,12 @@ bool MetadataStore::insertEventSubscription(const nlohmann::json& sub) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     const int64_t ts = nowMs();
-    const std::string secret = sub.value("secret", "");
     bindText(stmt, 1, sub.value("id", "sub_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, sub.value("name", "webhook"));
     bindText(stmt, 3, sub.value("url", ""));
-    bindText(stmt, 4, secret.empty() ? "" : m_vault.encrypt(secret));
+    bindText(stmt, 4, secretCipher);
     sqlite3_bind_int(stmt, 5, sub.value("enabled", true) ? 1 : 0);
     bindText(stmt, 6, sub.contains("eventTypes") ? sub["eventTypes"].dump()
                                                  : sub.value("eventTypesJson", "[]"));
@@ -2106,7 +2470,7 @@ std::optional<nlohmann::json> MetadataStore::findEventSubscription(const std::st
             -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     return subscriptionRowJson(stmt, includeSecret, m_vault);
@@ -2124,7 +2488,7 @@ nlohmann::json MetadataStore::listEventSubscriptions(bool includeSecret) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         arr.push_back(subscriptionRowJson(stmt, includeSecret, m_vault));
     }
@@ -2146,7 +2510,16 @@ bool MetadataStore::updateEventSubscription(const std::string& id, const nlohman
     if (patch.contains("url") && patch["url"].is_string()) addText("url", patch["url"].get<std::string>());
     if (patch.contains("secret") && patch["secret"].is_string()) {
         const std::string sec = patch["secret"].get<std::string>();
-        addText("secret_cipher", sec.empty() ? "" : m_vault.encrypt(sec));
+        if (sec.empty()) {
+            addText("secret_cipher", "");
+        } else {
+            auto encrypted = m_vault.encrypt(sec);
+            if (!encrypted) {
+                spdlog::error("Failed to encrypt webhook secret update; aborting");
+                return false;
+            }
+            addText("secret_cipher", *encrypted);
+        }
     }
     if (patch.contains("enabled")) {
         sql += ", enabled=?";
@@ -2177,7 +2550,7 @@ bool MetadataStore::updateEventSubscription(const std::string& id, const nlohman
     binds.push_back(textBind(id));
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindEventParams(stmt, binds);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -2190,7 +2563,7 @@ bool MetadataStore::deleteEventSubscription(const std::string& id) {
                            nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -2207,7 +2580,7 @@ bool MetadataStore::insertEventDelivery(const nlohmann::json& d) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, d.value("id", "dl_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, d.value("eventId", ""));
     bindText(stmt, 3, d.value("endpointId", ""));
@@ -2238,7 +2611,7 @@ bool MetadataStore::updateEventDelivery(const std::string& id,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, status);
     sqlite3_bind_int(stmt, 2, attempts);
     sqlite3_bind_int(stmt, 3, httpStatus);
@@ -2263,7 +2636,7 @@ nlohmann::json MetadataStore::listEventDeliveries(const std::string& eventId,
     sql += " ORDER BY created_at_ms DESC LIMIT ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     int idx = 1;
     if (!eventId.empty()) bindText(stmt, idx++, eventId);
     if (!endpointId.empty()) bindText(stmt, idx++, endpointId);
@@ -2297,7 +2670,7 @@ bool MetadataStore::insertHardExample(const nlohmann::json& ex) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, ex.value("id", "hx_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, ex.value("eventId", ""));
     bindText(stmt, 3, ex.value("pipelineId", ""));
@@ -2326,7 +2699,7 @@ std::optional<nlohmann::json> MetadataStore::findHardExample(const std::string& 
             -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     if (sqlite3_step(stmt) != SQLITE_ROW) return std::nullopt;
     return nlohmann::json{
@@ -2356,7 +2729,7 @@ nlohmann::json MetadataStore::listHardExamples(const std::string& status, int li
     sql += " ORDER BY created_at_ms DESC LIMIT ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return arr;
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     int idx = 1;
     if (!status.empty()) bindText(stmt, idx++, status);
     sqlite3_bind_int(stmt, idx, limit);
@@ -2385,7 +2758,7 @@ bool MetadataStore::updateHardExampleStatus(const std::string& id, const std::st
                            nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, status);
     bindText(stmt, 2, id);
     sqlite3_step(stmt);
@@ -2398,7 +2771,7 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
         sqlite3_stmt* cnt = nullptr;
         if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM streams;", -1, &cnt, nullptr) ==
             SQLITE_OK) {
-            StmtGuard g{cnt};
+            SqliteStmt g{cnt};
             if (sqlite3_step(cnt) == SQLITE_ROW && sqlite3_column_int(cnt, 0) == 0) {
                 auto seedStream = [&](const std::string& id, const std::string& name,
                                       const std::string& desc, const std::string& lifecycle,
@@ -2415,7 +2788,7 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
                             "'{\"width\":640,\"height\":360,\"target_fps\":15}', '{}', ?, '', "
                             "'idle', 15, 640, 360, 'raw_synth', ?, ?);",
                             -1, &s, nullptr) == SQLITE_OK) {
-                        StmtGuard gs{s};
+                        SqliteStmt gs{s};
                         bindText(s, 1, id);
                         bindText(s, 2, name);
                         bindText(s, 3, desc);
@@ -2440,7 +2813,7 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
         sqlite3_stmt* cnt = nullptr;
         if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM activation_policies;", -1, &cnt,
                                nullptr) == SQLITE_OK) {
-            StmtGuard g{cnt};
+            SqliteStmt g{cnt};
             if (sqlite3_step(cnt) == SQLITE_ROW && sqlite3_column_int(cnt, 0) == 0) {
                 auto seedPol = [&](const std::string& id, const std::string& name,
                                    const std::string& desc, const std::string& actionMode,
@@ -2453,7 +2826,7 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
                             "action_mode, active_fps, standby_fps, logic, rules_json, created_at, "
                             "updated_at) VALUES (?, ?, ?, 'Asia/Shanghai', ?, ?, ?, ?, ?, ?, ?);",
                             -1, &s, nullptr) == SQLITE_OK) {
-                        StmtGuard gs{s};
+                        SqliteStmt gs{s};
                         bindText(s, 1, id);
                         bindText(s, 2, name);
                         bindText(s, 3, desc);
@@ -2501,6 +2874,8 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
 
 bool MetadataStore::insertStream(const nlohmann::json& s) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const auto authCipher = encryptJsonAuth(s.value("auth", nlohmann::json::object()));
+    if (!authCipher) return false;
     const int64_t ts = nowMs();
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
@@ -2513,13 +2888,13 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, s.value("id", ""));
     bindText(stmt, 2, s.value("name", s.value("id", "")));
     bindText(stmt, 3, s.value("description", ""));
     bindText(stmt, 4, s.value("protocol", "rtsp"));
     bindText(stmt, 5, s.value("uri", ""));
-    bindText(stmt, 6, encryptJsonAuth(s.value("auth", nlohmann::json::object())));
+    bindText(stmt, 6, *authCipher);
     bindText(stmt, 7, s.value("ingestMode", s.value("protocol", "") == "whep" ? "webrtc" : "pull"));
     bindText(stmt, 8, s.value("lifecycleMode", "on_demand"));
     sqlite3_bind_int(stmt, 9, s.value("idleTimeoutSec", 30));
@@ -2539,50 +2914,92 @@ bool MetadataStore::insertStream(const nlohmann::json& s) {
 }
 
 bool MetadataStore::updateStream(const std::string& id, const nlohmann::json& patch) {
-    auto existing = findStream(id, true);
-    if (!existing) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto authObj = existing->value("auth", nlohmann::json::object());
-    if (patch.contains("auth") && patch["auth"].is_object()) {
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+
+    SqliteStmt sel;
+    if (!sel.prepare(m_db,
+                     "SELECT name, description, protocol, uri, auth_json, ingest_mode, "
+                     "lifecycle_mode, idle_timeout_sec, pre_roll_sec, reconnect_json, extra_json, "
+                     "tags_json, worker_id, device_id, channel_id, stream_profile, "
+                     "inherit_device_auth FROM streams WHERE id=?;")) {
+        return false;
+    }
+    sel.bindText(1, id);
+    if (sel.step() != SQLITE_ROW) return false;
+
+    nlohmann::json existing = {
+        {"name", colText(sel, 0)},
+        {"description", colText(sel, 1)},
+        {"protocol", colText(sel, 2)},
+        {"uri", colText(sel, 3)},
+        {"ingestMode", colText(sel, 5)},
+        {"lifecycleMode", colText(sel, 6)},
+        {"idleTimeoutSec", sqlite3_column_int(sel, 7)},
+        {"preRollSec", sqlite3_column_int(sel, 8)},
+        {"reconnect", parseJsonOr(colText(sel, 9), nlohmann::json::object())},
+        {"extra", parseJsonOr(colText(sel, 10), nlohmann::json::object())},
+        {"tags", parseJsonOr(colText(sel, 11), nlohmann::json::array())},
+        {"workerId", colText(sel, 12)},
+        {"deviceId", colText(sel, 13)},
+        {"channelId", colText(sel, 14)},
+        {"streamProfile", colText(sel, 15)},
+        {"inheritDeviceAuth", sqlite3_column_int(sel, 16) != 0},
+    };
+    auto authObj = decryptJsonAuth(colText(sel, 4), "stream " + id);
+    if (!authObj.is_object()) authObj = nlohmann::json::object();
+    if (patch.is_object() && patch.contains("auth") && patch["auth"].is_object()) {
         for (const auto& [k, v] : patch["auth"].items()) {
             if (!v.is_null() && !(v.is_string() && v.get<std::string>().empty())) {
                 authObj[k] = v;
             }
         }
     }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "UPDATE streams SET name=?, description=?, protocol=?, uri=?, auth_json=?, "
-            "ingest_mode=?, lifecycle_mode=?, idle_timeout_sec=?, pre_roll_sec=?, "
-            "reconnect_json=?, extra_json=?, tags_json=?, worker_id=?, device_id=?, channel_id=?, "
-            "stream_profile=?, inherit_device_auth=?, updated_at=? WHERE id=?;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
+    const auto authCipher = encryptJsonAuth(authObj);
+    if (!authCipher) return false;
+
+    SqliteStmt upd;
+    if (!upd.prepare(m_db,
+                     "UPDATE streams SET name=?, description=?, protocol=?, uri=?, auth_json=?, "
+                     "ingest_mode=?, lifecycle_mode=?, idle_timeout_sec=?, pre_roll_sec=?, "
+                     "reconnect_json=?, extra_json=?, tags_json=?, worker_id=?, device_id=?, "
+                     "channel_id=?, stream_profile=?, inherit_device_auth=?, updated_at=? "
+                     "WHERE id=?;")) {
         return false;
     }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, patch.value("name", existing->value("name", "")));
-    bindText(stmt, 2, patch.value("description", existing->value("description", "")));
-    bindText(stmt, 3, patch.value("protocol", existing->value("protocol", "rtsp")));
-    bindText(stmt, 4, patch.value("uri", existing->value("uri", "")));
-    bindText(stmt, 5, encryptJsonAuth(authObj));
-    bindText(stmt, 6, patch.value("ingestMode", existing->value("ingestMode", "pull")));
-    bindText(stmt, 7, patch.value("lifecycleMode", existing->value("lifecycleMode", "on_demand")));
-    sqlite3_bind_int(stmt, 8, patch.value("idleTimeoutSec", existing->value("idleTimeoutSec", 30)));
-    sqlite3_bind_int(stmt, 9, patch.value("preRollSec", existing->value("preRollSec", 0)));
-    bindText(stmt, 10, patch.value("reconnect", existing->value("reconnect", nlohmann::json::object())).dump());
-    bindText(stmt, 11, patch.value("extra", existing->value("extra", nlohmann::json::object())).dump());
-    bindText(stmt, 12, patch.value("tags", existing->value("tags", nlohmann::json::array())).dump());
-    bindText(stmt, 13, patch.value("workerId", existing->value("workerId", "")));
-    bindText(stmt, 14, patch.value("deviceId", existing->value("deviceId", "")));
-    bindText(stmt, 15, patch.value("channelId", existing->value("channelId", "")));
-    bindText(stmt, 16, patch.value("streamProfile", existing->value("streamProfile", "custom")));
-    sqlite3_bind_int(stmt, 17,
-                     patch.value("inheritDeviceAuth", existing->value("inheritDeviceAuth", false)) ? 1 : 0);
-    sqlite3_bind_int64(stmt, 18, nowMs());
-    bindText(stmt, 19, id);
-    sqlite3_step(stmt);
-    return sqlite3_changes(m_db) > 0;
+    upd.bindText(1, jsonStr(patch, "name", jsonStr(existing, "name")));
+    upd.bindText(2, jsonStr(patch, "description", jsonStr(existing, "description")));
+    upd.bindText(3, jsonStr(patch, "protocol", jsonStr(existing, "protocol", "rtsp")));
+    upd.bindText(4, jsonStr(patch, "uri", jsonStr(existing, "uri")));
+    upd.bindText(5, *authCipher);
+    upd.bindText(6, jsonStr(patch, "ingestMode", jsonStr(existing, "ingestMode", "pull")));
+    upd.bindText(7, jsonStr(patch, "lifecycleMode", jsonStr(existing, "lifecycleMode", "on_demand")));
+    upd.bindInt(8, jsonInt(patch, "idleTimeoutSec", jsonInt(existing, "idleTimeoutSec", 30)));
+    upd.bindInt(9, jsonInt(patch, "preRollSec", jsonInt(existing, "preRollSec", 0)));
+    upd.bindText(10, jsonValueOr(patch, "reconnect", jsonValueOr(existing, "reconnect",
+                                                                 nlohmann::json::object()))
+                          .dump());
+    upd.bindText(11, jsonValueOr(patch, "extra", jsonValueOr(existing, "extra",
+                                                             nlohmann::json::object()))
+                          .dump());
+    upd.bindText(12, jsonValueOr(patch, "tags", jsonValueOr(existing, "tags",
+                                                            nlohmann::json::array()))
+                          .dump());
+    upd.bindText(13, jsonStr(patch, "workerId", jsonStr(existing, "workerId")));
+    upd.bindText(14, jsonStr(patch, "deviceId", jsonStr(existing, "deviceId")));
+    upd.bindText(15, jsonStr(patch, "channelId", jsonStr(existing, "channelId")));
+    upd.bindText(16, jsonStr(patch, "streamProfile", jsonStr(existing, "streamProfile", "custom")));
+    upd.bindInt(17, jsonBool(patch, "inheritDeviceAuth",
+                             jsonBool(existing, "inheritDeviceAuth", false))
+                        ? 1
+                        : 0);
+    upd.bindInt64(18, nowMs());
+    upd.bindText(19, id);
+    if (!upd.exec()) return false;
+    const bool changed = sqlite3_changes(m_db) > 0;
+    if (!changed) return false;
+    return tx.commit();
 }
 
 bool MetadataStore::updateStreamStatus(const std::string& id,
@@ -2608,7 +3025,7 @@ bool MetadataStore::updateStreamStatus(const std::string& id,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, status);
     sqlite3_bind_double(stmt, 2, fps);
     sqlite3_bind_double(stmt, 3, fps);
@@ -2640,7 +3057,7 @@ bool MetadataStore::updateStreamProbeInfo(const std::string& id, const nlohmann:
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, probeInfo.dump());
     bindText(stmt, 2, probeInfo.value("codec", ""));
     sqlite3_bind_int(stmt, 3, probeInfo.value("width", 0));
@@ -2654,60 +3071,90 @@ bool MetadataStore::updateStreamProbeInfo(const std::string& id, const nlohmann:
 }
 
 std::optional<nlohmann::json> MetadataStore::findStream(const std::string& id, bool includeSecrets) {
-    for (auto& s : listStreams(includeSecrets)) {
-        if (s.value("id", "") == id) return s;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT s.id, s.name, s.description, s.protocol, s.uri, s.auth_json, "
+                      "s.ingest_mode, s.lifecycle_mode, s.idle_timeout_sec, s.pre_roll_sec, "
+                      "s.reconnect_json, s.extra_json, s.probe_info_json, s.tags_json, s.worker_id, "
+                      "s.status, s.fps, s.bitrate_kbps, s.width, s.height, s.codec, s.last_error, "
+                      "s.last_frame_ms, s.created_at, s.updated_at, s.device_id, s.channel_id, "
+                      "s.stream_profile, s.inherit_device_auth, COALESCE(d.name, ''), "
+                      "COALESCE(c.ptz_supported, 0) FROM streams s "
+                      "LEFT JOIN devices d ON d.id = s.device_id "
+                      "LEFT JOIN device_channels c ON c.id = s.channel_id WHERE s.id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, id);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+
+    const std::string rawUri = colText(stmt, 4);
+    const auto authObj = decryptJsonAuth(colText(stmt, 5), "stream " + id);
+    const auto boundCounts = computeStreamBoundCounts(m_db);
+    const int boundCount = boundCounts.contains(id) ? boundCounts.at(id) : 0;
+    const bool inheritAuth = sqlite3_column_int(stmt, 28) != 0;
+    nlohmann::json doc = {
+        {"id", id},
+        {"name", colText(stmt, 1)},
+        {"description", colText(stmt, 2)},
+        {"protocol", colText(stmt, 3)},
+        {"uri", includeSecrets ? rawUri : PolicyEngine::maskUriCredentials(rawUri)},
+        {"hasAuth", (authObj.is_object() && !authObj.empty()) || inheritAuth},
+        {"ingestMode", colText(stmt, 6)},
+        {"lifecycleMode", colText(stmt, 7)},
+        {"idleTimeoutSec", sqlite3_column_int(stmt, 8)},
+        {"preRollSec", sqlite3_column_int(stmt, 9)},
+        {"reconnect", parseJsonOr(colText(stmt, 10), nlohmann::json::object())},
+        {"extra", parseJsonOr(colText(stmt, 11), nlohmann::json::object())},
+        {"probeInfo", parseJsonOr(colText(stmt, 12), nlohmann::json::object())},
+        {"tags", parseJsonOr(colText(stmt, 13), nlohmann::json::array())},
+        {"workerId", colText(stmt, 14)},
+        {"status", colText(stmt, 15)},
+        {"fps", sqlite3_column_double(stmt, 16)},
+        {"bitrateKbps", sqlite3_column_int64(stmt, 17)},
+        {"width", sqlite3_column_int(stmt, 18)},
+        {"height", sqlite3_column_int(stmt, 19)},
+        {"codec", colText(stmt, 20)},
+        {"lastError", colText(stmt, 21)},
+        {"lastFrameMs", sqlite3_column_int64(stmt, 22)},
+        {"boundDeployments", boundCount},
+        {"createdAt", sqlite3_column_int64(stmt, 23)},
+        {"updatedAt", sqlite3_column_int64(stmt, 24)},
+        {"deviceId", colText(stmt, 25)},
+        {"channelId", colText(stmt, 26)},
+        {"streamProfile", colText(stmt, 27)},
+        {"inheritDeviceAuth", inheritAuth},
+        {"deviceName", colText(stmt, 29)},
+        {"ptzSupported", sqlite3_column_int(stmt, 30) != 0},
+    };
+    if (includeSecrets) doc["auth"] = authObj;
+    return doc;
 }
 
 nlohmann::json MetadataStore::listStreams(bool includeSecrets) {
     std::lock_guard<std::mutex> lock(m_mutex);
     nlohmann::json arr = nlohmann::json::array();
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "SELECT s.id, s.name, s.description, s.protocol, s.uri, s.auth_json, s.ingest_mode, "
-            "s.lifecycle_mode, s.idle_timeout_sec, s.pre_roll_sec, s.reconnect_json, s.extra_json, "
-            "s.probe_info_json, s.tags_json, s.worker_id, s.status, s.fps, s.bitrate_kbps, "
-            "s.width, s.height, s.codec, s.last_error, s.last_frame_ms, s.created_at, s.updated_at, "
-            "s.device_id, s.channel_id, s.stream_profile, s.inherit_device_auth, "
-            "COALESCE(d.name, ''), COALESCE(c.ptz_supported, 0) "
-            "FROM streams s "
-            "LEFT JOIN devices d ON d.id = s.device_id "
-            "LEFT JOIN device_channels c ON c.id = s.channel_id "
-            "ORDER BY s.updated_at DESC;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT s.id, s.name, s.description, s.protocol, s.uri, s.auth_json, "
+                      "s.ingest_mode, s.lifecycle_mode, s.idle_timeout_sec, s.pre_roll_sec, "
+                      "s.reconnect_json, s.extra_json, s.probe_info_json, s.tags_json, s.worker_id, "
+                      "s.status, s.fps, s.bitrate_kbps, s.width, s.height, s.codec, s.last_error, "
+                      "s.last_frame_ms, s.created_at, s.updated_at, s.device_id, s.channel_id, "
+                      "s.stream_profile, s.inherit_device_auth, COALESCE(d.name, ''), "
+                      "COALESCE(c.ptz_supported, 0) FROM streams s "
+                      "LEFT JOIN devices d ON d.id = s.device_id "
+                      "LEFT JOIN device_channels c ON c.id = s.channel_id "
+                      "ORDER BY s.updated_at DESC;")) {
         return arr;
     }
-    StmtGuard g{stmt};
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const auto boundCounts = computeStreamBoundCounts(m_db);
+    while (stmt.step() == SQLITE_ROW) {
         const std::string id = colText(stmt, 0);
         const std::string rawUri = colText(stmt, 4);
-        const auto authObj = decryptJsonAuth(colText(stmt, 5));
-
+        const auto authObj = decryptJsonAuth(colText(stmt, 5), "stream " + id);
         int boundCount = 0;
-        sqlite3_stmt* cs = nullptr;
-        if (sqlite3_prepare_v2(m_db, "SELECT stream_id, inputs_json FROM deployments;", -1,
-                               &cs, nullptr) == SQLITE_OK) {
-            StmtGuard gc{cs};
-            while (sqlite3_step(cs) == SQLITE_ROW) {
-                if (colText(cs, 0) == id) {
-                    ++boundCount;
-                    continue;
-                }
-                auto inputs = parseJsonOr(colText(cs, 1), nlohmann::json::array());
-                if (!inputs.is_array()) continue;
-                for (const auto& inp : inputs) {
-                    if (!inp.is_object()) continue;
-                    const std::string sid = inp.value(
-                        "streamId", inp.value("stream_id", inp.value("stream", "")));
-                    if (sid == id) {
-                        ++boundCount;
-                        break;
-                    }
-                }
-            }
-        }
+        if (auto it = boundCounts.find(id); it != boundCounts.end()) boundCount = it->second;
 
         const bool inheritAuth = sqlite3_column_int(stmt, 28) != 0;
         nlohmann::json doc = {
@@ -2757,7 +3204,7 @@ bool MetadataStore::deleteStream(const std::string& id) {
         SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -2775,7 +3222,7 @@ bool MetadataStore::insertPolicy(const nlohmann::json& p) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, p.value("id", ""));
     bindText(stmt, 2, p.value("name", p.value("id", "")));
     bindText(stmt, 3, p.value("description", ""));
@@ -2791,37 +3238,76 @@ bool MetadataStore::insertPolicy(const nlohmann::json& p) {
 }
 
 bool MetadataStore::updatePolicy(const std::string& id, const nlohmann::json& patch) {
-    auto existing = findPolicy(id);
-    if (!existing) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "UPDATE activation_policies SET name=?, description=?, timezone=?, action_mode=?, "
-            "active_fps=?, standby_fps=?, logic=?, rules_json=?, updated_at=? WHERE id=?;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+
+    SqliteStmt sel;
+    if (!sel.prepare(m_db,
+                     "SELECT name, description, timezone, action_mode, active_fps, standby_fps, "
+                     "logic, rules_json FROM activation_policies WHERE id=?;")) {
         return false;
     }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, patch.value("name", existing->value("name", "")));
-    bindText(stmt, 2, patch.value("description", existing->value("description", "")));
-    bindText(stmt, 3, patch.value("timezone", existing->value("timezone", "Asia/Shanghai")));
-    bindText(stmt, 4, patch.value("action_mode", patch.value("actionMode", existing->value("action_mode", "compute_gate"))));
-    sqlite3_bind_int(stmt, 5, patch.value("active_fps", patch.value("activeFps", existing->value("active_fps", 15))));
-    sqlite3_bind_int(stmt, 6, patch.value("standby_fps", patch.value("standbyFps", existing->value("standby_fps", 0))));
-    bindText(stmt, 7, patch.value("logic", existing->value("logic", "ANY")));
-    bindText(stmt, 8, patch.value("rules", existing->value("rules", nlohmann::json::array())).dump());
-    sqlite3_bind_int64(stmt, 9, nowMs());
-    bindText(stmt, 10, id);
-    sqlite3_step(stmt);
-    return sqlite3_changes(m_db) > 0;
+    sel.bindText(1, id);
+    if (sel.step() != SQLITE_ROW) return false;
+
+    const std::string name = jsonStr(patch, "name", colText(sel, 0));
+    const std::string description = jsonStr(patch, "description", colText(sel, 1));
+    const std::string timezone = jsonStr(patch, "timezone", colText(sel, 2));
+    const std::string actionMode = jsonStrEither(
+        patch, "action_mode", "actionMode", colText(sel, 3).empty() ? "compute_gate" : colText(sel, 3));
+    const int activeFps = jsonIntEither(patch, "active_fps", "activeFps", sqlite3_column_int(sel, 4));
+    const int standbyFps = jsonIntEither(patch, "standby_fps", "standbyFps", sqlite3_column_int(sel, 5));
+    const std::string logic = jsonStr(patch, "logic", colText(sel, 6));
+    const nlohmann::json rules =
+        jsonValueOr(patch, "rules", parseJsonOr(colText(sel, 7), nlohmann::json::array()));
+
+    SqliteStmt upd;
+    if (!upd.prepare(m_db,
+                     "UPDATE activation_policies SET name=?, description=?, timezone=?, "
+                     "action_mode=?, active_fps=?, standby_fps=?, logic=?, rules_json=?, "
+                     "updated_at=? WHERE id=?;")) {
+        return false;
+    }
+    upd.bindText(1, name);
+    upd.bindText(2, description);
+    upd.bindText(3, timezone);
+    upd.bindText(4, actionMode);
+    upd.bindInt(5, activeFps);
+    upd.bindInt(6, standbyFps);
+    upd.bindText(7, logic);
+    upd.bindText(8, rules.dump());
+    upd.bindInt64(9, nowMs());
+    upd.bindText(10, id);
+    if (!upd.exec()) return false;
+    if (sqlite3_changes(m_db) <= 0) return false;
+    return tx.commit();
 }
 
 std::optional<nlohmann::json> MetadataStore::findPolicy(const std::string& id) {
-    for (auto& p : listPolicies()) {
-        if (p.value("id", "") == id) return p;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, name, description, timezone, action_mode, active_fps, "
+                      "standby_fps, logic, rules_json, created_at, updated_at "
+                      "FROM activation_policies WHERE id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, id);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"description", colText(stmt, 2)},
+        {"timezone", colText(stmt, 3)},
+        {"action_mode", colText(stmt, 4)},
+        {"active_fps", sqlite3_column_int(stmt, 5)},
+        {"standby_fps", sqlite3_column_int(stmt, 6)},
+        {"logic", colText(stmt, 7)},
+        {"rules", parseJsonOr(colText(stmt, 8), nlohmann::json::array())},
+        {"createdAt", sqlite3_column_int64(stmt, 9)},
+        {"updatedAt", sqlite3_column_int64(stmt, 10)},
+    };
 }
 
 nlohmann::json MetadataStore::listPolicies() {
@@ -2835,7 +3321,7 @@ nlohmann::json MetadataStore::listPolicies() {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         arr.push_back({
             {"id", colText(stmt, 0)},
@@ -2861,7 +3347,7 @@ bool MetadataStore::deletePolicy(const std::string& id) {
                            nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, id);
     sqlite3_step(stmt);
     return sqlite3_changes(m_db) > 0;
@@ -2878,7 +3364,7 @@ bool MetadataStore::insertTriggerLog(const nlohmann::json& t) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, t.value("id", "trg_" + framedag_auth::randomHex(6)));
     bindText(stmt, 2, t.value("eventType", ""));
     bindText(stmt, 3, t.value("source", ""));
@@ -2902,7 +3388,7 @@ nlohmann::json MetadataStore::listTriggerLogs(int limit) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     sqlite3_bind_int(stmt, 1, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         arr.push_back({
@@ -2924,7 +3410,7 @@ nlohmann::json MetadataStore::getStats() {
     auto count = [&](const char* sql) -> int64_t {
         sqlite3_stmt* s = nullptr;
         if (sqlite3_prepare_v2(m_db, sql, -1, &s, nullptr) != SQLITE_OK) return 0;
-        StmtGuard g{s};
+        SqliteStmt g{s};
         return sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : 0;
     };
     return {
@@ -2947,15 +3433,29 @@ nlohmann::json MetadataStore::getStats() {
     };
 }
 
-std::string MetadataStore::encryptJsonAuth(const nlohmann::json& authObj) const {
-    if (!authObj.is_object() || authObj.empty()) return "{}";
-    return m_vault.encrypt(authObj.dump());
+std::optional<std::string> MetadataStore::encryptJsonAuth(const nlohmann::json& authObj) const {
+    if (!authObj.is_object() || authObj.empty()) return std::string("{}");
+    const std::string plain = authObj.dump();
+    auto encrypted = m_vault.encrypt(plain);
+    if (!encrypted) {
+        spdlog::error("CredentialVault encrypt failed; refusing to persist plaintext auth");
+        return std::nullopt;
+    }
+    return encrypted;
 }
 
-nlohmann::json MetadataStore::decryptJsonAuth(const std::string& stored) const {
+nlohmann::json MetadataStore::decryptJsonAuth(const std::string& stored,
+                                              std::string_view context) const {
     if (stored.empty()) return nlohmann::json::object();
     std::string plain;
-    if (!m_vault.decrypt(stored, plain)) return nlohmann::json::object();
+    if (!m_vault.decrypt(stored, plain)) {
+        if (context.empty()) {
+            spdlog::warn("Failed to decrypt stored credentials");
+        } else {
+            spdlog::warn("Failed to decrypt stored credentials for {}", context);
+        }
+        return nlohmann::json::object();
+    }
     return parseJsonOr(plain, nlohmann::json::object());
 }
 
@@ -2964,7 +3464,7 @@ void MetadataStore::seedDemoDevicesIfEmpty() {
     if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM devices;", -1, &cnt, nullptr) != SQLITE_OK) {
         return;
     }
-    StmtGuard g{cnt};
+    SqliteStmt g{cnt};
     if (sqlite3_step(cnt) != SQLITE_ROW || sqlite3_column_int(cnt, 0) > 0) {
         return;
     }
@@ -2983,7 +3483,7 @@ void MetadataStore::seedDemoDevicesIfEmpty() {
                 "last_seen_ms, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, '', '', 'online', 1, ?, '', ?, ?, ?);",
                 -1, &s, nullptr) == SQLITE_OK) {
-            StmtGuard gs{s};
+            SqliteStmt gs{s};
             bindText(s, 1, id);
             bindText(s, 2, name);
             bindText(s, 3, proto);
@@ -3023,7 +3523,7 @@ void MetadataStore::seedDemoDevicesIfEmpty() {
                 "status, ptz_supported, profiles_json, extra_json) "
                 "VALUES (?, ?, ?, ?, ?, 'online', ?, ?, '{}');",
                 -1, &s, nullptr) == SQLITE_OK) {
-            StmtGuard gs{s};
+            SqliteStmt gs{s};
             bindText(s, 1, id);
             bindText(s, 2, devId);
             sqlite3_bind_int(s, 3, chNo);
@@ -3064,6 +3564,8 @@ void MetadataStore::seedDemoDevicesIfEmpty() {
 
 bool MetadataStore::insertDevice(const nlohmann::json& d) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const auto authCipher = encryptJsonAuth(d.value("auth", nlohmann::json::object()));
+    if (!authCipher) return false;
     const int64_t ts = nowMs();
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(
@@ -3076,7 +3578,7 @@ bool MetadataStore::insertDevice(const nlohmann::json& d) {
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, d.value("id", ""));
     bindText(stmt, 2, d.value("name", d.value("host", d.value("id", ""))));
     bindText(stmt, 3, d.value("protocol", "onvif"));
@@ -3091,7 +3593,7 @@ bool MetadataStore::insertDevice(const nlohmann::json& d) {
     bindText(stmt, 12, d.value("xaddr", ""));
     bindText(stmt, 13, d.value("endpointUuid", ""));
     bindText(stmt, 14, d.value("firmwareVersion", ""));
-    bindText(stmt, 15, encryptJsonAuth(d.value("auth", nlohmann::json::object())));
+    bindText(stmt, 15, *authCipher);
     bindText(stmt, 16, d.value("workerId", ""));
     bindText(stmt, 17, d.value("status", d.value("activated", true) ? "online" : "unactivated"));
     sqlite3_bind_int(stmt, 18, d.value("activated", true) ? 1 : 0);
@@ -3104,51 +3606,88 @@ bool MetadataStore::insertDevice(const nlohmann::json& d) {
 }
 
 bool MetadataStore::updateDevice(const std::string& id, const nlohmann::json& patch) {
-    auto existing = findDevice(id, true);
-    if (!existing) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto authObj = existing->value("auth", nlohmann::json::object());
-    if (patch.contains("auth") && patch["auth"].is_object()) {
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+
+    SqliteStmt sel;
+    if (!sel.prepare(m_db,
+                     "SELECT name, protocol, vendor, model, serial_number, mac_address, "
+                     "gb_device_id, host, port, rtsp_port, xaddr, endpoint_uuid, firmware_version, "
+                     "auth_cipher, worker_id, status, activated, capabilities_json, last_error "
+                     "FROM devices WHERE id=?;")) {
+        return false;
+    }
+    sel.bindText(1, id);
+    if (sel.step() != SQLITE_ROW) return false;
+
+    nlohmann::json existing = {
+        {"name", colText(sel, 0)},
+        {"protocol", colText(sel, 1)},
+        {"vendor", colText(sel, 2)},
+        {"model", colText(sel, 3)},
+        {"serialNumber", colText(sel, 4)},
+        {"macAddress", colText(sel, 5)},
+        {"gbDeviceId", colText(sel, 6)},
+        {"host", colText(sel, 7)},
+        {"port", sqlite3_column_int(sel, 8)},
+        {"rtspPort", sqlite3_column_int(sel, 9)},
+        {"xaddr", colText(sel, 10)},
+        {"endpointUuid", colText(sel, 11)},
+        {"firmwareVersion", colText(sel, 12)},
+        {"workerId", colText(sel, 14)},
+        {"status", colText(sel, 15)},
+        {"activated", sqlite3_column_int(sel, 16) != 0},
+        {"capabilities", parseJsonOr(colText(sel, 17), nlohmann::json::object())},
+        {"lastError", colText(sel, 18)},
+    };
+    auto authObj = decryptJsonAuth(colText(sel, 13), "device " + id);
+    if (!authObj.is_object()) authObj = nlohmann::json::object();
+    if (patch.is_object() && patch.contains("auth") && patch["auth"].is_object()) {
         for (const auto& [k, v] : patch["auth"].items()) {
             if (!v.is_null() && !(v.is_string() && v.get<std::string>().empty())) {
                 authObj[k] = v;
             }
         }
     }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "UPDATE devices SET name=?, protocol=?, vendor=?, model=?, serial_number=?, "
-            "mac_address=?, gb_device_id=?, host=?, port=?, rtsp_port=?, xaddr=?, endpoint_uuid=?, "
-            "firmware_version=?, auth_cipher=?, worker_id=?, status=?, activated=?, "
-            "capabilities_json=?, last_error=?, updated_at=? WHERE id=?;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
+    const auto authCipher = encryptJsonAuth(authObj);
+    if (!authCipher) return false;
+
+    SqliteStmt upd;
+    if (!upd.prepare(m_db,
+                     "UPDATE devices SET name=?, protocol=?, vendor=?, model=?, serial_number=?, "
+                     "mac_address=?, gb_device_id=?, host=?, port=?, rtsp_port=?, xaddr=?, "
+                     "endpoint_uuid=?, firmware_version=?, auth_cipher=?, worker_id=?, status=?, "
+                     "activated=?, capabilities_json=?, last_error=?, updated_at=? WHERE id=?;")) {
         return false;
     }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, patch.value("name", existing->value("name", "")));
-    bindText(stmt, 2, patch.value("protocol", existing->value("protocol", "onvif")));
-    bindText(stmt, 3, patch.value("vendor", existing->value("vendor", "")));
-    bindText(stmt, 4, patch.value("model", existing->value("model", "")));
-    bindText(stmt, 5, patch.value("serialNumber", existing->value("serialNumber", "")));
-    bindText(stmt, 6, patch.value("macAddress", existing->value("macAddress", "")));
-    bindText(stmt, 7, patch.value("gbDeviceId", existing->value("gbDeviceId", "")));
-    bindText(stmt, 8, patch.value("host", existing->value("host", "")));
-    sqlite3_bind_int(stmt, 9, patch.value("port", existing->value("port", 80)));
-    sqlite3_bind_int(stmt, 10, patch.value("rtspPort", existing->value("rtspPort", 554)));
-    bindText(stmt, 11, patch.value("xaddr", existing->value("xaddr", "")));
-    bindText(stmt, 12, patch.value("endpointUuid", existing->value("endpointUuid", "")));
-    bindText(stmt, 13, patch.value("firmwareVersion", existing->value("firmwareVersion", "")));
-    bindText(stmt, 14, encryptJsonAuth(authObj));
-    bindText(stmt, 15, patch.value("workerId", existing->value("workerId", "")));
-    bindText(stmt, 16, patch.value("status", existing->value("status", "online")));
-    sqlite3_bind_int(stmt, 17, patch.value("activated", existing->value("activated", true)) ? 1 : 0);
-    bindText(stmt, 18, patch.value("capabilities", existing->value("capabilities", nlohmann::json::object())).dump());
-    bindText(stmt, 19, patch.value("lastError", existing->value("lastError", "")));
-    sqlite3_bind_int64(stmt, 20, nowMs());
-    bindText(stmt, 21, id);
-    sqlite3_step(stmt);
-    return sqlite3_changes(m_db) > 0;
+    upd.bindText(1, jsonStr(patch, "name", jsonStr(existing, "name")));
+    upd.bindText(2, jsonStr(patch, "protocol", jsonStr(existing, "protocol", "onvif")));
+    upd.bindText(3, jsonStr(patch, "vendor", jsonStr(existing, "vendor")));
+    upd.bindText(4, jsonStr(patch, "model", jsonStr(existing, "model")));
+    upd.bindText(5, jsonStr(patch, "serialNumber", jsonStr(existing, "serialNumber")));
+    upd.bindText(6, jsonStr(patch, "macAddress", jsonStr(existing, "macAddress")));
+    upd.bindText(7, jsonStr(patch, "gbDeviceId", jsonStr(existing, "gbDeviceId")));
+    upd.bindText(8, jsonStr(patch, "host", jsonStr(existing, "host")));
+    upd.bindInt(9, jsonInt(patch, "port", jsonInt(existing, "port", 80)));
+    upd.bindInt(10, jsonInt(patch, "rtspPort", jsonInt(existing, "rtspPort", 554)));
+    upd.bindText(11, jsonStr(patch, "xaddr", jsonStr(existing, "xaddr")));
+    upd.bindText(12, jsonStr(patch, "endpointUuid", jsonStr(existing, "endpointUuid")));
+    upd.bindText(13, jsonStr(patch, "firmwareVersion", jsonStr(existing, "firmwareVersion")));
+    upd.bindText(14, *authCipher);
+    upd.bindText(15, jsonStr(patch, "workerId", jsonStr(existing, "workerId")));
+    upd.bindText(16, jsonStr(patch, "status", jsonStr(existing, "status", "online")));
+    upd.bindInt(17, jsonBool(patch, "activated", jsonBool(existing, "activated", true)) ? 1 : 0);
+    upd.bindText(18, jsonValueOr(patch, "capabilities",
+                                 jsonValueOr(existing, "capabilities", nlohmann::json::object()))
+                          .dump());
+    upd.bindText(19, jsonStr(patch, "lastError", jsonStr(existing, "lastError")));
+    upd.bindInt64(20, nowMs());
+    upd.bindText(21, id);
+    if (!upd.exec()) return false;
+    const bool changed = sqlite3_changes(m_db) > 0;
+    if (!changed) return false;
+    return tx.commit();
 }
 
 bool MetadataStore::updateDeviceStatus(const std::string& id,
@@ -3164,7 +3703,7 @@ bool MetadataStore::updateDeviceStatus(const std::string& id,
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
-    StmtGuard g{stmt};
+    SqliteStmt g{stmt};
     bindText(stmt, 1, status);
     sqlite3_bind_int64(stmt, 2, lastSeenMs);
     sqlite3_bind_int64(stmt, 3, lastSeenMs);
@@ -3175,19 +3714,66 @@ bool MetadataStore::updateDeviceStatus(const std::string& id,
     return sqlite3_changes(m_db) > 0;
 }
 
-std::optional<nlohmann::json> MetadataStore::findDevice(const std::string& id, bool includeSecrets) {
-    for (auto& d : listDevices(includeSecrets)) {
-        if (d.value("id", "") == id) return d;
+std::optional<nlohmann::json> MetadataStore::findDeviceLocked(const std::string& id,
+                                                              bool includeSecrets) {
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT d.id, d.name, d.protocol, d.vendor, d.model, d.serial_number, "
+                      "d.mac_address, d.gb_device_id, d.host, d.port, d.rtsp_port, d.xaddr, "
+                      "d.endpoint_uuid, d.firmware_version, d.auth_cipher, d.worker_id, d.status, "
+                      "d.activated, d.capabilities_json, d.last_error, d.last_seen_ms, d.created_at, "
+                      "d.updated_at, "
+                      "(SELECT COUNT(*) FROM device_channels c WHERE c.device_id=d.id), "
+                      "(SELECT COUNT(*) FROM streams s WHERE s.device_id=d.id) "
+                      "FROM devices d WHERE d.id=?;")) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    stmt.bindText(1, id);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+    const auto authObj = decryptJsonAuth(colText(stmt, 14), "device " + id);
+    nlohmann::json doc = {
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"protocol", colText(stmt, 2)},
+        {"vendor", colText(stmt, 3)},
+        {"model", colText(stmt, 4)},
+        {"serialNumber", colText(stmt, 5)},
+        {"macAddress", colText(stmt, 6)},
+        {"gbDeviceId", colText(stmt, 7)},
+        {"host", colText(stmt, 8)},
+        {"port", sqlite3_column_int(stmt, 9)},
+        {"rtspPort", sqlite3_column_int(stmt, 10)},
+        {"xaddr", colText(stmt, 11)},
+        {"endpointUuid", colText(stmt, 12)},
+        {"firmwareVersion", colText(stmt, 13)},
+        {"hasAuth", authObj.is_object() && !authObj.empty()},
+        {"workerId", colText(stmt, 15)},
+        {"status", colText(stmt, 16)},
+        {"activated", sqlite3_column_int(stmt, 17) != 0},
+        {"capabilities", parseJsonOr(colText(stmt, 18), nlohmann::json::object())},
+        {"lastError", colText(stmt, 19)},
+        {"lastSeenMs", sqlite3_column_int64(stmt, 20)},
+        {"channelCount", sqlite3_column_int(stmt, 23)},
+        {"streamCount", sqlite3_column_int(stmt, 24)},
+        {"createdAt", sqlite3_column_int64(stmt, 21)},
+        {"updatedAt", sqlite3_column_int64(stmt, 22)},
+    };
+    if (includeSecrets) doc["auth"] = authObj;
+    return doc;
+}
+
+std::optional<nlohmann::json> MetadataStore::findDevice(const std::string& id, bool includeSecrets) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return findDeviceLocked(id, includeSecrets);
 }
 
 std::optional<nlohmann::json> MetadataStore::findDeviceByFingerprint(const std::string& mac,
                                                                      const std::string& sn,
                                                                      const std::string& gbDeviceId,
                                                                      bool includeSecrets) {
-    auto norm = [](std::string s) {
+    auto norm = [](std::string_view s) {
         std::string o;
+        o.reserve(s.size());
         for (unsigned char c : s) {
             if (std::isalnum(c)) o.push_back(static_cast<char>(std::tolower(c)));
         }
@@ -3196,10 +3782,19 @@ std::optional<nlohmann::json> MetadataStore::findDeviceByFingerprint(const std::
     const std::string nMac = norm(mac);
     const std::string nSn = norm(sn);
     const std::string nGb = norm(gbDeviceId);
-    for (auto& d : listDevices(includeSecrets)) {
-        if (!nGb.empty() && norm(d.value("gbDeviceId", "")) == nGb) return d;
-        if (!nMac.empty() && norm(d.value("macAddress", "")) == nMac) return d;
-        if (!nSn.empty() && norm(d.value("serialNumber", "")) == nSn) return d;
+    if (nMac.empty() && nSn.empty() && nGb.empty()) return std::nullopt;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, gb_device_id, mac_address, serial_number FROM devices;")) {
+        return std::nullopt;
+    }
+    while (stmt.step() == SQLITE_ROW) {
+        const std::string id = colText(stmt, 0);
+        if (!nGb.empty() && norm(colText(stmt, 1)) == nGb) return findDeviceLocked(id, includeSecrets);
+        if (!nMac.empty() && norm(colText(stmt, 2)) == nMac) return findDeviceLocked(id, includeSecrets);
+        if (!nSn.empty() && norm(colText(stmt, 3)) == nSn) return findDeviceLocked(id, includeSecrets);
     }
     return std::nullopt;
 }
@@ -3207,43 +3802,21 @@ std::optional<nlohmann::json> MetadataStore::findDeviceByFingerprint(const std::
 nlohmann::json MetadataStore::listDevices(bool includeSecrets) {
     std::lock_guard<std::mutex> lock(m_mutex);
     nlohmann::json arr = nlohmann::json::array();
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "SELECT id, name, protocol, vendor, model, serial_number, mac_address, gb_device_id, "
-            "host, port, rtsp_port, xaddr, endpoint_uuid, firmware_version, auth_cipher, "
-            "worker_id, status, activated, capabilities_json, last_error, last_seen_ms, "
-            "created_at, updated_at FROM devices ORDER BY updated_at DESC;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT d.id, d.name, d.protocol, d.vendor, d.model, d.serial_number, "
+                      "d.mac_address, d.gb_device_id, d.host, d.port, d.rtsp_port, d.xaddr, "
+                      "d.endpoint_uuid, d.firmware_version, d.auth_cipher, d.worker_id, d.status, "
+                      "d.activated, d.capabilities_json, d.last_error, d.last_seen_ms, d.created_at, "
+                      "d.updated_at, "
+                      "(SELECT COUNT(*) FROM device_channels c WHERE c.device_id=d.id), "
+                      "(SELECT COUNT(*) FROM streams s WHERE s.device_id=d.id) "
+                      "FROM devices d ORDER BY d.updated_at DESC;")) {
         return arr;
     }
-    StmtGuard g{stmt};
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while (stmt.step() == SQLITE_ROW) {
         const std::string id = colText(stmt, 0);
-        const std::string cipher = colText(stmt, 14);
-        const auto authObj = decryptJsonAuth(cipher);
-
-        int chCount = 0;
-        {
-            sqlite3_stmt* cs = nullptr;
-            if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM device_channels WHERE device_id=?;",
-                                   -1, &cs, nullptr) == SQLITE_OK) {
-                StmtGuard gc{cs};
-                bindText(cs, 1, id);
-                if (sqlite3_step(cs) == SQLITE_ROW) chCount = sqlite3_column_int(cs, 0);
-            }
-        }
-        int stCount = 0;
-        {
-            sqlite3_stmt* ss = nullptr;
-            if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM streams WHERE device_id=?;",
-                                   -1, &ss, nullptr) == SQLITE_OK) {
-                StmtGuard gs{ss};
-                bindText(ss, 1, id);
-                if (sqlite3_step(ss) == SQLITE_ROW) stCount = sqlite3_column_int(ss, 0);
-            }
-        }
-
+        const auto authObj = decryptJsonAuth(colText(stmt, 14), "device " + id);
         nlohmann::json doc = {
             {"id", id},
             {"name", colText(stmt, 1)},
@@ -3266,8 +3839,8 @@ nlohmann::json MetadataStore::listDevices(bool includeSecrets) {
             {"capabilities", parseJsonOr(colText(stmt, 18), nlohmann::json::object())},
             {"lastError", colText(stmt, 19)},
             {"lastSeenMs", sqlite3_column_int64(stmt, 20)},
-            {"channelCount", chCount},
-            {"streamCount", stCount},
+            {"channelCount", sqlite3_column_int(stmt, 23)},
+            {"streamCount", sqlite3_column_int(stmt, 24)},
             {"createdAt", sqlite3_column_int64(stmt, 21)},
             {"updatedAt", sqlite3_column_int64(stmt, 22)},
         };
@@ -3279,65 +3852,67 @@ nlohmann::json MetadataStore::listDevices(bool includeSecrets) {
 
 bool MetadataStore::deleteDevice(const std::string& id, bool cascadeStreams) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (cascadeStreams) {
-        sqlite3_stmt* ds = nullptr;
-        if (sqlite3_prepare_v2(m_db, "DELETE FROM streams WHERE device_id=?;", -1, &ds, nullptr) == SQLITE_OK) {
-            StmtGuard gd{ds};
-            bindText(ds, 1, id);
-            sqlite3_step(ds);
-        }
-    } else {
-        sqlite3_stmt* us = nullptr;
-        if (sqlite3_prepare_v2(m_db,
-                               "UPDATE streams SET device_id='', channel_id='', inherit_device_auth=0 WHERE device_id=?;",
-                               -1, &us, nullptr) == SQLITE_OK) {
-            StmtGuard gu{us};
-            bindText(us, 1, id);
-            sqlite3_step(us);
-        }
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+    {
+        SqliteStmt ss;
+        const bool prepared =
+            cascadeStreams
+                ? ss.prepare(m_db, "DELETE FROM streams WHERE device_id=?;")
+                : ss.prepare(m_db,
+                             "UPDATE streams SET device_id='', channel_id='', "
+                             "inherit_device_auth=0 WHERE device_id=?;");
+        if (!prepared) return false;
+        ss.bindText(1, id);
+        if (!ss.exec()) return false;
     }
-    sqlite3_stmt* dc = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM device_channels WHERE device_id=?;", -1, &dc, nullptr) == SQLITE_OK) {
-        StmtGuard gdc{dc};
-        bindText(dc, 1, id);
-        sqlite3_step(dc);
+    {
+        SqliteStmt dc;
+        if (!dc.prepare(m_db, "DELETE FROM device_channels WHERE device_id=?;")) return false;
+        dc.bindText(1, id);
+        if (!dc.exec()) return false;
     }
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM devices WHERE id=?;", -1, &stmt, nullptr) != SQLITE_OK) {
-        return false;
-    }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, id);
-    sqlite3_step(stmt);
-    return sqlite3_changes(m_db) > 0;
+    SqliteStmt del;
+    if (!del.prepare(m_db, "DELETE FROM devices WHERE id=?;")) return false;
+    del.bindText(1, id);
+    if (!del.exec()) return false;
+    if (sqlite3_changes(m_db) <= 0) return false;
+    return tx.commit();
 }
 
 bool MetadataStore::replaceDeviceChannels(const std::string& deviceId, const nlohmann::json& channels) {
     if (!channels.is_array()) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return false;
+
     // Keep existing channel IDs by externalId or channelNo so streams FK remains intact
     std::map<std::string, std::string> existingByExt;
     {
-        sqlite3_stmt* s = nullptr;
-        if (sqlite3_prepare_v2(m_db, "SELECT id, external_id, channel_no FROM device_channels WHERE device_id=?;",
-                               -1, &s, nullptr) == SQLITE_OK) {
-            StmtGuard gs{s};
-            bindText(s, 1, deviceId);
-            while (sqlite3_step(s) == SQLITE_ROW) {
-                const std::string cid = colText(s, 0);
-                const std::string ext = colText(s, 1);
+        SqliteStmt sel;
+        if (sel.prepare(m_db,
+                        "SELECT id, external_id, channel_no FROM device_channels WHERE device_id=?;")) {
+            sel.bindText(1, deviceId);
+            while (sel.step() == SQLITE_ROW) {
+                const std::string cid = colText(sel, 0);
+                const std::string ext = colText(sel, 1);
                 if (!ext.empty()) existingByExt[ext] = cid;
-                existingByExt["no:" + std::to_string(sqlite3_column_int(s, 2))] = cid;
+                existingByExt["no:" + std::to_string(sqlite3_column_int(sel, 2))] = cid;
             }
         }
     }
     {
-        sqlite3_stmt* del = nullptr;
-        if (sqlite3_prepare_v2(m_db, "DELETE FROM device_channels WHERE device_id=?;", -1, &del, nullptr) == SQLITE_OK) {
-            StmtGuard gd{del};
-            bindText(del, 1, deviceId);
-            sqlite3_step(del);
-        }
+        SqliteStmt del;
+        if (!del.prepare(m_db, "DELETE FROM device_channels WHERE device_id=?;")) return false;
+        del.bindText(1, deviceId);
+        if (!del.exec()) return false;
+    }
+    SqliteStmt ins;
+    if (!ins.prepare(m_db,
+                     "INSERT INTO device_channels (id, device_id, channel_no, external_id, name, "
+                     "status, ptz_supported, profiles_json, extra_json) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);")) {
+        return false;
     }
     for (const auto& ch : channels) {
         const int chNo = ch.value("channelNo", 1);
@@ -3345,61 +3920,64 @@ bool MetadataStore::replaceDeviceChannels(const std::string& deviceId, const nlo
         std::string cid = ch.value("id", "");
         if (cid.empty()) {
             if (existingByExt.count(ext)) cid = existingByExt[ext];
-            else if (existingByExt.count("no:" + std::to_string(chNo))) cid = existingByExt["no:" + std::to_string(chNo)];
-            else cid = "ch_" + framedag_auth::randomHex(6);
+            else if (existingByExt.count("no:" + std::to_string(chNo))) {
+                cid = existingByExt["no:" + std::to_string(chNo)];
+            } else {
+                cid = "ch_" + framedag_auth::randomHex(6);
+            }
         }
-        sqlite3_stmt* ins = nullptr;
-        if (sqlite3_prepare_v2(
-                m_db,
-                "INSERT INTO device_channels (id, device_id, channel_no, external_id, name, "
-                "status, ptz_supported, profiles_json, extra_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                -1, &ins, nullptr) == SQLITE_OK) {
-            StmtGuard gi{ins};
-            bindText(ins, 1, cid);
-            bindText(ins, 2, deviceId);
-            sqlite3_bind_int(ins, 3, chNo);
-            bindText(ins, 4, ext);
-            bindText(ins, 5, ch.value("name", "通道 " + std::to_string(chNo)));
-            bindText(ins, 6, ch.value("status", "online"));
-            sqlite3_bind_int(ins, 7, ch.value("ptzSupported", false) ? 1 : 0);
-            bindText(ins, 8, ch.value("profiles", nlohmann::json::array()).dump());
-            bindText(ins, 9, ch.value("extra", nlohmann::json::object()).dump());
-            sqlite3_step(ins);
-        }
+        sqlite3_reset(ins.get());
+        sqlite3_clear_bindings(ins.get());
+        ins.bindText(1, cid);
+        ins.bindText(2, deviceId);
+        ins.bindInt(3, chNo);
+        ins.bindText(4, ext);
+        ins.bindText(5, ch.value("name", "通道 " + std::to_string(chNo)));
+        ins.bindText(6, ch.value("status", "online"));
+        ins.bindInt(7, ch.value("ptzSupported", false) ? 1 : 0);
+        ins.bindText(8, ch.value("profiles", nlohmann::json::array()).dump());
+        ins.bindText(9, ch.value("extra", nlohmann::json::object()).dump());
+        if (!ins.exec()) return false;
     }
-    return true;
+    return tx.commit();
 }
 
 nlohmann::json MetadataStore::listDeviceChannels(const std::string& deviceId) {
     std::lock_guard<std::mutex> lock(m_mutex);
     nlohmann::json arr = nlohmann::json::array();
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(
-            m_db,
-            "SELECT id, device_id, channel_no, external_id, name, status, ptz_supported, "
-            "profiles_json, extra_json FROM device_channels WHERE device_id=? ORDER BY channel_no ASC;",
-            -1, &stmt, nullptr) != SQLITE_OK) {
-        return arr;
-    }
-    StmtGuard g{stmt};
-    bindText(stmt, 1, deviceId);
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const std::string cid = colText(stmt, 0);
-        nlohmann::json linkedStreams = nlohmann::json::array();
-        sqlite3_stmt* ss = nullptr;
-        if (sqlite3_prepare_v2(m_db, "SELECT id, name, stream_profile, status FROM streams WHERE channel_id=?;",
-                               -1, &ss, nullptr) == SQLITE_OK) {
-            StmtGuard gs{ss};
-            bindText(ss, 1, cid);
-            while (sqlite3_step(ss) == SQLITE_ROW) {
-                linkedStreams.push_back({
-                    {"id", colText(ss, 0)},
-                    {"name", colText(ss, 1)},
-                    {"streamProfile", colText(ss, 2)},
-                    {"status", colText(ss, 3)},
+
+    std::unordered_map<std::string, nlohmann::json> linkedByChannel;
+    {
+        SqliteStmt ss;
+        if (ss.prepare(m_db,
+                       "SELECT channel_id, id, name, stream_profile, status FROM streams "
+                       "WHERE channel_id IN (SELECT id FROM device_channels WHERE device_id=?);")) {
+            ss.bindText(1, deviceId);
+            while (ss.step() == SQLITE_ROW) {
+                linkedByChannel[colText(ss, 0)].push_back({
+                    {"id", colText(ss, 1)},
+                    {"name", colText(ss, 2)},
+                    {"streamProfile", colText(ss, 3)},
+                    {"status", colText(ss, 4)},
                 });
             }
         }
+    }
+
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, device_id, channel_no, external_id, name, status, ptz_supported, "
+                      "profiles_json, extra_json FROM device_channels WHERE device_id=? "
+                      "ORDER BY channel_no ASC;")) {
+        return arr;
+    }
+    stmt.bindText(1, deviceId);
+    while (stmt.step() == SQLITE_ROW) {
+        const std::string cid = colText(stmt, 0);
+        auto linkedIt = linkedByChannel.find(cid);
+        nlohmann::json linkedStreams = linkedIt == linkedByChannel.end()
+                                           ? nlohmann::json::array()
+                                           : linkedIt->second;
         arr.push_back({
             {"id", cid},
             {"deviceId", colText(stmt, 1)},
@@ -3418,12 +3996,45 @@ nlohmann::json MetadataStore::listDeviceChannels(const std::string& deviceId) {
 
 std::optional<nlohmann::json> MetadataStore::findDeviceChannel(const std::string& deviceId,
                                                                const std::string& channelId) {
-    for (auto& ch : listDeviceChannels(deviceId)) {
-        if (ch.value("id", "") == channelId || ch.value("externalId", "") == channelId) {
-            return ch;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteStmt stmt;
+    if (!stmt.prepare(m_db,
+                      "SELECT id, device_id, channel_no, external_id, name, status, ptz_supported, "
+                      "profiles_json, extra_json FROM device_channels WHERE device_id=? AND "
+                      "(id=? OR external_id=?) ORDER BY channel_no ASC LIMIT 1;")) {
+        return std::nullopt;
+    }
+    stmt.bindText(1, deviceId);
+    stmt.bindText(2, channelId);
+    stmt.bindText(3, channelId);
+    if (stmt.step() != SQLITE_ROW) return std::nullopt;
+    const std::string cid = colText(stmt, 0);
+    nlohmann::json linkedStreams = nlohmann::json::array();
+    SqliteStmt ss;
+    if (ss.prepare(m_db,
+                   "SELECT id, name, stream_profile, status FROM streams WHERE channel_id=?;")) {
+        ss.bindText(1, cid);
+        while (ss.step() == SQLITE_ROW) {
+            linkedStreams.push_back({
+                {"id", colText(ss, 0)},
+                {"name", colText(ss, 1)},
+                {"streamProfile", colText(ss, 2)},
+                {"status", colText(ss, 3)},
+            });
         }
     }
-    return std::nullopt;
+    return nlohmann::json{
+        {"id", cid},
+        {"deviceId", colText(stmt, 1)},
+        {"channelNo", sqlite3_column_int(stmt, 2)},
+        {"externalId", colText(stmt, 3)},
+        {"name", colText(stmt, 4)},
+        {"status", colText(stmt, 5)},
+        {"ptzSupported", sqlite3_column_int(stmt, 6) != 0},
+        {"profiles", parseJsonOr(colText(stmt, 7), nlohmann::json::array())},
+        {"extra", parseJsonOr(colText(stmt, 8), nlohmann::json::object())},
+        {"streams", std::move(linkedStreams)},
+    };
 }
 
 nlohmann::json MetadataStore::listStreamsByDevice(const std::string& deviceId, bool includeSecrets) {
@@ -3438,19 +4049,42 @@ int MetadataStore::syncDeviceHostToStreams(const std::string& deviceId,
                                            const std::string& oldHost,
                                            const std::string& newHost) {
     if (oldHost.empty() || newHost.empty() || oldHost == newHost) return 0;
-    auto streams = listStreamsByDevice(deviceId, true);
-    int updated = 0;
-    for (const auto& s : streams) {
-        std::string uri = s.value("uri", "");
-        const auto pos = uri.find(oldHost);
-        if (pos != std::string::npos) {
-            uri.replace(pos, oldHost.size(), newHost);
-            if (updateStream(s.value("id", ""), {{"uri", uri}})) {
-                ++updated;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SqliteTransaction tx(m_db);
+    if (!tx.begin()) return 0;
+
+    std::vector<std::pair<std::string, std::string>> updates;
+    {
+        SqliteStmt sel;
+        if (!sel.prepare(m_db, "SELECT id, uri FROM streams WHERE device_id=?;")) return 0;
+        sel.bindText(1, deviceId);
+        while (sel.step() == SQLITE_ROW) {
+            const std::string id = colText(sel, 0);
+            std::string uri = colText(sel, 1);
+            const auto pos = uri.find(oldHost);
+            if (pos != std::string::npos) {
+                uri.replace(pos, oldHost.size(), newHost);
+                updates.emplace_back(id, std::move(uri));
             }
         }
     }
-    return updated;
+    if (updates.empty()) {
+        tx.commit();
+        return 0;
+    }
+    SqliteStmt upd;
+    if (!upd.prepare(m_db, "UPDATE streams SET uri=?, updated_at=? WHERE id=?;")) return 0;
+    const int64_t ts = nowMs();
+    for (const auto& [id, uri] : updates) {
+        sqlite3_reset(upd.get());
+        sqlite3_clear_bindings(upd.get());
+        upd.bindText(1, uri);
+        upd.bindInt64(2, ts);
+        upd.bindText(3, id);
+        if (!upd.exec()) return 0;
+    }
+    if (!tx.commit()) return 0;
+    return static_cast<int>(updates.size());
 }
 
 nlohmann::json MetadataStore::getEffectiveStreamAuth(const nlohmann::json& streamDocWithSecrets) {

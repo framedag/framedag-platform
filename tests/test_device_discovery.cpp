@@ -1,17 +1,19 @@
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
-#include <cstring>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <netinet/in.h>
 #include <optional>
 #include <poll.h>
+#include <span>
+#include <string>
 #include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
+#include <vector>
 
 #include "CredentialVault.h"
 #include "device/DeviceScannerHub.h"
@@ -19,24 +21,12 @@
 #include "device/MdnsAndLocalScanner.h"
 #include "device/OnvifClient.h"
 #include "device/SADPScanner.h"
+#include "test_support.h"
 
 namespace {
 
-int bindUdpEphemeral(uint16_t& outPort) {
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    EXPECT_GE(fd, 0);
-    int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
-    addr.sin_port = 0;
-    EXPECT_EQ(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
-    socklen_t len = sizeof(addr);
-    EXPECT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
-    outPort = ntohs(addr.sin_port);
-    return fd;
-}
+using namespace framedag_test;
+using namespace std::chrono_literals;
 
 std::vector<uint8_t> buildMockMdnsReply() {
     auto pushName = [](std::vector<uint8_t>& b, const std::string& n) {
@@ -73,39 +63,60 @@ std::vector<uint8_t> buildMockMdnsReply() {
 
     // PTR
     pushName(pkt, svc);
-    pushU16(pkt, 12); pushU16(pkt, 1); pushU32(pkt, 120);
-    std::vector<uint8_t> ptrRd; pushName(ptrRd, inst);
+    pushU16(pkt, 12);
+    pushU16(pkt, 1);
+    pushU32(pkt, 120);
+    std::vector<uint8_t> ptrRd;
+    pushName(ptrRd, inst);
     pushU16(pkt, static_cast<uint16_t>(ptrRd.size()));
     pkt.insert(pkt.end(), ptrRd.begin(), ptrRd.end());
 
     // SRV
     pushName(pkt, inst);
-    pushU16(pkt, 33); pushU16(pkt, 1); pushU32(pkt, 120);
+    pushU16(pkt, 33);
+    pushU16(pkt, 1);
+    pushU32(pkt, 120);
     std::vector<uint8_t> srvRd;
-    pushU16(srvRd, 0); pushU16(srvRd, 0); pushU16(srvRd, 8554); pushName(srvRd, host);
+    pushU16(srvRd, 0);
+    pushU16(srvRd, 0);
+    pushU16(srvRd, 8554);
+    pushName(srvRd, host);
     pushU16(pkt, static_cast<uint16_t>(srvRd.size()));
     pkt.insert(pkt.end(), srvRd.begin(), srvRd.end());
 
     // A
     pushName(pkt, host);
-    pushU16(pkt, 1); pushU16(pkt, 1); pushU32(pkt, 120);
+    pushU16(pkt, 1);
+    pushU16(pkt, 1);
+    pushU32(pkt, 120);
     pushU16(pkt, 4);
-    pkt.push_back(192); pkt.push_back(168); pkt.push_back(1); pkt.push_back(88);
+    pkt.push_back(192);
+    pkt.push_back(168);
+    pkt.push_back(1);
+    pkt.push_back(88);
     return pkt;
+}
+
+void flipChar(std::string& text, size_t pos) {
+    text[pos] = (text[pos] == 'A') ? 'B' : 'A';
 }
 
 } // namespace
 
 TEST(CredentialVaultTest, AesGcmEncryptDecryptPlaintextCompatAndTamperReject) {
-    const auto keyPath = std::filesystem::temp_directory_path() / "vf_test_vault.key";
-    std::filesystem::remove(keyPath);
+    EnvGuard env({"FRAMEDAG_CREDENTIAL_KEY"});
+    TempDir dir("framedag_vault_key");
+    ASSERT_TRUE(dir.valid());
+    const auto keyPath = dir / "vf_test_vault.key";
 
     framedag_auth::CredentialVault vault;
     std::string err;
     ASSERT_TRUE(vault.init(keyPath.string(), err)) << err;
 
     const std::string secret = R"({"username":"admin","password":"SuperSecret#2026"})";
-    const std::string cipher = vault.encrypt(secret);
+    const auto cipherOpt = vault.encrypt(secret);
+    ASSERT_TRUE(cipherOpt.has_value());
+    const std::string cipher = *cipherOpt;
     EXPECT_TRUE(framedag_auth::CredentialVault::isEncrypted(cipher));
     EXPECT_EQ(cipher.find("SuperSecret"), std::string::npos);
 
@@ -115,76 +126,99 @@ TEST(CredentialVaultTest, AesGcmEncryptDecryptPlaintextCompatAndTamperReject) {
 
     // Tamper check
     std::string tampered = cipher;
-    tampered[tampered.size() - 2] = (tampered[tampered.size() - 2] == 'A') ? 'B' : 'A';
+    const auto lastData = tampered.find_last_not_of('=');
+    ASSERT_NE(lastData, std::string::npos);
+    ASSERT_GT(lastData, std::string("enc:v1:").size() + 4);
+    flipChar(tampered, lastData - 1);
     EXPECT_FALSE(vault.decrypt(tampered, decrypted));
 
     // Legacy plaintext backward compatibility
     const std::string legacy = R"({"username":"legacy"})";
     ASSERT_TRUE(vault.decrypt(legacy, decrypted));
     EXPECT_EQ(decrypted, legacy);
-
-    std::filesystem::remove(keyPath);
 }
 
 TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
     uint16_t sadpPort = 0, onvifPort = 0, dhipPort = 0, mdnsPort = 0;
-    int sadpFd = bindUdpEphemeral(sadpPort);
-    int onvifFd = bindUdpEphemeral(onvifPort);
-    int dhipFd = bindUdpEphemeral(dhipPort);
-    int mdnsFd = bindUdpEphemeral(mdnsPort);
+    auto sadpFd = bindUdpLoopback(sadpPort);
+    auto onvifFd = bindUdpLoopback(onvifPort);
+    auto dhipFd = bindUdpLoopback(dhipPort);
+    auto mdnsFd = bindUdpLoopback(mdnsPort);
+    ASSERT_TRUE(sadpFd.valid());
+    ASSERT_TRUE(onvifFd.valid());
+    ASSERT_TRUE(dhipFd.valid());
+    ASSERT_TRUE(mdnsFd.valid());
 
-    std::atomic<bool> stop{false};
-
-    auto serve = [&](int fd, std::function<void(int, const sockaddr_in&, socklen_t, const uint8_t*, ssize_t)> fn) {
-        return std::thread([=, &stop]() {
-            uint8_t buf[8192];
-            while (!stop.load()) {
-                pollfd pfd{fd, POLLIN, 0};
-                if (::poll(&pfd, 1, 50) <= 0) continue;
-                sockaddr_in src{};
-                socklen_t sl = sizeof(src);
-                ssize_t n = ::recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src), &sl);
-                if (n > 0) fn(fd, src, sl, buf, n);
-            }
-        });
+    auto serve = [](int fd,
+                    std::function<void(int, const sockaddr_in&, socklen_t,
+                                       std::span<const uint8_t>)> fn) {
+        return std::jthread(
+            [fd, fn = std::move(fn)](std::stop_token stopToken) {
+                std::array<uint8_t, 8192> buf{};
+                while (!stopToken.stop_requested()) {
+                    pollfd pfd{fd, POLLIN, 0};
+                    if (::poll(&pfd, 1, 20) <= 0) continue;
+                    sockaddr_in src{};
+                    socklen_t sl = sizeof(src);
+                    const ssize_t n =
+                        ::recvfrom(fd, buf.data(), buf.size(), 0,
+                                   reinterpret_cast<sockaddr*>(&src), &sl);
+                    if (n > 0) {
+                        fn(fd, src, sl, std::span<const uint8_t>(
+                                                buf.data(), static_cast<size_t>(n)));
+                    }
+                }
+            });
     };
 
-    auto tSadp = serve(sadpFd, [](int fd, const sockaddr_in& src, socklen_t sl, const uint8_t*, ssize_t) {
-        const std::string r1 =
-            "<ProbeMatch><DeviceDescription>DS-2CD3T47G2-LS</DeviceDescription>"
-            "<DeviceSN>HIK-SN-001</DeviceSN><MAC>AA-BB-CC-DD-EE-01</MAC>"
-            "<IPv4Address>192.168.1.50</IPv4Address><HttpPort>80</HttpPort>"
-            "<RTSPPort>554</RTSPPort><CommandPort>8000</CommandPort>"
-            "<SoftwareVersion>V5.7.15</SoftwareVersion><Activated>false</Activated>"
-            "<DigitalChannelNum>4</DigitalChannelNum></ProbeMatch>";
-        // Duplicate reply with same MAC to test dedup
-        ::sendto(fd, r1.data(), r1.size(), 0, reinterpret_cast<const sockaddr*>(&src), sl);
-        ::sendto(fd, r1.data(), r1.size(), 0, reinterpret_cast<const sockaddr*>(&src), sl);
-    });
+    auto tSadp = serve(
+        sadpFd.get(),
+        [](int fd, const sockaddr_in& src, socklen_t, std::span<const uint8_t>) {
+            const std::string r1 =
+                "<ProbeMatch><DeviceDescription>DS-2CD3T47G2-LS</DeviceDescription>"
+                "<DeviceSN>HIK-SN-001</DeviceSN><MAC>AA-BB-CC-DD-EE-01</MAC>"
+                "<IPv4Address>192.168.1.50</IPv4Address><HttpPort>80</HttpPort>"
+                "<RTSPPort>554</RTSPPort><CommandPort>8000</CommandPort>"
+                "<SoftwareVersion>V5.7.15</SoftwareVersion><Activated>false</Activated>"
+                "<DigitalChannelNum>4</DigitalChannelNum></ProbeMatch>";
+            // Duplicate reply with same MAC to test dedup
+            sendUdp(fd, r1, src);
+            sendUdp(fd, r1, src);
+        });
 
-    auto tOnvif = serve(onvifFd, [](int fd, const sockaddr_in& src, socklen_t sl, const uint8_t*, ssize_t) {
-        const std::string r =
-            "<e:Envelope><e:Body><d:ProbeMatches><d:ProbeMatch>"
-            "<w:EndpointReference><w:Address>urn:uuid:1111-2222-3333</w:Address></w:EndpointReference>"
-            "<d:XAddrs>http://192.168.1.60:8080/onvif/device_service</d:XAddrs>"
-            "<d:Scopes>onvif://www.onvif.org/hardware/IPC-4K onvif://www.onvif.org/name/GateCam</d:Scopes>"
-            "</d:ProbeMatch></d:ProbeMatches></e:Body></e:Envelope>";
-        ::sendto(fd, r.data(), r.size(), 0, reinterpret_cast<const sockaddr*>(&src), sl);
-    });
+    auto tOnvif = serve(
+        onvifFd.get(),
+        [](int fd, const sockaddr_in& src, socklen_t, std::span<const uint8_t>) {
+            const std::string r =
+                "<e:Envelope><e:Body><d:ProbeMatches><d:ProbeMatch>"
+                "<w:EndpointReference><w:Address>urn:uuid:1111-2222-3333</w:Address>"
+                "</w:EndpointReference>"
+                "<d:XAddrs>http://192.168.1.60:8080/onvif/device_service</d:XAddrs>"
+                "<d:Scopes>onvif://www.onvif.org/hardware/IPC-4K "
+                "onvif://www.onvif.org/name/GateCam</d:Scopes>"
+                "</d:ProbeMatch></d:ProbeMatches></e:Body></e:Envelope>";
+            sendUdp(fd, r, src);
+        });
 
-    auto tDhip = serve(dhipFd, [](int fd, const sockaddr_in& src, socklen_t sl, const uint8_t*, ssize_t) {
-        const std::string body =
-            R"({"mac":"11:22:33:44:55:66","method":"client.notifyDevInfo","params":{"deviceInfo":{"DeviceType":"DH-IPC-HFW","SerialNo":"DH-SN-009","IPv4Address":{"IPAddress":"192.168.1.70"},"HttpPort":80,"RtspPort":554,"Init":1,"VideoInputChannels":1}}})";
-        std::vector<uint8_t> pkt(32 + body.size(), 0);
-        pkt[0] = 0x20;
-        std::memcpy(pkt.data() + 32, body.data(), body.size());
-        ::sendto(fd, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr*>(&src), sl);
-    });
+    auto tDhip = serve(
+        dhipFd.get(),
+        [](int fd, const sockaddr_in& src, socklen_t, std::span<const uint8_t>) {
+            const std::string body =
+                R"({"mac":"11:22:33:44:55:66","method":"client.notifyDevInfo","params":{"deviceInfo":{"DeviceType":"DH-IPC-HFW","SerialNo":"DH-SN-009","IPv4Address":{"IPAddress":"192.168.1.70"},"HttpPort":80,"RtspPort":554,"Init":1,"VideoInputChannels":1}}})";
+            std::vector<uint8_t> pkt(32 + body.size(), 0);
+            pkt[0] = 0x20;
+            std::ranges::transform(body, pkt.begin() + 32, [](char c) {
+                return static_cast<uint8_t>(c);
+            });
+            sendUdp(fd, std::span<const uint8_t>(pkt), src);
+        });
 
-    auto tMdns = serve(mdnsFd, [](int fd, const sockaddr_in& src, socklen_t sl, const uint8_t*, ssize_t) {
-        auto pkt = buildMockMdnsReply();
-        ::sendto(fd, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr*>(&src), sl);
-    });
+    auto tMdns = serve(
+        mdnsFd.get(),
+        [](int fd, const sockaddr_in& src, socklen_t, std::span<const uint8_t>) {
+            auto pkt = buildMockMdnsReply();
+            sendUdp(fd, std::span<const uint8_t>(pkt), src);
+        });
 
     framedag_device::DeviceScanOptions opts;
     opts.protocols = {"hik_sadp", "onvif", "dahua_dhip", "mdns"};
@@ -196,16 +230,6 @@ TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
     opts.mdnsPortOverride = mdnsPort;
 
     auto found = framedag_device::DeviceScannerHub::scan(opts);
-
-    stop.store(true);
-    tSadp.join();
-    tOnvif.join();
-    tDhip.join();
-    tMdns.join();
-    ::close(sadpFd);
-    ::close(onvifFd);
-    ::close(dhipFd);
-    ::close(mdnsFd);
 
     bool gotHik = false, gotOnvif = false, gotDahua = false, gotMdns = false;
     int hikCount = 0;
@@ -239,27 +263,24 @@ TEST(DeviceDiscoveryTest, LoopbackMultiProtocolScanAndDedup) {
     // Also test CIDR expansion cap
     auto ips = framedag_device::MdnsAndLocalScanner::expandCidrOrRange("192.168.1.0/16", 254);
     EXPECT_EQ(ips.size(), 254u);
+
+    tSadp.request_stop();
+    tOnvif.request_stop();
+    tDhip.request_stop();
+    tMdns.request_stop();
 }
 
 TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
-    struct EnvGuard {
-        std::optional<std::string> old;
-        EnvGuard() {
-            if (const char* v = std::getenv("FRAMEDAG_CREDENTIAL_KEY")) old = std::string(v);
-            unsetenv("FRAMEDAG_CREDENTIAL_KEY");
-        }
-        ~EnvGuard() {
-            if (old) setenv("FRAMEDAG_CREDENTIAL_KEY", old->c_str(), 1);
-            else unsetenv("FRAMEDAG_CREDENTIAL_KEY");
-        }
-    } envGuard;
+    EnvGuard env({"FRAMEDAG_CREDENTIAL_KEY"});
 
     std::string err;
     framedag_auth::CredentialVault vault;
 
     // Uninitialized encrypt/decrypt behavior and invalid inputs.
-    EXPECT_EQ(vault.encrypt("plain"), "plain");
-    EXPECT_EQ(vault.encrypt(""), "");
+    EXPECT_FALSE(vault.encrypt("plain").has_value());
+    const auto emptyUninit = vault.encrypt("");
+    ASSERT_TRUE(emptyUninit.has_value());
+    EXPECT_TRUE(emptyUninit->empty());
     EXPECT_FALSE(vault.isInitialized());
     std::string out;
     EXPECT_FALSE(vault.decrypt("enc:v1:invalid", out));
@@ -270,62 +291,67 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     EXPECT_NE(err.find("empty"), std::string::npos);
 
     // 64-char hex env key.
-    setenv("FRAMEDAG_CREDENTIAL_KEY",
-           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+    env.set("FRAMEDAG_CREDENTIAL_KEY",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     ASSERT_TRUE(vault.init("/unused/path", err)) << err;
-    const std::string encHex = vault.encrypt("hex-secret");
+    const auto encHexOpt = vault.encrypt("hex-secret");
+    ASSERT_TRUE(encHexOpt.has_value());
+    const std::string encHex = *encHexOpt;
     EXPECT_TRUE(framedag_auth::CredentialVault::isEncrypted(encHex));
     ASSERT_TRUE(vault.decrypt(encHex, out));
     EXPECT_EQ(out, "hex-secret");
 
     // Raw 32-byte env key.
     const std::string rawKey("0123456789abcdef0123456789abcdef", 32);
-    setenv("FRAMEDAG_CREDENTIAL_KEY", rawKey.c_str(), 1);
+    env.set("FRAMEDAG_CREDENTIAL_KEY", rawKey);
     framedag_auth::CredentialVault vaultRaw;
     ASSERT_TRUE(vaultRaw.init("/unused/path", err)) << err;
     std::string outRaw;
-    const std::string encRaw = vaultRaw.encrypt("raw-secret");
-    ASSERT_TRUE(vaultRaw.decrypt(encRaw, outRaw));
+    const auto encRawOpt = vaultRaw.encrypt("raw-secret");
+    ASSERT_TRUE(encRawOpt.has_value());
+    ASSERT_TRUE(vaultRaw.decrypt(*encRawOpt, outRaw));
     EXPECT_EQ(outRaw, "raw-secret");
 
     // Passphrase env key is deterministically derived with whitespace trimming.
-    setenv("FRAMEDAG_CREDENTIAL_KEY", "  pass phrase key  ", 1);
+    env.set("FRAMEDAG_CREDENTIAL_KEY", "  pass phrase key  ");
     framedag_auth::CredentialVault vaultPass1;
     framedag_auth::CredentialVault vaultPass2;
     ASSERT_TRUE(vaultPass1.init("/unused/path", err)) << err;
     ASSERT_TRUE(vaultPass2.init("/unused/path", err)) << err;
-    const std::string encPass = vaultPass1.encrypt("pass-secret");
-    ASSERT_TRUE(vaultPass2.decrypt(encPass, out));
+    const auto encPassOpt = vaultPass1.encrypt("pass-secret");
+    ASSERT_TRUE(encPassOpt.has_value());
+    ASSERT_TRUE(vaultPass2.decrypt(*encPassOpt, out));
     EXPECT_EQ(out, "pass-secret");
 
     // File-based key in hex-with-newline format, raw 32-byte format, and invalid format.
-    unsetenv("FRAMEDAG_CREDENTIAL_KEY");
-    const auto tmpDir = std::filesystem::temp_directory_path() /
-                        ("framedag_vault_test_" +
-                         std::to_string(static_cast<long long>(::getpid())));
-    std::filesystem::create_directories(tmpDir);
-    const auto hexFile = tmpDir / "hex.key";
+    env.unset("FRAMEDAG_CREDENTIAL_KEY");
+    TempDir dir("framedag_vault_test");
+    ASSERT_TRUE(dir.valid());
+    const auto hexFile = dir / "hex.key";
     {
         std::ofstream ofs(hexFile);
         ofs << "  abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 \n";
     }
     framedag_auth::CredentialVault vaultFileHex;
     ASSERT_TRUE(vaultFileHex.init(hexFile.string(), err)) << err;
-    const std::string encFile = vaultFileHex.encrypt("file-hex");
-    ASSERT_TRUE(vaultFileHex.decrypt(encFile, out));
+    const auto encFileOpt = vaultFileHex.encrypt("file-hex");
+    ASSERT_TRUE(encFileOpt.has_value());
+    ASSERT_TRUE(vaultFileHex.decrypt(*encFileOpt, out));
     EXPECT_EQ(out, "file-hex");
 
-    const auto rawFile = tmpDir / "raw.key";
+    const auto rawFile = dir / "raw.key";
     {
         std::ofstream ofs(rawFile, std::ios::binary);
         ofs.write(rawKey.data(), static_cast<std::streamsize>(rawKey.size()));
     }
     framedag_auth::CredentialVault vaultFileRaw;
     ASSERT_TRUE(vaultFileRaw.init(rawFile.string(), err)) << err;
-    ASSERT_TRUE(vaultFileRaw.decrypt(vaultFileRaw.encrypt("file-raw"), out));
+    const auto encFileRawOpt = vaultFileRaw.encrypt("file-raw");
+    ASSERT_TRUE(encFileRawOpt.has_value());
+    ASSERT_TRUE(vaultFileRaw.decrypt(*encFileRawOpt, out));
     EXPECT_EQ(out, "file-raw");
 
-    const auto badFile = tmpDir / "bad.key";
+    const auto badFile = dir / "bad.key";
     {
         std::ofstream ofs(badFile);
         ofs << "short-invalid-key";
@@ -335,13 +361,12 @@ TEST(CredentialVaultTest, EnvOverridesFileFormatsAndInvalidInputs) {
     EXPECT_NE(err.find("Invalid credential key format"), std::string::npos);
 
     // Empty plaintext and tampered tag/ciphertext in initialized vault.
-    EXPECT_EQ(vault.encrypt(""), "");
+    const auto emptyInit = vault.encrypt("");
+    ASSERT_TRUE(emptyInit.has_value());
+    EXPECT_TRUE(emptyInit->empty());
     std::string tampered = encHex;
     // Flip a meaningful base64 data character (avoid trailing padding bits).
     const size_t tamperPos = std::string("enc:v1:").size() + 4;
-    tampered[tamperPos] = tampered[tamperPos] == 'A' ? 'B' : 'A';
+    flipChar(tampered, tamperPos);
     EXPECT_FALSE(vault.decrypt(tampered, out));
-
-    std::error_code ec;
-    std::filesystem::remove_all(tmpDir, ec);
 }

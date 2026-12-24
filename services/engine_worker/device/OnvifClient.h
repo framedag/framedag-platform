@@ -4,6 +4,7 @@
 #ifndef FRAMEDAG_DEVICE_ONVIF_CLIENT_H_
 #define FRAMEDAG_DEVICE_ONVIF_CLIENT_H_
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>

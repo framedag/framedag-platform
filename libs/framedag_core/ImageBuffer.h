@@ -4,9 +4,11 @@
 #ifndef FRAMEDAG_CORE_IMAGE_BUFFER_H_
 #define FRAMEDAG_CORE_IMAGE_BUFFER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -20,35 +22,46 @@ class ImageBuffer {
 public:
     ImageBuffer() = default;
 
-    static ImageBuffer allocateCpu(int width, int height, FrameDAGPixelFormat fmt = FRAMEDAG_PIX_BGR8);
-    static ImageBuffer fromCvMatCopy(const cv::Mat& mat, FrameDAGPixelFormat fmt = FRAMEDAG_PIX_BGR8);
-    static ImageBuffer wrapExternal(uint8_t* ptr,
-                                    int width,
-                                    int height,
-                                    int channels,
-                                    int stride,
-                                    FrameDAGPixelFormat fmt,
-                                    FrameDAGMemoryType memType,
-                                    std::shared_ptr<void> owner);
+    [[nodiscard]] static ImageBuffer allocateCpu(
+        int width, int height, FrameDAGPixelFormat fmt = FRAMEDAG_PIX_BGR8);
+    [[nodiscard]] static ImageBuffer fromCvMatCopy(
+        const cv::Mat& mat, FrameDAGPixelFormat fmt = FRAMEDAG_PIX_BGR8);
+    [[nodiscard]] static ImageBuffer wrapExternal(uint8_t* ptr,
+                                                  int width,
+                                                  int height,
+                                                  int channels,
+                                                  int stride,
+                                                  FrameDAGPixelFormat fmt,
+                                                  FrameDAGMemoryType memType,
+                                                  std::shared_ptr<void> owner);
 
-    static std::optional<ImageBuffer> decodeEncoded(const uint8_t* data, size_t size);
-    std::vector<uint8_t> encodeJpeg(int quality = 85) const;
-    cv::Mat toCvMatView() const;
-    cv::Mat toCvMatBgrClone() const;
+    [[nodiscard]] static std::optional<ImageBuffer> decodeEncoded(
+        std::span<const uint8_t> encoded);
+    [[nodiscard]] static std::optional<ImageBuffer> decodeEncoded(
+        const uint8_t* data, size_t size);
+    [[nodiscard]] std::vector<uint8_t> encodeJpeg(int quality = 85) const;
 
-    FrameDAGImageView view() const;
+    // Returns an OpenCV view for interleaved 8-bit formats (BGR8/RGB8/GRAY8).
+    // Planar formats return an empty Mat; use toCvMatBgrClone() instead.
+    [[nodiscard]] cv::Mat toCvMatView() const;
+    [[nodiscard]] cv::Mat toCvMatBgrClone() const;
 
-    bool empty() const { return m_data == nullptr || m_width <= 0 || m_height <= 0; }
-    uint8_t* data() const { return m_data; }
-    int width() const { return m_width; }
-    int height() const { return m_height; }
-    int channels() const { return m_channels; }
-    int stride() const { return m_stride; }
-    size_t sizeBytes() const { return m_sizeBytes; }
-    FrameDAGPixelFormat format() const { return m_format; }
-    FrameDAGMemoryType memoryType() const { return m_memoryType; }
+    [[nodiscard]] FrameDAGImageView view() const;
 
-    static int channelsForFormat(FrameDAGPixelFormat fmt);
+    [[nodiscard]] bool empty() const noexcept {
+        return m_data == nullptr || m_width <= 0 || m_height <= 0;
+    }
+    [[nodiscard]] const uint8_t* data() const noexcept { return m_data; }
+    [[nodiscard]] uint8_t* data() noexcept { return m_data; }
+    [[nodiscard]] int width() const noexcept { return m_width; }
+    [[nodiscard]] int height() const noexcept { return m_height; }
+    [[nodiscard]] int channels() const noexcept { return m_channels; }
+    [[nodiscard]] int stride() const noexcept { return m_stride; }
+    [[nodiscard]] size_t sizeBytes() const noexcept { return m_sizeBytes; }
+    [[nodiscard]] FrameDAGPixelFormat format() const noexcept { return m_format; }
+    [[nodiscard]] FrameDAGMemoryType memoryType() const noexcept { return m_memoryType; }
+
+    [[nodiscard]] static int channelsForFormat(FrameDAGPixelFormat fmt) noexcept;
 
 private:
     uint8_t* m_data = nullptr;

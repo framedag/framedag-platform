@@ -8,18 +8,13 @@ add_library(framedag_ort STATIC
 target_include_directories(framedag_ort
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${FRAMEDAG_ORT_DIR}/include"
-)
-
-target_link_directories(framedag_ort
-  PUBLIC
-    "${FRAMEDAG_ORT_DIR}/lib"
+    "${FRAMEDAG_ORT_INCLUDE_DIR}"
 )
 
 target_link_libraries(framedag_ort
   PUBLIC
     framedag_infer
-    onnxruntime
+    "${FRAMEDAG_ORT_LIBRARY}"
     nlohmann_json::nlohmann_json
     Threads::Threads
 )

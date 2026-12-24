@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -16,20 +22,23 @@
 namespace {
 
 using json = nlohmann::json;
+using SteadyClock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
 
-int64_t nowMs()
+void copyErr(char* errBuf, size_t len, std::string_view msg)
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
+    if (!errBuf || len == 0) return;
+    const size_t n = std::min(len - 1, msg.size());
+    std::memcpy(errBuf, msg.data(), n);
+    errBuf[n] = '\0';
 }
 
-char* dupCString(const std::string& s)
+char* dupCString(std::string_view s)
 {
-    char* p = new char[s.size() + 1];
-    std::memcpy(p, s.data(), s.size());
+    auto p = std::make_unique<char[]>(s.size() + 1);
+    std::memcpy(p.get(), s.data(), s.size());
     p[s.size()] = '\0';
-    return p;
+    return p.release();
 }
 
 void releaseOutput(FrameDAGFrameContext* ctx)
@@ -48,7 +57,77 @@ json parseAnn(const char* s)
     return j;
 }
 
-double computeIoU(const double a[4], const double b[4])
+bool readNumber(const json& j, const char* key, double minVal, double maxVal, double& out)
+{
+    auto it = j.find(key);
+    if (it == j.end()) return true;
+    if (!it->is_number()) return false;
+    const double v = it->get<double>();
+    if (!std::isfinite(v) || v < minVal || v > maxVal) return false;
+    out = v;
+    return true;
+}
+
+bool readInt(const json& j, const char* key, int minVal, int maxVal, int& out)
+{
+    auto it = j.find(key);
+    if (it == j.end()) return true;
+    if (!it->is_number_integer() && !it->is_number_unsigned()) return false;
+    const int64_t v = it->get<int64_t>();
+    if (v < minVal || v > maxVal) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parseBBox(const json& det, std::array<double, 4>& box)
+{
+    if (!det.is_object()) return false;
+    auto it = det.find("bbox");
+    if (it == det.end() || !it->is_array() || it->size() != 4) return false;
+    for (size_t i = 0; i < box.size(); ++i) {
+        if (!(*it)[i].is_number()) return false;
+        const double v = (*it)[i].get<double>();
+        if (!std::isfinite(v)) return false;
+        box[i] = v;
+    }
+    return true;
+}
+
+bool safeNumber(const json& obj, const char* key, double& out)
+{
+    if (!obj.is_object()) return false;
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return false;
+    const double v = it->get<double>();
+    if (!std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+double numberOr(const json& obj, const char* key, double fallback)
+{
+    double v = fallback;
+    return safeNumber(obj, key, v) ? v : fallback;
+}
+
+int64_t integerOr(const json& obj, const char* key, int64_t fallback)
+{
+    if (!obj.is_object()) return fallback;
+    auto it = obj.find(key);
+    if (it == obj.end()) return fallback;
+    if (!it->is_number_integer() && !it->is_number_unsigned()) return fallback;
+    return it->get<int64_t>();
+}
+
+std::string stringOr(const json& obj, const char* key, std::string_view fallback)
+{
+    if (!obj.is_object()) return std::string(fallback);
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return std::string(fallback);
+    return it->get<std::string>();
+}
+
+double computeIoU(std::span<const double, 4> a, std::span<const double, 4> b)
 {
     const double x1 = std::max(a[0], b[0]);
     const double y1 = std::max(a[1], b[1]);
@@ -64,10 +143,10 @@ double computeIoU(const double a[4], const double b[4])
 // ---------- 1. track.bytetrack (two-stage high/low confidence IoU tracker) ----------
 struct Tracklet {
     int64_t id = 0;
-    double bbox[4] = {0, 0, 0, 0};
-    double vx = 0, vy = 0;
+    std::array<double, 4> bbox{0, 0, 0, 0};
+    double vx = 0;
+    double vy = 0;
     int lost = 0;
-    int classId = 0;
 };
 
 struct ByteTrackState {
@@ -78,93 +157,139 @@ struct ByteTrackState {
     std::vector<Tracklet> tracks;
 };
 
-void* btCreate() { return new ByteTrackState(); }
-void btDestroy(void* p) { delete static_cast<ByteTrackState*>(p); }
-int btConfigure(void* p, const char* cfgStr, char*, size_t)
+void* btCreate()
 {
-    auto* st = static_cast<ByteTrackState*>(p);
-    auto j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
-    if (!j.is_discarded() && j.is_object()) {
-        st->highThresh = j.value("track_thresh", st->highThresh);
-        st->matchIou = j.value("match_iou", st->matchIou);
-        st->maxLost = j.value("max_lost", st->maxLost);
+    try {
+        return std::make_unique<ByteTrackState>().release();
+    } catch (...) {
+        return nullptr;
     }
-    return 0;
 }
 
-int btProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
+void btDestroy(void* p)
 {
-    auto* st = static_cast<ByteTrackState*>(p);
-    json ann = parseAnn(ctx->annotations_json);
-
-    // Constant-velocity predict step
-    for (auto& t : st->tracks) {
-        t.bbox[0] += t.vx;
-        t.bbox[2] += t.vx;
-        t.bbox[1] += t.vy;
-        t.bbox[3] += t.vy;
-        t.lost += 1;
+    try {
+        delete static_cast<ByteTrackState*>(p);
+    } catch (...) {
     }
+}
 
-    std::vector<bool> trackUsed(st->tracks.size(), false);
-    auto& dets = ann["detections"];
+int btConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
+{
+    try {
+        auto* st = static_cast<ByteTrackState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
+            return -1;
+        }
+        const json j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
+        if (j.is_discarded() || !j.is_object()) {
+            copyErr(err, errLen, "invalid track.bytetrack config JSON");
+            return -1;
+        }
+        double highThresh = 0.5;
+        double matchIou = 0.3;
+        int maxLost = 30;
+        if (!readNumber(j, "track_thresh", 0.1, 0.99, highThresh) ||
+            !readNumber(j, "match_iou", 0.05, 0.9, matchIou) ||
+            !readInt(j, "max_lost", 1, 300, maxLost)) {
+            copyErr(err, errLen, "invalid track.bytetrack config field");
+            return -1;
+        }
+        st->highThresh = highThresh;
+        st->matchIou = matchIou;
+        st->maxLost = maxLost;
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("track.bytetrack configure failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "track.bytetrack configure failed: unknown error");
+        return -1;
+    }
+}
 
-    // Pass 1: high-confidence detections, Pass 2: remaining low-confidence detections
-    for (int pass = 0; pass < 2; ++pass) {
-        for (auto& d : dets) {
-            if (!d.contains("bbox") || d["bbox"].size() != 4) continue;
-            if (d.value("track_id", -1LL) > 0) continue;
-            const double score = d.value("score", 0.0);
-            if (pass == 0 && score < st->highThresh) continue;
-            if (pass == 1 && score >= st->highThresh) continue;
+int btProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
+{
+    try {
+        auto* st = static_cast<ByteTrackState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
+            return -1;
+        }
+        if (!ctx) {
+            copyErr(err, errLen, "empty frame context");
+            return -1;
+        }
+        json ann = parseAnn(ctx->annotations_json);
 
-            double box[4] = {
-                d["bbox"][0].get<double>(), d["bbox"][1].get<double>(),
-                d["bbox"][2].get<double>(), d["bbox"][3].get<double>()
-            };
-            int bestIdx = -1;
-            double bestIou = st->matchIou;
-            for (size_t i = 0; i < st->tracks.size(); ++i) {
-                if (trackUsed[i]) continue;
-                const double iou = computeIoU(box, st->tracks[i].bbox);
-                if (iou >= bestIou) {
-                    bestIou = iou;
-                    bestIdx = static_cast<int>(i);
+        for (auto& t : st->tracks) {
+            t.bbox[0] += t.vx;
+            t.bbox[2] += t.vx;
+            t.bbox[1] += t.vy;
+            t.bbox[3] += t.vy;
+            t.lost += 1;
+        }
+
+        std::vector<bool> trackUsed(st->tracks.size(), false);
+        auto& dets = ann["detections"];
+
+        for (int pass = 0; pass < 2; ++pass) {
+            for (auto& d : dets) {
+                std::array<double, 4> box{};
+                if (!parseBBox(d, box)) continue;
+                if (integerOr(d, "track_id", -1) > 0) continue;
+                const double score = numberOr(d, "score", 0.0);
+                if (pass == 0 && score < st->highThresh) continue;
+                if (pass == 1 && score >= st->highThresh) continue;
+
+                int bestIdx = -1;
+                double bestIou = st->matchIou;
+                for (size_t i = 0; i < st->tracks.size(); ++i) {
+                    if (trackUsed[i]) continue;
+                    const double iou = computeIoU(box, st->tracks[i].bbox);
+                    if (iou >= bestIou) {
+                        bestIou = iou;
+                        bestIdx = static_cast<int>(i);
+                    }
+                }
+                if (bestIdx >= 0) {
+                    auto& tr = st->tracks[static_cast<size_t>(bestIdx)];
+                    const double oldCx = (tr.bbox[0] + tr.bbox[2]) * 0.5;
+                    const double oldCy = (tr.bbox[1] + tr.bbox[3]) * 0.5;
+                    const double newCx = (box[0] + box[2]) * 0.5;
+                    const double newCy = (box[1] + box[3]) * 0.5;
+                    tr.vx = 0.5 * tr.vx + 0.5 * (newCx - oldCx);
+                    tr.vy = 0.5 * tr.vy + 0.5 * (newCy - oldCy);
+                    tr.bbox = box;
+                    tr.lost = 0;
+                    trackUsed[static_cast<size_t>(bestIdx)] = true;
+                    d["track_id"] = tr.id;
+                } else if (pass == 0) {
+                    Tracklet nt;
+                    nt.id = st->nextId++;
+                    nt.bbox = box;
+                    nt.lost = 0;
+                    d["track_id"] = nt.id;
+                    st->tracks.push_back(nt);
+                    trackUsed.push_back(true);
                 }
             }
-            if (bestIdx >= 0) {
-                auto& tr = st->tracks[bestIdx];
-                const double oldCx = (tr.bbox[0] + tr.bbox[2]) * 0.5;
-                const double oldCy = (tr.bbox[1] + tr.bbox[3]) * 0.5;
-                const double newCx = (box[0] + box[2]) * 0.5;
-                const double newCy = (box[1] + box[3]) * 0.5;
-                tr.vx = 0.5 * tr.vx + 0.5 * (newCx - oldCx);
-                tr.vy = 0.5 * tr.vy + 0.5 * (newCy - oldCy);
-                std::memcpy(tr.bbox, box, sizeof(box));
-                tr.lost = 0;
-                trackUsed[bestIdx] = true;
-                d["track_id"] = tr.id;
-            } else if (pass == 0) {
-                Tracklet nt;
-                nt.id = st->nextId++;
-                std::memcpy(nt.bbox, box, sizeof(box));
-                nt.classId = d.value("class_id", 0);
-                nt.lost = 0;
-                d["track_id"] = nt.id;
-                st->tracks.push_back(nt);
-                trackUsed.push_back(true);
-            }
         }
+
+        std::erase_if(st->tracks,
+                      [st](const Tracklet& t) { return t.lost > st->maxLost; });
+
+        ctx->out_annotations_json = dupCString(ann.dump());
+        ctx->release_output = releaseOutput;
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("track.bytetrack failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "track.bytetrack failed: unknown error");
+        return -1;
     }
-
-    st->tracks.erase(
-        std::remove_if(st->tracks.begin(), st->tracks.end(),
-                       [st](const Tracklet& t) { return t.lost > st->maxLost; }),
-        st->tracks.end());
-
-    ctx->out_annotations_json = dupCString(ann.dump());
-    ctx->release_output = releaseOutput;
-    return 0;
 }
 
 // ---------- 2. rule.polygon_zone (intrusion & debounce rule) ----------
@@ -190,77 +315,189 @@ struct ZoneDef {
 
 struct ZoneRuleState {
     std::vector<ZoneDef> zones;
+    json zonesJson = json::array();
     int debounceMs = 1500;
-    std::unordered_map<std::string, int64_t> lastAlertMs;
+    std::unordered_map<std::string, SteadyClock::time_point> lastAlertAt;
 };
 
-void* zrCreate() { return new ZoneRuleState(); }
-void zrDestroy(void* p) { delete static_cast<ZoneRuleState*>(p); }
-int zrConfigure(void* p, const char* cfgStr, char*, size_t)
+void* zrCreate()
 {
-    auto* st = static_cast<ZoneRuleState*>(p);
-    auto j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
-    if (!j.is_discarded() && j.is_object()) {
-        st->debounceMs = j.value("debounce_ms", st->debounceMs);
-        if (j.contains("zones") && j["zones"].is_array()) {
-            st->zones.clear();
-            for (const auto& zj : j["zones"]) {
-                if (!zj.is_object() || !zj.contains("points") || !zj["points"].is_array()) continue;
-                ZoneDef zd;
-                zd.name = zj.value("name", "zone");
-                for (const auto& pt : zj["points"]) {
-                    if (pt.is_array() && pt.size() == 2) {
-                        zd.points.emplace_back(pt[0].get<double>(), pt[1].get<double>());
-                    }
-                }
-                if (zd.points.size() >= 3) {
-                    st->zones.push_back(std::move(zd));
-                }
-            }
-        }
+    try {
+        return std::make_unique<ZoneRuleState>().release();
+    } catch (...) {
+        return nullptr;
     }
-    return 0;
 }
 
-int zrProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
+void zrDestroy(void* p)
 {
-    auto* st = static_cast<ZoneRuleState*>(p);
-    json ann = parseAnn(ctx->annotations_json);
-    const int64_t ts = nowMs();
-
-    json activeZones = json::array();
-    for (const auto& z : st->zones) {
-        json pts = json::array();
-        for (const auto& [x, y] : z.points) pts.push_back(json::array({x, y}));
-        activeZones.push_back(json{{"name", z.name}, {"points", pts}});
+    try {
+        delete static_cast<ZoneRuleState*>(p);
+    } catch (...) {
     }
-    ann["zones"] = activeZones;
+}
 
-    for (const auto& z : st->zones) {
-        for (const auto& d : ann["detections"]) {
-            if (!d.contains("bbox") || d["bbox"].size() != 4) continue;
-            const double cx = (d["bbox"][0].get<double>() + d["bbox"][2].get<double>()) * 0.5;
-            const double cy = (d["bbox"][1].get<double>() + d["bbox"][3].get<double>()) * 0.5;
-            if (pointInPolygon(cx, cy, z.points)) {
-                const std::string key = z.name + ":" + std::to_string(d.value("track_id", -1LL));
-                const int64_t prev = st->lastAlertMs[key];
-                if (prev == 0 || ts - prev >= st->debounceMs) {
-                    st->lastAlertMs[key] = ts;
+int zrConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
+{
+    try {
+        auto* st = static_cast<ZoneRuleState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
+            return -1;
+        }
+        const json j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
+        if (j.is_discarded() || !j.is_object()) {
+            copyErr(err, errLen, "invalid rule.polygon_zone config JSON");
+            return -1;
+        }
+        int debounceMs = 1500;
+        if (!readInt(j, "debounce_ms", 0, 60000, debounceMs)) {
+            copyErr(err, errLen, "invalid rule.polygon_zone debounce_ms");
+            return -1;
+        }
+        std::vector<ZoneDef> zones;
+        json zonesJson = json::array();
+        if (j.contains("zones")) {
+            const auto& zjArr = j["zones"];
+            if (!zjArr.is_array()) {
+                copyErr(err, errLen, "zones must be an array");
+                return -1;
+            }
+            for (const auto& zj : zjArr) {
+                if (!zj.is_object() || !zj.contains("points") || !zj["points"].is_array()) {
+                    copyErr(err, errLen, "zone requires an object with points array");
+                    return -1;
+                }
+                ZoneDef zd;
+                if (zj.contains("name")) {
+                    if (!zj["name"].is_string()) {
+                        copyErr(err, errLen, "zone name must be a string");
+                        return -1;
+                    }
+                    zd.name = zj["name"].get<std::string>();
+                } else {
+                    zd.name = "zone";
+                }
+                json ptsJson = json::array();
+                for (const auto& pt : zj["points"]) {
+                    if (!pt.is_array() || pt.size() != 2 || !pt[0].is_number() ||
+                        !pt[1].is_number()) {
+                        copyErr(err, errLen, "zone point must be [x, y] numbers");
+                        return -1;
+                    }
+                    const double x = pt[0].get<double>();
+                    const double y = pt[1].get<double>();
+                    if (!std::isfinite(x) || !std::isfinite(y)) {
+                        copyErr(err, errLen, "zone point must be finite");
+                        return -1;
+                    }
+                    zd.points.emplace_back(x, y);
+                    ptsJson.push_back(json::array({x, y}));
+                }
+                if (zd.points.size() < 3) {
+                    copyErr(err, errLen, "zone requires at least 3 points");
+                    return -1;
+                }
+                zonesJson.push_back(json{{"name", zd.name}, {"points", ptsJson}});
+                zones.push_back(std::move(zd));
+            }
+        }
+        st->debounceMs = debounceMs;
+        st->zones = std::move(zones);
+        st->zonesJson = std::move(zonesJson);
+        st->lastAlertAt.clear();
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("rule.polygon_zone configure failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "rule.polygon_zone configure failed: unknown error");
+        return -1;
+    }
+}
+
+int zrProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
+{
+    try {
+        auto* st = static_cast<ZoneRuleState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
+            return -1;
+        }
+        if (!ctx) {
+            copyErr(err, errLen, "empty frame context");
+            return -1;
+        }
+        json ann = parseAnn(ctx->annotations_json);
+        const auto now = SteadyClock::now();
+        const auto debounce = std::chrono::milliseconds(st->debounceMs);
+        if (st->debounceMs <= 0) {
+            st->lastAlertAt.clear();
+        } else {
+            std::erase_if(st->lastAlertAt, [&](const auto& kv) {
+                return now - kv.second >= debounce;
+            });
+        }
+
+        ann["zones"] = st->zonesJson;
+
+        const auto& dets = ann["detections"];
+        for (const auto& z : st->zones) {
+            size_t detIndex = 0;
+            for (const auto& d : dets) {
+                const size_t currentIndex = detIndex++;
+                std::array<double, 4> box{};
+                if (!parseBBox(d, box)) continue;
+                const double cx = (box[0] + box[2]) * 0.5;
+                const double cy = (box[1] + box[3]) * 0.5;
+                if (!pointInPolygon(cx, cy, z.points)) continue;
+
+                const int64_t trackId = integerOr(d, "track_id", -1);
+                std::string key;
+                if (trackId > 0) {
+                    key = z.name + ":track:" + std::to_string(trackId);
+                } else {
+                    const std::string detId = stringOr(d, "id", "");
+                    if (!detId.empty()) {
+                        key = z.name + ":untracked:" + detId;
+                    } else {
+                        key = z.name + ":untracked_idx:" + std::to_string(currentIndex);
+                    }
+                }
+
+                bool due = true;
+                if (st->debounceMs > 0) {
+                    auto it = st->lastAlertAt.find(key);
+                    due = (it == st->lastAlertAt.end()) ||
+                          (now - it->second >= debounce);
+                    if (due) st->lastAlertAt[key] = now;
+                }
+                if (due) {
                     ann["events"].push_back(json{
                         {"kind", "zone_intrusion"},
                         {"severity", "warning"},
-                        {"label", d.value("label", "object")},
-                        {"confidence", d.value("score", 0.0)},
-                        {"payload", {{"zone", z.name}, {"track_id", d.value("track_id", -1LL)}, {"cx", cx}, {"cy", cy}}},
+                        {"label", stringOr(d, "label", "object")},
+                        {"confidence", numberOr(d, "score", 0.0)},
+                        {"payload",
+                         {{"zone", z.name},
+                          {"track_id", trackId},
+                          {"cx", cx},
+                          {"cy", cy}}},
                     });
                 }
             }
         }
-    }
 
-    ctx->out_annotations_json = dupCString(ann.dump());
-    ctx->release_output = releaseOutput;
-    return 0;
+        ctx->out_annotations_json = dupCString(ann.dump());
+        ctx->release_output = releaseOutput;
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("rule.polygon_zone failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "rule.polygon_zone failed: unknown error");
+        return -1;
+    }
 }
 
 // ---------- 3. sink.hard_example (active learning sampler) ----------
@@ -268,58 +505,120 @@ struct HardExState {
     double minConf = 0.25;
     double maxConf = 0.65;
     int maxPerMin = 12;
-    int64_t windowStartMs = 0;
+    bool windowActive = false;
+    SteadyClock::time_point windowStart{};
     int windowCount = 0;
 };
 
-void* heCreate() { return new HardExState(); }
-void heDestroy(void* p) { delete static_cast<HardExState*>(p); }
-int heConfigure(void* p, const char* cfgStr, char*, size_t)
+void* heCreate()
 {
-    auto* st = static_cast<HardExState*>(p);
-    auto j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
-    if (!j.is_discarded() && j.is_object()) {
-        st->minConf = j.value("min_conf", st->minConf);
-        st->maxConf = j.value("max_conf", st->maxConf);
-        st->maxPerMin = j.value("max_per_min", st->maxPerMin);
+    try {
+        return std::make_unique<HardExState>().release();
+    } catch (...) {
+        return nullptr;
     }
-    return 0;
 }
-int heProcess(void* p, FrameDAGFrameContext* ctx, char*, size_t)
+
+void heDestroy(void* p)
 {
-    auto* st = static_cast<HardExState*>(p);
-    json ann = parseAnn(ctx->annotations_json);
-    const int64_t ts = nowMs();
-    if (st->windowStartMs == 0 || ts - st->windowStartMs >= 60000) {
-        st->windowStartMs = ts;
-        st->windowCount = 0;
+    try {
+        delete static_cast<HardExState*>(p);
+    } catch (...) {
     }
+}
 
-    bool flagged = false;
-    std::string reason;
-    for (const auto& d : ann["detections"]) {
-        const double sc = d.value("score", 0.0);
-        if (sc >= st->minConf && sc <= st->maxConf) {
-            flagged = true;
-            reason = "uncertain_confidence";
-            break;
+int heConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
+{
+    try {
+        auto* st = static_cast<HardExState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
+            return -1;
         }
+        const json j = cfgStr ? json::parse(cfgStr, nullptr, false) : json::object();
+        if (j.is_discarded() || !j.is_object()) {
+            copyErr(err, errLen, "invalid sink.hard_example config JSON");
+            return -1;
+        }
+        double minConf = 0.25;
+        double maxConf = 0.65;
+        int maxPerMin = 12;
+        if (!readNumber(j, "min_conf", 0.0, 1.0, minConf) ||
+            !readNumber(j, "max_conf", 0.0, 1.0, maxConf) ||
+            !readInt(j, "max_per_min", 1, 120, maxPerMin)) {
+            copyErr(err, errLen, "invalid sink.hard_example config field");
+            return -1;
+        }
+        if (minConf > maxConf) {
+            copyErr(err, errLen, "min_conf must not exceed max_conf");
+            return -1;
+        }
+        st->minConf = minConf;
+        st->maxConf = maxConf;
+        st->maxPerMin = maxPerMin;
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("sink.hard_example configure failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "sink.hard_example configure failed: unknown error");
+        return -1;
     }
-    if (flagged && st->windowCount < st->maxPerMin) {
-        ++st->windowCount;
-        ann["hard_example"] = true;
-        ann["hard_example_reason"] = reason;
-    }
+}
 
-    ctx->out_annotations_json = dupCString(ann.dump());
-    ctx->release_output = releaseOutput;
-    return 0;
+int heProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
+{
+    try {
+        auto* st = static_cast<HardExState*>(p);
+        if (!st) {
+            copyErr(err, errLen, "null operator state");
+            return -1;
+        }
+        if (!ctx) {
+            copyErr(err, errLen, "empty frame context");
+            return -1;
+        }
+        json ann = parseAnn(ctx->annotations_json);
+        const auto now = SteadyClock::now();
+        if (!st->windowActive || now - st->windowStart >= 1min) {
+            st->windowStart = now;
+            st->windowCount = 0;
+            st->windowActive = true;
+        }
+
+        bool flagged = false;
+        std::string reason;
+        for (const auto& d : ann["detections"]) {
+            if (!d.is_object()) continue;
+            const double sc = numberOr(d, "score", 0.0);
+            if (sc >= st->minConf && sc <= st->maxConf) {
+                flagged = true;
+                reason = "uncertain_confidence";
+                break;
+            }
+        }
+        if (flagged && st->windowCount < st->maxPerMin) {
+            ++st->windowCount;
+            ann["hard_example"] = true;
+            ann["hard_example_reason"] = reason;
+        }
+
+        ctx->out_annotations_json = dupCString(ann.dump());
+        ctx->release_output = releaseOutput;
+        return 0;
+    } catch (const std::exception& ex) {
+        copyErr(err, errLen, std::string("sink.hard_example failed: ") + ex.what());
+        return -1;
+    } catch (...) {
+        copyErr(err, errLen, "sink.hard_example failed: unknown error");
+        return -1;
+    }
 }
 
 static const FrameDAGOperatorPort kFrameIn[] = {{"frame", "frame"}};
 static const FrameDAGOperatorPort kFrameOut[] = {{"frame", "frame"}};
 
-static const char* kBtSchema = R"JSON({
+static constexpr char kBtSchema[] = R"JSON({
   "type": "object",
   "properties": {
     "track_thresh": { "type": "number", "title": "高置信度阈值", "default": 0.5, "minimum": 0.1, "maximum": 0.99 },
@@ -328,7 +627,7 @@ static const char* kBtSchema = R"JSON({
   }
 })JSON";
 
-static const char* kZrSchema = R"JSON({
+static constexpr char kZrSchema[] = R"JSON({
   "type": "object",
   "properties": {
     "debounce_ms": { "type": "integer", "title": "告警防抖(ms)", "default": 1500, "minimum": 0, "maximum": 60000 },
@@ -340,7 +639,7 @@ static const char* kZrSchema = R"JSON({
   }
 })JSON";
 
-static const char* kHeSchema = R"JSON({
+static constexpr char kHeSchema[] = R"JSON({
   "type": "object",
   "properties": {
     "min_conf": { "type": "number", "title": "最低采集置信度", "default": 0.25, "minimum": 0.0, "maximum": 1.0 },
@@ -394,7 +693,7 @@ extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGOperatorDescriptorV1* framedag_r
     size_t* out_count)
 {
     if (out_count) {
-        *out_count = sizeof(kOperators) / sizeof(kOperators[0]);
+        *out_count = std::size(kOperators);
     }
     return kOperators;
 }

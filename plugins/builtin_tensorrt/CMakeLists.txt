@@ -46,17 +46,17 @@ find_library(FRAMEDAG_TENSORRT_NVONNXPARSER_LIBRARY
 find_path(FRAMEDAG_CUDA_INCLUDE_DIR
   NAMES cuda_runtime_api.h
   HINTS
-    "/usr/local/cuda/include"
-    "/usr/local/cuda-13.4/include"
     "$ENV{CUDA_HOME}/include"
+    "/usr/local/cuda/include"
+    "/usr/include"
 )
 find_library(FRAMEDAG_CUDART_LIBRARY
   NAMES cudart
   HINTS
-    "/usr/local/cuda/lib64"
-    "/usr/local/cuda-13.4/lib64"
     "$ENV{CUDA_HOME}/lib64"
+    "/usr/local/cuda/lib64"
     "/usr/lib/x86_64-linux-gnu"
+    "/usr/lib"
 )
 
 if(NOT (FRAMEDAG_TENSORRT_INCLUDE_DIR AND FRAMEDAG_TENSORRT_ONNX_PARSER_INCLUDE_DIR AND

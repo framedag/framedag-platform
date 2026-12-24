@@ -1,23 +1,49 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
 #include <opencv2/imgproc.hpp>
-#include <thread>
 
 #include <nlohmann/json.hpp>
 
 #include "PluginLoader.h"
+#include "test_support.h"
+
+namespace {
+
+using namespace framedag_test;
+using namespace std::chrono_literals;
+
+bool processDeadOrZombie(int pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    if (!stat) return true;
+    std::string line;
+    if (!std::getline(stat, line)) return true;
+    const auto rparen = line.rfind(')');
+    return rparen != std::string::npos && rparen + 2 < line.size() && line[rparen + 2] == 'Z';
+}
+
+} // namespace
 
 TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
-    loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
+    const int loaded = loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
+    ASSERT_GE(loaded, 1) << (errors.empty() ? "" : errors.front());
     const auto* op = loader.findOperator("python.sandbox_op");
     ASSERT_NE(op, nullptr) << "python.sandbox_op not loaded";
 
-    void* handle = op->create();
-    ASSERT_NE(handle, nullptr);
+    PluginHandle handle = PluginHandle::create(op);
+    ASSERT_NE(handle.get(), nullptr);
 
     nlohmann::json cfg = {
         {"operator", "edge_defect_py"},
@@ -26,56 +52,56 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
         {"min_area", 200},
         {"timeout_ms", 3000},
     };
-    char err[512] = {};
-    ASSERT_EQ(op->configure(handle, cfg.dump().c_str(), err, sizeof(err)), 0) << err;
+    std::array<char, 512> err{};
+    ASSERT_EQ(op->configure(handle.get(), cfg.dump().c_str(), err.data(), err.size()), 0)
+        << err.data();
 
     // 1080p BGR8 test frame with bright defect rectangle
     cv::Mat frame(1080, 1920, CV_8UC3, cv::Scalar(20, 20, 20));
     cv::rectangle(frame, cv::Rect(300, 240, 160, 120), cv::Scalar(255, 255, 255), -1);
 
-    auto runOnce = [&](nlohmann::json& outAnn) -> bool {
-        FrameDAGFrameContext ctx{};
-        ctx.frame_id = 1;
-        ctx.image.data = frame.data;
-        ctx.image.width = frame.cols;
-        ctx.image.height = frame.rows;
-        ctx.image.stride = static_cast<int32_t>(frame.step);
-        ctx.image.channels = 3;
-        ctx.image.format = FRAMEDAG_PIX_BGR8;
+    std::string lastError;
+    auto runOnce = [&]() -> std::optional<nlohmann::json> {
         std::string initAnn = R"({"detections":[],"events":[]})";
-        ctx.annotations_json = initAnn.c_str();
-
-        char perr[512] = {};
-        const int rc = op->process(handle, &ctx, perr, sizeof(perr));
+        FrameDAGFrameContext ctx =
+            makeFrameContext(makeImageView(frame), 1, 0, nullptr, initAnn.c_str());
+        ApiOutputGuard outGuard(ctx);
+        std::array<char, 512> perr{};
+        const int rc = op->process(handle.get(), &ctx, perr.data(), perr.size());
         if (rc != 0) {
-            ADD_FAILURE() << "python.sandbox_op failed: " << perr;
-            return false;
+            lastError = perr.data();
+            return std::nullopt;
         }
-        outAnn = nlohmann::json::parse(ctx.out_annotations_json ? ctx.out_annotations_json : "{}",
-                                       nullptr, false);
-        if (ctx.release_output) {
-            ctx.release_output(&ctx);
+        if (!ctx.out_annotations_json) {
+            lastError = "plugin returned null out_annotations_json";
+            return std::nullopt;
         }
-        return !outAnn.is_discarded();
+        auto outAnn = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
+        if (outAnn.is_discarded()) {
+            lastError = "plugin returned invalid annotations JSON";
+            return std::nullopt;
+        }
+        return outAnn;
     };
 
-    nlohmann::json ann1;
-    ASSERT_TRUE(runOnce(ann1));
-    EXPECT_GE(ann1["detections"].size(), 1u) << ann1.dump();
-    const int pid1 = ann1.value("python_sandbox_pid", -1);
-    ASSERT_GT(pid1, 0) << ann1.dump();
+    auto ann1 = runOnce();
+    ASSERT_TRUE(ann1.has_value()) << lastError;
+    EXPECT_GE((*ann1)["detections"].size(), 1u) << ann1->dump();
+    const int pid1 = ann1->value("python_sandbox_pid", -1);
+    ASSERT_GT(pid1, 0) << ann1->dump();
 
     // Kill the Python worker subprocess abruptly with SIGKILL
     ASSERT_EQ(kill(pid1, SIGKILL), 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    ASSERT_TRUE(pollFor(2s, [&] { return processDeadOrZombie(pid1); }, 10ms))
+        << "Python worker process did not exit after SIGKILL";
 
     // Next call must automatically respawn the Python worker
-    nlohmann::json ann2;
-    ASSERT_TRUE(runOnce(ann2));
-    const int pid2 = ann2.value("python_sandbox_pid", -1);
+    auto ann2 = runOnce();
+    ASSERT_TRUE(ann2.has_value()) << lastError;
+    const int pid2 = ann2->value("python_sandbox_pid", -1);
     EXPECT_GT(pid2, 0);
     EXPECT_NE(pid2, pid1);
-    EXPECT_GE(ann2.value("python_sandbox_restarts", 0), 1);
+    EXPECT_GE(ann2->value("python_sandbox_restarts", 0), 1);
 
     // Switch dynamically to color_anomaly_py
     nlohmann::json cfg2 = {
@@ -83,73 +109,57 @@ TEST(PythonSandboxTest, ZeroCopyShmAndCrashAutoRestart) {
         {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
         {"min_area", 200},
     };
-    ASSERT_EQ(op->configure(handle, cfg2.dump().c_str(), err, sizeof(err)), 0) << err;
-    nlohmann::json ann3;
-    ASSERT_TRUE(runOnce(ann3));
-
-    op->destroy(handle);
+    ASSERT_EQ(op->configure(handle.get(), cfg2.dump().c_str(), err.data(), err.size()), 0)
+        << err.data();
+    auto ann3 = runOnce();
+    ASSERT_TRUE(ann3.has_value()) << lastError;
 }
 
 TEST(PythonSandboxTest, MultiInputViewsTransferAndProbeOperator) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
-    loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
+    const int loaded = loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
+    ASSERT_GE(loaded, 1) << (errors.empty() ? "" : errors.front());
     const auto* op = loader.findOperator("python.sandbox_op");
     ASSERT_NE(op, nullptr) << "python.sandbox_op not loaded";
 
-    void* handle = op->create();
-    ASSERT_NE(handle, nullptr);
+    PluginHandle handle = PluginHandle::create(op);
+    ASSERT_NE(handle.get(), nullptr);
     nlohmann::json cfg = {
         {"operator", "multi_input_probe_py"},
         {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
         {"max_inputs", 2},
         {"timeout_ms", 5000},
     };
-    char err[512] = {};
-    ASSERT_EQ(op->configure(handle, cfg.dump().c_str(), err, sizeof(err)), 0) << err;
+    std::array<char, 512> err{};
+    ASSERT_EQ(op->configure(handle.get(), cfg.dump().c_str(), err.data(), err.size()), 0)
+        << err.data();
 
     cv::Mat left(120, 160, CV_8UC3, cv::Scalar(20, 40, 60));
     cv::rectangle(left, cv::Rect(20, 20, 60, 40), cv::Scalar(230, 220, 210), -1);
     cv::Mat right(140, 200, CV_8UC3, cv::Scalar(110, 30, 10));
     cv::rectangle(right, cv::Rect(80, 50, 60, 50), cv::Scalar(30, 240, 40), -1);
 
-    auto makeView = [](cv::Mat& m) {
-        FrameDAGImageView v{};
-        v.data = m.data;
-        v.width = m.cols;
-        v.height = m.rows;
-        v.channels = m.channels();
-        v.stride = static_cast<int32_t>(m.step);
-        v.format = FRAMEDAG_PIX_BGR8;
-        v.memory_type = FRAMEDAG_MEM_HOST_CPU;
-        return v;
-    };
-    FrameDAGInputView inputs[2]{};
-    inputs[0].name = "cam_left";
-    inputs[0].stream_id = "stream-left";
-    inputs[0].frame_id = 7;
-    inputs[0].timestamp_ns = 7000000;
-    inputs[0].image = makeView(left);
-    inputs[1].name = "cam_right";
-    inputs[1].stream_id = "stream-right";
-    inputs[1].frame_id = 9;
-    inputs[1].timestamp_ns = 9000000;
-    inputs[1].image = makeView(right);
+    std::array<FrameDAGInputView, 2> inputs{};
+    inputs[0] = makeInputView("cam_left", "stream-left", 7, 7000000,
+                              makeImageView(left));
+    inputs[1] = makeInputView("cam_right", "stream-right", 9, 9000000,
+                              makeImageView(right));
 
     std::string inAnn = R"({"detections":[],"events":[]})";
-    FrameDAGFrameContext ctx{};
-    ctx.frame_id = 7;
-    ctx.timestamp_ns = 7000000;
-    ctx.stream_id = "stream-left";
-    ctx.image = inputs[0].image;
-    ctx.annotations_json = inAnn.c_str();
-    ctx.inputs = inputs;
-    ctx.input_count = 2;
+    FrameDAGFrameContext ctx =
+        makeFrameContext(inputs[0].image, 7, 7000000, "stream-left", inAnn.c_str());
+    const std::span<FrameDAGInputView> inputSpan(inputs);
+    ctx.inputs = inputSpan.data();
+    ctx.input_count = inputSpan.size();
 
-    ASSERT_EQ(op->process(handle, &ctx, err, sizeof(err)), 0) << err;
-    ASSERT_NE(ctx.out_annotations_json, nullptr);
-    auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
-    if (ctx.release_output) ctx.release_output(&ctx);
+    nlohmann::json ann;
+    {
+        ApiOutputGuard outGuard(ctx);
+        ASSERT_EQ(op->process(handle.get(), &ctx, err.data(), err.size()), 0) << err.data();
+        ASSERT_NE(ctx.out_annotations_json, nullptr);
+        ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
+    }
     ASSERT_FALSE(ann.is_discarded());
     ASSERT_TRUE(ann.contains("multi_input_probe"));
     const auto& probe = ann["multi_input_probe"];
@@ -179,17 +189,14 @@ TEST(PythonSandboxTest, MultiInputViewsTransferAndProbeOperator) {
 
     // Exceeding max_inputs must fail with a clear error instead of corrupting SHM.
     cfg["max_inputs"] = 1;
-    ASSERT_EQ(op->configure(handle, cfg.dump().c_str(), err, sizeof(err)), 0) << err;
-    ctx = FrameDAGFrameContext{};
-    ctx.frame_id = 7;
-    ctx.stream_id = "stream-left";
-    ctx.image = inputs[0].image;
-    ctx.annotations_json = inAnn.c_str();
-    ctx.inputs = inputs;
-    ctx.input_count = 2;
-    char perr[512] = {};
-    EXPECT_NE(op->process(handle, &ctx, perr, sizeof(perr)), 0);
-    EXPECT_NE(std::string(perr).find("max_inputs"), std::string::npos) << perr;
-
-    op->destroy(handle);
+    ASSERT_EQ(op->configure(handle.get(), cfg.dump().c_str(), err.data(), err.size()), 0)
+        << err.data();
+    FrameDAGFrameContext tooManyCtx =
+        makeFrameContext(inputs[0].image, 7, 0, "stream-left", inAnn.c_str());
+    tooManyCtx.inputs = inputSpan.data();
+    tooManyCtx.input_count = inputSpan.size();
+    ApiOutputGuard tooManyGuard(tooManyCtx);
+    std::array<char, 512> perr{};
+    EXPECT_NE(op->process(handle.get(), &tooManyCtx, perr.data(), perr.size()), 0);
+    EXPECT_NE(std::string(perr.data()).find("max_inputs"), std::string::npos) << perr.data();
 }

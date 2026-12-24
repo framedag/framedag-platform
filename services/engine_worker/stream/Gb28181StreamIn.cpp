@@ -3,13 +3,18 @@
 
 #include "Gb28181StreamIn.h"
 
+#include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -41,7 +46,64 @@ int avioReadPacket(void* opaque, uint8_t* buf, int bufSize) {
     return h->readFn(buf, bufSize);
 }
 
+struct AvFreeDeleter {
+    void operator()(uint8_t* p) const noexcept { av_free(p); }
+};
+
+struct AvioContextDeleter {
+    void operator()(AVIOContext* ctx) const noexcept {
+        if (!ctx) return;
+        av_freep(&ctx->buffer);
+        avio_context_free(&ctx);
+    }
+};
+
+struct AvFormatContextDeleter {
+    void operator()(AVFormatContext* ctx) const noexcept {
+        if (!ctx) return;
+        avformat_close_input(&ctx);
+    }
+};
+
+struct AvPacketDeleter {
+    void operator()(AVPacket* pkt) const noexcept {
+        if (!pkt) return;
+        av_packet_free(&pkt);
+    }
+};
+
+using AvBufferPtr = std::unique_ptr<uint8_t, AvFreeDeleter>;
+using AvioContextPtr = std::unique_ptr<AVIOContext, AvioContextDeleter>;
+using AvFormatContextPtr = std::unique_ptr<AVFormatContext, AvFormatContextDeleter>;
+using AvPacketPtr = std::unique_ptr<AVPacket, AvPacketDeleter>;
+
 } // namespace
+
+Gb28181StreamIn::SocketFd::SocketFd(int fd) : m_fd(fd) {}
+
+Gb28181StreamIn::SocketFd::~SocketFd() {
+    reset();
+}
+
+Gb28181StreamIn::SocketFd::SocketFd(SocketFd&& other) noexcept : m_fd(other.release()) {}
+
+Gb28181StreamIn::SocketFd& Gb28181StreamIn::SocketFd::operator=(SocketFd&& other) noexcept {
+    if (this != &other) {
+        reset(other.release());
+    }
+    return *this;
+}
+
+int Gb28181StreamIn::SocketFd::release() {
+    const int fd = m_fd;
+    m_fd = -1;
+    return fd;
+}
+
+void Gb28181StreamIn::SocketFd::reset(int fd) {
+    if (m_fd >= 0) ::close(m_fd);
+    m_fd = fd;
+}
 
 Gb28181StreamIn::Gb28181StreamIn(StreamConfig cfg) : m_cfg(std::move(cfg)) {
     m_bindIp = m_cfg.extra.value("bind_ip", "0.0.0.0");
@@ -129,10 +191,11 @@ bool Gb28181StreamIn::prepareSocket(std::string& errorOut) {
         errorOut = "Failed to create GB28181 media socket";
         return false;
     }
+    SocketFd sock(fd);
     int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    ::setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     int rcvBuf = 2 * 1024 * 1024;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    ::setsockopt(sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -143,24 +206,22 @@ bool Gb28181StreamIn::prepareSocket(std::string& errorOut) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     }
 
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ::close(fd);
+    if (::bind(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         errorOut = "Failed to bind GB28181 media socket on " + m_bindIp + ":" +
                    std::to_string(m_preferredPort);
         return false;
     }
-    if (m_useTcp && ::listen(fd, 1) < 0) {
-        ::close(fd);
+    if (m_useTcp && ::listen(sock.get(), 1) < 0) {
         errorOut = "Failed to listen on GB28181 TCP socket";
         return false;
     }
 
     sockaddr_in actual{};
     socklen_t alen = sizeof(actual);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&actual), &alen) == 0) {
+    if (::getsockname(sock.get(), reinterpret_cast<sockaddr*>(&actual), &alen) == 0) {
         m_boundPort.store(ntohs(actual.sin_port), std::memory_order_release);
     }
-    m_listenFd = fd;
+    m_listenFd = std::move(sock);
     m_socketPrepared.store(true, std::memory_order_release);
     return true;
 }
@@ -173,29 +234,30 @@ bool Gb28181StreamIn::start() {
         m_running.store(false, std::memory_order_release);
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(m_psMutex);
+        m_psBuf.clear();
+        m_psHead = 0;
+    }
     m_rtpPackets.store(0, std::memory_order_release);
     m_decodedFrames.store(0, std::memory_order_release);
     emitState("connecting", 0, 0, 0, 0, "mpeg-ps", "");
 
-    m_recvThread = std::thread([this] { recvLoop(); });
-    m_decodeThread = std::thread([this] { decodeLoop(); });
+    m_recvThread = std::jthread([this](std::stop_token st) { recvLoop(st); });
+    m_decodeThread = std::jthread([this](std::stop_token st) { decodeLoop(st); });
     return true;
 }
 
 void Gb28181StreamIn::closeSockets() {
-    if (m_clientFd >= 0) {
-        ::close(m_clientFd);
-        m_clientFd = -1;
-    }
-    if (m_listenFd >= 0) {
-        ::close(m_listenFd);
-        m_listenFd = -1;
-    }
+    m_clientFd.reset();
+    m_listenFd.reset();
     m_socketPrepared.store(false, std::memory_order_release);
 }
 
 void Gb28181StreamIn::stop() {
     const bool wasRunning = m_running.exchange(false, std::memory_order_acq_rel);
+    if (m_recvThread.joinable()) m_recvThread.request_stop();
+    if (m_decodeThread.joinable()) m_decodeThread.request_stop();
     m_psCv.notify_all();
     if (m_recvThread.joinable()) m_recvThread.join();
     if (m_decodeThread.joinable()) m_decodeThread.join();
@@ -205,98 +267,146 @@ void Gb28181StreamIn::stop() {
     }
 }
 
+void Gb28181StreamIn::compactPsBufferLocked() {
+    if (m_psHead == 0) return;
+    if (m_psHead >= m_psBuf.size()) {
+        m_psBuf.clear();
+        m_psHead = 0;
+    } else if (m_psHead >= 64 * 1024 && m_psHead * 2 >= m_psBuf.size()) {
+        m_psBuf.erase(m_psBuf.begin(),
+                      m_psBuf.begin() + static_cast<std::ptrdiff_t>(m_psHead));
+        m_psHead = 0;
+    }
+}
+
 void Gb28181StreamIn::pushPsChunk(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
+    if (len > kMaxPsBufBytes) {
+        data += len - kMaxPsBufBytes;
+        len = kMaxPsBufBytes;
+    }
     std::lock_guard<std::mutex> lock(m_psMutex);
-    while (m_psBuf.size() + len > kMaxPsBufBytes && !m_psBuf.empty()) {
-        const size_t drop = std::min(m_psBuf.size(), len);
-        m_psBuf.erase(m_psBuf.begin(), m_psBuf.begin() + static_cast<ptrdiff_t>(drop));
+    if (m_psHead == m_psBuf.size()) {
+        m_psBuf.clear();
+        m_psHead = 0;
+    }
+    const size_t avail = psBufferedBytesLocked();
+    if (avail + len > kMaxPsBufBytes) {
+        const size_t drop = std::min(avail, avail + len - kMaxPsBufBytes);
+        m_psHead += drop;
+        compactPsBufferLocked();
     }
     m_psBuf.insert(m_psBuf.end(), data, data + len);
     m_psCv.notify_all();
 }
 
 int Gb28181StreamIn::readPsBytes(uint8_t* dst, int maxBytes) {
+    if (!dst || maxBytes <= 0) return AVERROR(EINVAL);
     std::unique_lock<std::mutex> lock(m_psMutex);
     m_psCv.wait_for(lock, std::chrono::milliseconds(100), [&] {
-        return !m_psBuf.empty() || !m_running.load(std::memory_order_acquire);
+        return psBufferedBytesLocked() > 0 || !m_running.load(std::memory_order_acquire);
     });
-    if (!m_running.load(std::memory_order_acquire) && m_psBuf.empty()) {
+    if (!m_running.load(std::memory_order_acquire) && psBufferedBytesLocked() == 0) {
         return AVERROR_EOF;
     }
-    if (m_psBuf.empty()) {
+    const size_t avail = psBufferedBytesLocked();
+    if (avail == 0) {
         return AVERROR(EAGAIN);
     }
-    const size_t n = std::min(static_cast<size_t>(maxBytes), m_psBuf.size());
-    for (size_t i = 0; i < n; ++i) {
-        dst[i] = m_psBuf.front();
-        m_psBuf.pop_front();
-    }
+    const size_t n = std::min(static_cast<size_t>(maxBytes), avail);
+    std::memcpy(dst, m_psBuf.data() + m_psHead, n);
+    m_psHead += n;
+    compactPsBufferLocked();
     return static_cast<int>(n);
 }
 
-void Gb28181StreamIn::recvLoop() {
-    uint8_t buf[65536];
+void Gb28181StreamIn::recvLoop(std::stop_token stopToken) {
+    std::array<uint8_t, 65536> buf{};
     std::vector<uint8_t> tcpAcc;
+    size_t tcpHead = 0;
 
-    while (m_running.load(std::memory_order_acquire)) {
+    const auto active = [&] {
+        return !stopToken.stop_requested() && m_running.load(std::memory_order_acquire);
+    };
+
+    while (active()) {
         if (!m_useTcp) {
-            pollfd pfd{m_listenFd, POLLIN, 0};
+            if (!m_listenFd.valid()) break;
+            pollfd pfd{m_listenFd.get(), POLLIN, 0};
             if (::poll(&pfd, 1, 100) <= 0) continue;
-            const ssize_t n = ::recv(m_listenFd, buf, sizeof(buf), 0);
+            const ssize_t n = ::recv(m_listenFd.get(), buf.data(), buf.size(), 0);
             if (n <= 0) continue;
             const uint8_t* payload = nullptr;
             size_t payloadLen = 0;
-            if (stripRtpHeader(buf, static_cast<size_t>(n), m_expectedSsrc, payload, payloadLen)) {
+            if (stripRtpHeader(buf.data(), static_cast<size_t>(n), m_expectedSsrc, payload,
+                               payloadLen)) {
                 m_rtpPackets.fetch_add(1, std::memory_order_relaxed);
                 pushPsChunk(payload, payloadLen);
             }
         } else {
-            if (m_clientFd < 0) {
-                pollfd pfd{m_listenFd, POLLIN, 0};
+            if (!m_clientFd.valid()) {
+                if (!m_listenFd.valid()) break;
+                pollfd pfd{m_listenFd.get(), POLLIN, 0};
                 if (::poll(&pfd, 1, 100) <= 0) continue;
-                m_clientFd = ::accept(m_listenFd, nullptr, nullptr);
-                continue;
-            }
-            pollfd pfd{m_clientFd, POLLIN, 0};
-            if (::poll(&pfd, 1, 100) <= 0) continue;
-            const ssize_t n = ::recv(m_clientFd, buf, sizeof(buf), 0);
-            if (n <= 0) {
-                ::close(m_clientFd);
-                m_clientFd = -1;
+                const int accepted = ::accept(m_listenFd.get(), nullptr, nullptr);
+                if (accepted < 0) continue;
+                m_clientFd.reset(accepted);
                 tcpAcc.clear();
+                tcpHead = 0;
                 continue;
             }
-            tcpAcc.insert(tcpAcc.end(), buf, buf + n);
+            pollfd pfd{m_clientFd.get(), POLLIN, 0};
+            if (::poll(&pfd, 1, 100) <= 0) continue;
+            const ssize_t n = ::recv(m_clientFd.get(), buf.data(), buf.size(), 0);
+            if (n <= 0) {
+                m_clientFd.reset();
+                tcpAcc.clear();
+                tcpHead = 0;
+                continue;
+            }
+            tcpAcc.insert(tcpAcc.end(), buf.begin(), buf.begin() + n);
             // RFC 4571 2-byte big-endian length framing
-            while (tcpAcc.size() >= 2) {
-                const uint16_t pktLen = static_cast<uint16_t>((tcpAcc[0] << 8) | tcpAcc[1]);
-                if (tcpAcc.size() < 2 + static_cast<size_t>(pktLen)) break;
+            const size_t end = tcpAcc.size();
+            while (end - tcpHead >= 2) {
+                const uint16_t pktLen =
+                    static_cast<uint16_t>((tcpAcc[tcpHead] << 8) | tcpAcc[tcpHead + 1]);
+                if (end - tcpHead < 2 + static_cast<size_t>(pktLen)) break;
                 const uint8_t* payload = nullptr;
                 size_t payloadLen = 0;
-                if (stripRtpHeader(tcpAcc.data() + 2, pktLen, m_expectedSsrc, payload, payloadLen)) {
+                if (stripRtpHeader(tcpAcc.data() + tcpHead + 2, pktLen, m_expectedSsrc, payload,
+                                   payloadLen)) {
                     m_rtpPackets.fetch_add(1, std::memory_order_relaxed);
                     pushPsChunk(payload, payloadLen);
                 }
+                tcpHead += 2 + static_cast<size_t>(pktLen);
+            }
+            if (tcpHead == tcpAcc.size()) {
+                tcpAcc.clear();
+                tcpHead = 0;
+            } else if (tcpHead >= 64 * 1024 && tcpHead * 2 >= tcpAcc.size()) {
                 tcpAcc.erase(tcpAcc.begin(),
-                             tcpAcc.begin() + static_cast<ptrdiff_t>(2 + pktLen));
+                             tcpAcc.begin() + static_cast<std::ptrdiff_t>(tcpHead));
+                tcpHead = 0;
             }
         }
     }
 }
 
-void Gb28181StreamIn::decodeLoop() {
+void Gb28181StreamIn::decodeLoop(std::stop_token stopToken) {
+    const auto active = [&] {
+        return !stopToken.stop_requested() && m_running.load(std::memory_order_acquire);
+    };
     // Wait for initial MPEG-PS bytes before opening AVFormatContext so stop() never blocks inside probe
     {
         std::unique_lock<std::mutex> lock(m_psMutex);
         m_psCv.wait(lock, [&] {
-            return m_psBuf.size() >= 256 || !m_running.load(std::memory_order_acquire);
+            return psBufferedBytesLocked() >= 256 || !active();
         });
     }
-    if (!m_running.load(std::memory_order_acquire)) return;
+    if (!active()) return;
 
     constexpr int kAvioBufSize = 4096;
-    auto* avioBuf = static_cast<uint8_t*>(av_malloc(kAvioBufSize));
+    AvBufferPtr avioBuf(static_cast<uint8_t*>(av_malloc(kAvioBufSize)));
     if (!avioBuf) return;
 
     AvioCtxHolder holder{this, [this](uint8_t* dst, int sz) -> int {
@@ -307,52 +417,57 @@ void Gb28181StreamIn::decodeLoop() {
                              return AVERROR_EOF;
                          }};
 
-    AVIOContext* avioCtx = avio_alloc_context(avioBuf, kAvioBufSize, 0, &holder,
-                                              avioReadPacket, nullptr, nullptr);
-    if (!avioCtx) {
-        av_free(avioBuf);
+    AvioContextPtr avioCtx(avio_alloc_context(avioBuf.get(), kAvioBufSize, 0, &holder,
+                                              avioReadPacket, nullptr, nullptr));
+    if (!avioCtx) return;
+    avioBuf.release(); // Owned by AVIOContext from here on.
+
+    AVFormatContext* fmtRaw = avformat_alloc_context();
+    if (!fmtRaw) {
+        emitState("error", 0, 0, 0, 0, "mpeg-ps", "Failed to allocate AVFormatContext");
         return;
     }
+    fmtRaw->pb = avioCtx.get();
+    fmtRaw->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOBUFFER | AVFMT_FLAG_FLUSH_PACKETS;
+    fmtRaw->probesize = 4096;
+    fmtRaw->max_analyze_duration = 0;
 
-    AVFormatContext* fmtCtx = avformat_alloc_context();
-    fmtCtx->pb = avioCtx;
-    fmtCtx->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOBUFFER | AVFMT_FLAG_FLUSH_PACKETS;
-    fmtCtx->probesize = 4096;
-    fmtCtx->max_analyze_duration = 0;
-
-    const AVInputFormat* mpegFmt = av_find_input_format("mpeg");
-    if (avformat_open_input(&fmtCtx, nullptr, const_cast<AVInputFormat*>(mpegFmt), nullptr) < 0) {
+    auto mpegFmt = av_find_input_format("mpeg");
+    if (avformat_open_input(&fmtRaw, nullptr, mpegFmt, nullptr) < 0) {
         emitState("error", 0, 0, 0, 0, "mpeg-ps", "Failed to open MPEG-PS stream");
-        avformat_free_context(fmtCtx);
-        av_freep(&avioCtx->buffer);
-        avio_context_free(&avioCtx);
+        if (fmtRaw) avformat_free_context(fmtRaw);
         return;
     }
+    AvFormatContextPtr fmtCtx(fmtRaw);
 
     FFmpegVideoDecoder decoder;
     bool decoderReady = false;
     std::string codecName = "h264";
     int videoIdx = -1;
 
-    AVPacket* pkt = av_packet_alloc();
+    AvPacketPtr pkt(av_packet_alloc());
+    if (!pkt) {
+        emitState("error", 0, 0, 0, 0, "mpeg-ps", "Failed to allocate AVPacket");
+        return;
+    }
     uint64_t frameSeq = 0;
     uint64_t winFrames = 0;
     auto lastStat = std::chrono::steady_clock::now();
 
-    while (m_running.load(std::memory_order_acquire)) {
-        const int ret = av_read_frame(fmtCtx, pkt);
+    while (active()) {
+        const int ret = av_read_frame(fmtCtx.get(), pkt.get());
         if (ret < 0) {
-            if (ret == AVERROR_EOF || !m_running.load(std::memory_order_acquire)) break;
+            if (ret == AVERROR_EOF || !active()) break;
             continue;
         }
         const int si = pkt->stream_index;
         if (si < 0 || static_cast<unsigned int>(si) >= fmtCtx->nb_streams) {
-            av_packet_unref(pkt);
+            av_packet_unref(pkt.get());
             continue;
         }
         auto* par = fmtCtx->streams[si]->codecpar;
         if (par->codec_type != AVMEDIA_TYPE_VIDEO) {
-            av_packet_unref(pkt);
+            av_packet_unref(pkt.get());
             continue;
         }
         if (!decoderReady) {
@@ -394,7 +509,7 @@ void Gb28181StreamIn::decodeLoop() {
             std::string derr;
             if (!decoder.init(codecName, derr)) {
                 emitState("error", 0, 0, 0, 0, codecName, derr);
-                av_packet_unref(pkt);
+                av_packet_unref(pkt.get());
                 break;
             }
             decoderReady = true;
@@ -424,13 +539,8 @@ void Gb28181StreamIn::decodeLoop() {
                 }
             }
         }
-        av_packet_unref(pkt);
+        av_packet_unref(pkt.get());
     }
-
-    av_packet_free(&pkt);
-    avformat_close_input(&fmtCtx);
-    av_freep(&avioCtx->buffer);
-    avio_context_free(&avioCtx);
 }
 
 } // namespace framedag_engine

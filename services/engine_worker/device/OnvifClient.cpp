@@ -3,12 +3,16 @@
 
 #include "OnvifClient.h"
 
+#include <algorithm>
+#include <array>
 #include <arpa/inet.h>
+#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sstream>
+#include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,6 +33,33 @@ namespace framedag_device {
 
 namespace {
 
+class ScopedFd {
+public:
+    explicit ScopedFd(int fd = -1) : m_fd(fd) {}
+    ~ScopedFd() { reset(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : m_fd(other.release()) {}
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) reset(other.release());
+        return *this;
+    }
+    int get() const { return m_fd; }
+    bool valid() const { return m_fd >= 0; }
+    int release() {
+        const int fd = m_fd;
+        m_fd = -1;
+        return fd;
+    }
+    void reset(int fd = -1) {
+        if (m_fd >= 0) ::close(m_fd);
+        m_fd = fd;
+    }
+
+private:
+    int m_fd = -1;
+};
+
 struct ParsedEndpoint {
     std::string host;
     int port = 80;
@@ -46,14 +77,18 @@ ParsedEndpoint parseEndpoint(const std::string& xaddrOrHost, int fallbackPort) {
         if (fallbackPort <= 0) ep.port = 443;
     }
     const size_t slash = s.find('/');
-    std::string hostPort = (slash == std::string::npos) ? s : s.substr(0, slash);
+    const std::string hostPort = (slash == std::string::npos) ? s : s.substr(0, slash);
     ep.path = (slash == std::string::npos) ? "/onvif/device_service" : s.substr(slash);
     const size_t colon = hostPort.rfind(':');
     if (colon != std::string::npos && hostPort.find(']') == std::string::npos) {
         ep.host = hostPort.substr(0, colon);
-        try {
-            ep.port = std::stoi(hostPort.substr(colon + 1));
-        } catch (...) {
+        const std::string_view portStr = std::string_view(hostPort).substr(colon + 1);
+        int port = 0;
+        const auto [ptr, ec] =
+            std::from_chars(portStr.data(), portStr.data() + portStr.size(), port);
+        if (ec == std::errc{} && ptr == portStr.data() + portStr.size() && port > 0 &&
+            port <= 65535) {
+            ep.port = port;
         }
     } else {
         ep.host = hostPort;
@@ -116,28 +151,36 @@ SoapReply postSoap(const ParsedEndpoint& ep,
 std::string formatUtcIso(int64_t epochSec) {
     std::time_t tt = static_cast<std::time_t>(epochSec);
     std::tm utc{};
-    gmtime_r(&tt, &utc);
-    char buf[64] = {};
-    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return std::string(buf);
+    if (!gmtime_r(&tt, &utc)) return {};
+    std::array<char, 64> buf{};
+    std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return std::string(buf.data());
 }
 
-int parseIntOr(const std::string& s, int fallback) {
+int parseIntOr(std::string_view s, int fallback) {
     if (s.empty()) return fallback;
-    try {
-        return std::stoi(s);
-    } catch (...) {
-        return fallback;
-    }
+    int value = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return fallback;
+    return value;
 }
 
-std::string extractScopeVal(const std::string& scopes, const std::string& prefix) {
-    std::istringstream iss(scopes);
-    std::string tok;
-    while (iss >> tok) {
-        if (tok.rfind(prefix, 0) == 0) {
-            return tok.substr(prefix.size());
+std::string extractScopeVal(std::string_view scopes, std::string_view prefix) {
+    size_t pos = 0;
+    while (pos < scopes.size()) {
+        while (pos < scopes.size() &&
+               (scopes[pos] == ' ' || scopes[pos] == '\t' || scopes[pos] == '\r' ||
+                scopes[pos] == '\n')) {
+            ++pos;
         }
+        if (pos >= scopes.size()) break;
+        const size_t start = pos;
+        while (pos < scopes.size() && scopes[pos] != ' ' && scopes[pos] != '\t' &&
+               scopes[pos] != '\r' && scopes[pos] != '\n') {
+            ++pos;
+        }
+        const std::string_view tok = scopes.substr(start, pos - start);
+        if (tok.starts_with(prefix)) return std::string(tok.substr(prefix.size()));
     }
     return {};
 }
@@ -162,11 +205,22 @@ int64_t fetchDeviceTimeOffsetSec(const ParsedEndpoint& ep, int timeoutMs) {
     return static_cast<int64_t>(devSec) - static_cast<int64_t>(nowSec);
 }
 
-std::string extractFirstUrl(const std::string& xaddrs) {
-    std::istringstream iss(xaddrs);
-    std::string tok;
-    while (iss >> tok) {
-        if (tok.rfind("http://", 0) == 0 || tok.rfind("https://", 0) == 0) return tok;
+std::string extractFirstUrl(std::string_view xaddrs) {
+    size_t pos = 0;
+    while (pos < xaddrs.size()) {
+        while (pos < xaddrs.size() &&
+               (xaddrs[pos] == ' ' || xaddrs[pos] == '\t' || xaddrs[pos] == '\r' ||
+                xaddrs[pos] == '\n')) {
+            ++pos;
+        }
+        if (pos >= xaddrs.size()) break;
+        const size_t start = pos;
+        while (pos < xaddrs.size() && xaddrs[pos] != ' ' && xaddrs[pos] != '\t' &&
+               xaddrs[pos] != '\r' && xaddrs[pos] != '\n') {
+            ++pos;
+        }
+        const std::string_view tok = xaddrs.substr(start, pos - start);
+        if (tok.starts_with("http://") || tok.starts_with("https://")) return std::string(tok);
     }
     return {};
 }
@@ -180,7 +234,7 @@ std::string OnvifClient::buildWsDiscoveryProbe(const std::string& uuid) {
            "xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" "
            "xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\">"
            "<e:Header>"
-           "<w:MessageID>uuid:" + uuid + "</w:MessageID>"
+           "<w:MessageID>uuid:" + xml_mini::xmlEscape(uuid) + "</w:MessageID>"
            "<w:To e:mustUnderstand=\"true\">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>"
            "<w:Action e:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>"
            "</e:Header>"
@@ -221,26 +275,27 @@ std::vector<DiscoveredDeviceInfo> OnvifClient::discover(
     const DeviceScanOptions& opts,
     const std::function<void(const DiscoveredDeviceInfo&)>& onFound) {
     std::vector<DiscoveredDeviceInfo> results;
-    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return results;
+    ScopedFd fd(::socket(AF_INET, SOCK_DGRAM, 0));
+    if (!fd.valid()) return results;
 
     int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     int ttl = 2;
-    ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    ::setsockopt(fd.get(), IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     if (opts.loopbackOnly || !opts.targetIpOverride.empty()) {
         int loop = 1;
-        ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+        ::setsockopt(fd.get(), IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
     }
 
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
-    bindAddr.sin_addr.s_addr = opts.targetIpOverride.empty()
-                                   ? htonl(INADDR_ANY)
-                                   : ::inet_addr(opts.targetIpOverride.c_str());
+    if (opts.targetIpOverride.empty()) {
+        bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, opts.targetIpOverride.c_str(), &bindAddr.sin_addr) != 1) {
+        return results;
+    }
     bindAddr.sin_port = 0;
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) < 0) {
-        ::close(fd);
+    if (::bind(fd.get(), reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) < 0) {
         return results;
     }
 
@@ -251,41 +306,42 @@ std::vector<DiscoveredDeviceInfo> OnvifClient::discover(
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(targetPort);
-    ::inet_pton(AF_INET, targetIp.c_str(), &dst.sin_addr);
+    if (::inet_pton(AF_INET, targetIp.c_str(), &dst.sin_addr) != 1) return results;
 
     const std::string probe = buildWsDiscoveryProbe(framedag_auth::randomHex(16));
-    ::sendto(fd, probe.data(), probe.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+    if (::sendto(fd.get(), probe.data(), probe.size(), 0, reinterpret_cast<sockaddr*>(&dst),
+                 sizeof(dst)) < 0) {
+        return results;
+    }
 
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::max(200, opts.timeoutMs));
-    char buf[16384];
+    std::array<char, 16384> buf{};
     while (std::chrono::steady_clock::now() < deadline) {
         const int remain = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - std::chrono::steady_clock::now())
                 .count());
         if (remain <= 0) break;
-        pollfd pfd{fd, POLLIN, 0};
+        pollfd pfd{fd.get(), POLLIN, 0};
         if (::poll(&pfd, 1, std::min(remain, 200)) <= 0) continue;
         sockaddr_in src{};
         socklen_t srcLen = sizeof(src);
-        const ssize_t n = ::recvfrom(fd, buf, sizeof(buf) - 1, 0,
+        const ssize_t n = ::recvfrom(fd.get(), buf.data(), buf.size(), 0,
                                      reinterpret_cast<sockaddr*>(&src), &srcLen);
         if (n <= 0) continue;
-        buf[n] = '\0';
         DiscoveredDeviceInfo dev;
-        if (parseProbeMatch(std::string(buf, static_cast<size_t>(n)), dev)) {
+        if (parseProbeMatch(std::string(buf.data(), static_cast<size_t>(n)), dev)) {
             if (dev.host.empty()) {
-                char ipStr[INET_ADDRSTRLEN] = {};
-                ::inet_ntop(AF_INET, &src.sin_addr, ipStr, sizeof(ipStr));
-                dev.host = ipStr;
+                std::array<char, INET_ADDRSTRLEN> ipStr{};
+                ::inet_ntop(AF_INET, &src.sin_addr, ipStr.data(), ipStr.size());
+                dev.host = ipStr.data();
             }
             if (onFound) onFound(dev);
             results.push_back(std::move(dev));
         }
     }
 
-    ::close(fd);
     return results;
 }
 
@@ -303,7 +359,7 @@ std::string OnvifClient::buildSecurityHeader(const std::string& username,
     return "<Security s:mustUnderstand=\"1\" "
            "xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
            "<UsernameToken>"
-           "<Username>" + username + "</Username>"
+           "<Username>" + xml_mini::xmlEscape(username) + "</Username>"
            "<Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest\">" +
            digestB64 + "</Password>"
            "<Nonce EncodingType=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary\">" +
@@ -402,7 +458,7 @@ DeviceProbeResult OnvifClient::probeDevice(const std::string& xaddrOrHost,
                 "<trt:GetStreamUri>"
                 "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
                 "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>"
-                "<trt:ProfileToken>" + token + "</trt:ProfileToken>"
+                "<trt:ProfileToken>" + xml_mini::xmlEscape(token) + "</trt:ProfileToken>"
                 "</trt:GetStreamUri>",
                 timeoutMs);
             if (uriResp.status >= 200 && uriResp.status < 300) {
@@ -435,25 +491,28 @@ bool OnvifClient::controlPtz(const PtzCommand& cmd, std::string& messageOut) {
                                                         "/onvif/ptz_service");
     const auto ep = parseEndpoint(targetUrl, cmd.port);
     const std::string token = cmd.channelExternalId.empty() ? "Profile_1" : cmd.channelExternalId;
-    const std::string secHdr = buildSecurityHeader(user, pass, 0);
+    const std::string tokenXml = xml_mini::xmlEscape(token);
+    constexpr int kTimeoutMs = 3000;
+    const int64_t offset = user.empty() ? 0 : fetchDeviceTimeOffsetSec(ep, kTimeoutMs);
+    const std::string secHdr = buildSecurityHeader(user, pass, offset);
 
     if (cmd.action == "stop") {
         auto r = postSoap(ep, "http://www.onvif.org/ver20/ptz/wsdl/Stop", secHdr,
-                          "<tptz:Stop><tptz:ProfileToken>" + token +
+                          "<tptz:Stop><tptz:ProfileToken>" + tokenXml +
                               "</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt>"
                               "<tptz:Zoom>true</tptz:Zoom></tptz:Stop>",
-                          3000);
+                          kTimeoutMs);
         messageOut = (r.status >= 200 && r.status < 300) ? "ok"
                                                          : (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error);
         return r.status >= 200 && r.status < 300;
     }
     if (cmd.action == "preset_goto") {
         auto r = postSoap(ep, "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset", secHdr,
-                          "<tptz:GotoPreset><tptz:ProfileToken>" + token +
+                          "<tptz:GotoPreset><tptz:ProfileToken>" + tokenXml +
                               "</tptz:ProfileToken><tptz:PresetToken>" +
                               std::to_string(std::max(1, cmd.presetId)) +
                               "</tptz:PresetToken></tptz:GotoPreset>",
-                          3000);
+                          kTimeoutMs);
         messageOut = (r.status >= 200 && r.status < 300) ? "ok"
                                                          : (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error);
         return r.status >= 200 && r.status < 300;
@@ -469,12 +528,12 @@ bool OnvifClient::controlPtz(const PtzCommand& cmd, std::string& messageOut) {
     else if (cmd.action == "zoom_out") vz = -spd;
 
     std::ostringstream body;
-    body << "<tptz:ContinuousMove><tptz:ProfileToken>" << token
+    body << "<tptz:ContinuousMove><tptz:ProfileToken>" << tokenXml
          << "</tptz:ProfileToken><tptz:Velocity>"
          << "<tt:PanTilt x=\"" << vx << "\" y=\"" << vy << "\"/>"
          << "<tt:Zoom x=\"" << vz << "\"/></tptz:Velocity></tptz:ContinuousMove>";
     auto r = postSoap(ep, "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove", secHdr,
-                      body.str(), 3000);
+                      body.str(), kTimeoutMs);
     messageOut = (r.status >= 200 && r.status < 300) ? "ok"
                                                      : (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error);
     return r.status >= 200 && r.status < 300;
@@ -489,18 +548,20 @@ bool OnvifClient::maintenance(const MaintenanceRequest& req, std::string& messag
                               std::to_string(req.port > 0 ? req.port : 80) +
                               "/onvif/device_service"),
         req.port);
-    const std::string secHdr = buildSecurityHeader(user, pass, 0);
+    constexpr int kTimeoutMs = 3000;
+    const int64_t offset = user.empty() ? 0 : fetchDeviceTimeOffsetSec(ep, kTimeoutMs);
+    const std::string secHdr = buildSecurityHeader(user, pass, offset);
 
     if (req.action == "test_connection") {
         auto r = postSoap(ep, "http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation",
-                          secHdr, "<tds:GetDeviceInformation/>", 3000);
+                          secHdr, "<tds:GetDeviceInformation/>", kTimeoutMs);
         messageOut = (r.status >= 200 && r.status < 300) ? "connected"
                                                          : (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error);
         return r.status >= 200 && r.status < 300;
     }
     if (req.action == "reboot") {
         auto r = postSoap(ep, "http://www.onvif.org/ver10/device/wsdl/SystemReboot",
-                          secHdr, "<tds:SystemReboot/>", 3000);
+                          secHdr, "<tds:SystemReboot/>", kTimeoutMs);
         messageOut = (r.status >= 200 && r.status < 300) ? "rebooting"
                                                          : (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error);
         return r.status >= 200 && r.status < 300;
@@ -508,7 +569,10 @@ bool OnvifClient::maintenance(const MaintenanceRequest& req, std::string& messag
     if (req.action == "sync_time") {
         const std::time_t nowSec = std::time(nullptr);
         std::tm u{};
-        gmtime_r(&nowSec, &u);
+        if (!gmtime_r(&nowSec, &u)) {
+            messageOut = "Failed to compute current UTC time";
+            return false;
+        }
         std::ostringstream body;
         body << "<tds:SetSystemDateAndTime>"
              << "<tds:DateTimeType>Manual</tds:DateTimeType>"
@@ -520,7 +584,7 @@ bool OnvifClient::maintenance(const MaintenanceRequest& req, std::string& messag
              << (u.tm_mon + 1) << "</tt:Month><tt:Day>" << u.tm_mday
              << "</tt:Day></tt:Date></tds:UTCDateTime></tds:SetSystemDateAndTime>";
         auto r = postSoap(ep, "http://www.onvif.org/ver10/device/wsdl/SetSystemDateAndTime",
-                          secHdr, body.str(), 3000);
+                          secHdr, body.str(), kTimeoutMs);
         messageOut = (r.status >= 200 && r.status < 300) ? "time_synced"
                                                          : (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error);
         return r.status >= 200 && r.status < 300;

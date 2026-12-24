@@ -4,13 +4,24 @@
 #ifndef FRAMEDAG_STREAM_TYPES_H_
 #define FRAMEDAG_STREAM_TYPES_H_
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 namespace framedag_engine {
+
+struct Point {
+    int x = 0;
+    int y = 0;
+
+    bool operator==(const Point&) const = default;
+};
 
 struct StreamConfig {
     std::string streamId;
@@ -25,6 +36,19 @@ struct StreamConfig {
     int reconnectMaxMs = 30000;
     int reconnectMaxRetries = 0; // 0 = unlimited
     nlohmann::json extra = nlohmann::json::object();     // transport, loop, width, height, target_fps, include_loopback, stun_server, stun_port
+
+    std::chrono::seconds idleTimeout() const {
+        return std::chrono::seconds(std::max(0, idleTimeoutSec));
+    }
+    std::chrono::seconds preRoll() const {
+        return std::chrono::seconds(std::max(0, preRollSec));
+    }
+    std::chrono::milliseconds reconnectInitial() const {
+        return std::chrono::milliseconds(std::max(0, reconnectInitialMs));
+    }
+    std::chrono::milliseconds reconnectMax() const {
+        return std::chrono::milliseconds(std::max(0, reconnectMaxMs));
+    }
 };
 
 struct StreamProbeInfo {
@@ -48,6 +72,8 @@ struct StreamStatusUpdate {
     int64_t timestampMs = 0;
 };
 
+// Legacy transport packet description kept for stream type compatibility.
+// IStreamIn implementations exchange decoded ImageBuffer frames via FrameCallback.
 struct EncodedVideoPacket {
     std::string codec; // h264 | hevc | vp8 | vp9 | mjpeg | mpeg4
     std::vector<uint8_t> data;
@@ -62,20 +88,70 @@ struct MotionConfig {
     double sensitivity = 0.15;   // 0.01..1.0 (lower = more sensitive)
     double minAreaRatio = 0.01;  // fraction of frame/ROI area
     int holdSec = 15;
-    std::vector<std::pair<int, int>> roi; // optional polygon in pixel coordinates
+    std::vector<Point> roi;      // optional polygon in pixel coordinates
 
+    std::chrono::seconds holdDuration() const {
+        return std::chrono::seconds(std::max(1, holdSec));
+    }
+
+    // Parses a JSON object leniently: invalid/mistyped fields keep defaults and
+    // malformed JSON values never throw across the gRPC activation boundary.
     static MotionConfig fromJson(const nlohmann::json& j) {
         MotionConfig cfg;
         if (!j.is_object()) return cfg;
-        cfg.enabled = j.value("enabled", false);
-        cfg.sensitivity = j.value("sensitivity", 0.15);
-        cfg.minAreaRatio = j.value("min_area_ratio", j.value("minAreaRatio", 0.01));
-        cfg.holdSec = j.value("hold_sec", j.value("holdSec", 15));
-        if (j.contains("roi") && j["roi"].is_array()) {
-            for (const auto& pt : j["roi"]) {
-                if (pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number()) {
-                    cfg.roi.emplace_back(pt[0].get<int>(), pt[1].get<int>());
+        const auto number = [&](const char* key) -> const nlohmann::json* {
+            const auto it = j.find(key);
+            if (it == j.end() || !it->is_number()) return nullptr;
+            return &(*it);
+        };
+        if (const auto it = j.find("enabled"); it != j.end() && it->is_boolean()) {
+            cfg.enabled = it->get<bool>();
+        }
+        if (const auto* v = number("sensitivity")) {
+            const double d = v->get<double>();
+            if (std::isfinite(d)) cfg.sensitivity = std::clamp(d, 0.0, 1.0);
+        }
+        if (const auto* v = number("min_area_ratio")) {
+            const double d = v->get<double>();
+            if (std::isfinite(d)) cfg.minAreaRatio = std::clamp(d, 0.0, 1.0);
+        } else if (const auto* v2 = number("minAreaRatio")) {
+            const double d = v2->get<double>();
+            if (std::isfinite(d)) cfg.minAreaRatio = std::clamp(d, 0.0, 1.0);
+        }
+        if (const auto it = j.find("hold_sec"); it != j.end() && it->is_number_integer()) {
+            try {
+                cfg.holdSec = std::clamp(it->get<int>(), 1, 86400);
+            } catch (const nlohmann::json::exception&) {
+            }
+        } else if (const auto it2 = j.find("holdSec");
+                   it2 != j.end() && it2->is_number_integer()) {
+            try {
+                cfg.holdSec = std::clamp(it2->get<int>(), 1, 86400);
+            } catch (const nlohmann::json::exception&) {
+            }
+        }
+        if (const auto it = j.find("roi"); it != j.end() && it->is_array()) {
+            try {
+                cfg.roi.reserve(it->size());
+                for (const auto& pt : *it) {
+                    if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() ||
+                        !pt[1].is_number()) {
+                        continue;
+                    }
+                    const double x = pt[0].get<double>();
+                    const double y = pt[1].get<double>();
+                    if (!std::isfinite(x) || !std::isfinite(y)) continue;
+                    // Pixel coordinates are validated/clamped to the actual
+                    // frame bounds by MotionDetector; clamp here to a sane
+                    // host-independent range to prevent int overflow.
+                    constexpr double kMaxCoord = 100000.0;
+                    cfg.roi.push_back(Point{
+                        static_cast<int>(std::clamp(x, 0.0, kMaxCoord)),
+                        static_cast<int>(std::clamp(y, 0.0, kMaxCoord)),
+                    });
                 }
+            } catch (const nlohmann::json::exception&) {
+                cfg.roi.clear();
             }
         }
         return cfg;

@@ -57,8 +57,14 @@ struct ControlPlaneConfig {
         "http://localhost:5174",
     };
 
+    // Applies environment overrides and derived defaults. Values explicitly set
+    // through applyArgs (CLI) take precedence over environment variables.
     void finalizeDefaults();
     bool applyArgs(int argc, char* argv[], std::string& errorOut);
+
+private:
+    // Bitmask of fields explicitly supplied on the command line.
+    uint32_t m_cliOverrides = 0;
 };
 
 } // namespace framedag_cp

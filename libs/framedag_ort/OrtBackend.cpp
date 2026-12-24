@@ -4,7 +4,10 @@
 #include "OrtBackend.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
+#include <string_view>
 #include <unordered_map>
 
 #include "InferenceCommon.h"
@@ -13,26 +16,37 @@ namespace framedag_ort {
 
 namespace {
 
-std::string toLower(std::string s)
+std::string toLower(std::string_view input)
 {
+    std::string s(input);
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
-bool isProviderAvailable(const std::vector<std::string>& providers, const std::string& name)
+std::string cfgString(const nlohmann::json& cfg, const char* key,
+                      std::string_view fallback = {})
 {
-    return std::find(providers.begin(), providers.end(), name) != providers.end();
+    if (!cfg.is_object() || !cfg.contains(key) || !cfg[key].is_string()) {
+        return std::string(fallback);
+    }
+    return cfg[key].get<std::string>();
+}
+
+bool isProviderAvailable(const std::vector<std::string>& providers, std::string_view name)
+{
+    return std::ranges::find(providers, name) != providers.end();
 }
 
 std::string precisionSuffix(std::string& backend)
 {
-    for (const auto& p : {std::string("fp32"), std::string("fp16"), std::string("int8")}) {
-        const std::string suffix = "_" + p;
-        if (backend.size() > suffix.size() &&
-            backend.compare(backend.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    static constexpr std::array<std::string_view, 3> kPrecisions{"fp32", "fp16", "int8"};
+    for (const auto p : kPrecisions) {
+        std::string suffix = "_";
+        suffix.append(p);
+        if (backend.size() > suffix.size() && backend.ends_with(suffix)) {
             backend.erase(backend.size() - suffix.size());
-            return p;
+            return std::string(p);
         }
     }
     return {};
@@ -103,10 +117,10 @@ std::string canonicalBackendFromConfig(const nlohmann::json& nodeConfig)
 {
     std::string backend;
     if (nodeConfig.is_object()) {
-        backend = nodeConfig.value("backend", "");
+        backend = cfgString(nodeConfig, "backend");
         if (backend.empty()) {
-            const std::string runtime = nodeConfig.value("runtime", "onnxruntime");
-            const std::string device = nodeConfig.value("device", "cpu");
+            const std::string runtime = cfgString(nodeConfig, "runtime", "onnxruntime");
+            const std::string device = cfgString(nodeConfig, "device", "cpu");
             if (runtime.empty() || runtime == "onnxruntime") backend = device;
             else backend = runtime;
         }
@@ -139,14 +153,14 @@ bool configureSessionOptions(Ort::SessionOptions& opts,
     std::string precision;
     nlohmann::json backendOptions = nlohmann::json::object();
     if (nodeConfig.is_object()) {
-        requested = nodeConfig.value("backend", "");
+        requested = cfgString(nodeConfig, "backend");
         if (requested.empty()) {
-            const std::string runtime = nodeConfig.value("runtime", "onnxruntime");
-            const std::string device = nodeConfig.value("device", "cpu");
+            const std::string runtime = cfgString(nodeConfig, "runtime", "onnxruntime");
+            const std::string device = cfgString(nodeConfig, "device", "cpu");
             if (runtime.empty() || runtime == "onnxruntime") requested = device;
             else requested = runtime;
         }
-        precision = nodeConfig.value("precision", "");
+        precision = toLower(cfgString(nodeConfig, "precision"));
         if (nodeConfig.contains("backend_options")) {
             backendOptions = framedag_infer::parseBackendOptions(nodeConfig["backend_options"]);
         }
@@ -159,6 +173,7 @@ bool configureSessionOptions(Ort::SessionOptions& opts,
     const std::string suffixPrecision = precisionSuffix(normalized);
     if (precision.empty()) precision = suffixPrecision;
     if (precision.empty()) precision = "fp32";
+    precision = toLower(precision);
 
     std::string canonical;
     std::string providerName;
@@ -217,9 +232,13 @@ bool configureSessionOptions(Ort::SessionOptions& opts,
             OrtROCMProviderOptions rocmOptions{};
             auto it = options.find("device_id");
             if (it != options.end()) {
-                try {
-                    rocmOptions.device_id = std::stoi(it->second);
-                } catch (...) {
+                int deviceId = 0;
+                const auto& str = it->second;
+                const auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), deviceId);
+                if (ec == std::errc{} && ptr == str.data() + str.size() && deviceId >= 0) {
+                    rocmOptions.device_id = deviceId;
+                } else {
+                    warningOut = "Invalid ROCM device_id option '" + str + "'; using default";
                 }
             }
             opts.AppendExecutionProvider_ROCM(rocmOptions);

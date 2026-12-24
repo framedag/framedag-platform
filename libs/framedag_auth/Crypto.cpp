@@ -4,7 +4,12 @@
 
 #include "Crypto.h"
 
+#include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
+#include <limits>
+#include <span>
 #include <stdexcept>
 
 #include <openssl/crypto.h>
@@ -59,6 +64,9 @@ std::string base64Encode(std::string_view input)
     if (input.empty()) {
         return "";
     }
+    if (input.size() > static_cast<size_t>(std::numeric_limits<int>::max() / 4 * 3)) {
+        return "";
+    }
     const size_t outLen = 4 * ((input.size() + 2) / 3);
     std::string out(outLen, '\0');
     const int written = EVP_EncodeBlock(
@@ -81,7 +89,8 @@ std::optional<std::string> base64Decode(std::string_view input)
             clean.push_back(c);
         }
     }
-    if (clean.empty() || clean.size() % 4 != 0) {
+    if (clean.empty() || clean.size() % 4 != 0 ||
+        clean.size() > static_cast<size_t>(std::numeric_limits<int>::max() / 4 * 3)) {
         return std::nullopt;
     }
     size_t pad = 0;
@@ -145,10 +154,13 @@ std::optional<std::string> base64UrlDecode(std::string_view input)
 
 std::vector<uint8_t> randomBytes(size_t count)
 {
+    if (count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("randomBytes size overflow");
+    }
     std::vector<uint8_t> out(count);
     if (count > 0) {
-        if (RAND_bytes(out.data(), static_cast<int>(count)) != 1) {
-            throw std::runtime_error("RAND_bytes failed");
+        if (RAND_priv_bytes(out.data(), static_cast<int>(count)) != 1) {
+            throw std::runtime_error("RAND_priv_bytes failed");
         }
     }
     return out;
@@ -166,45 +178,72 @@ std::string randomBase64Url(size_t byteCount)
     return base64UrlEncode(bytes);
 }
 
+namespace {
+
+bool digestBytes(std::string_view input,
+                 const EVP_MD* md,
+                 std::span<unsigned char> out,
+                 unsigned int& lenOut)
+{
+    lenOut = 0;
+    if (!md) return false;
+    return EVP_Digest(input.data(),
+                      input.size(),
+                      out.data(),
+                      &lenOut,
+                      md,
+                      nullptr) == 1;
+}
+
+} // namespace
+
 std::string sha256Hex(std::string_view input)
 {
-    uint8_t digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(), digest);
-    return bytesToHex(digest, SHA256_DIGEST_LENGTH);
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int len = 0;
+    if (!digestBytes(input, EVP_sha256(), digest, len)) {
+        return "";
+    }
+    return bytesToHex(digest.data(), len);
 }
 
 std::string md5Hex(std::string_view input)
 {
-    unsigned char digest[EVP_MAX_MD_SIZE];
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int len = 0;
-    if (EVP_Digest(input.data(), input.size(), digest, &len, EVP_md5(), nullptr) != 1) {
+    if (!digestBytes(input, EVP_md5(), digest, len)) {
         return "";
     }
-    return bytesToHex(digest, len);
+    return bytesToHex(digest.data(), len);
 }
 
 std::string sha1Raw(std::string_view input)
 {
-    unsigned char digest[EVP_MAX_MD_SIZE];
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int len = 0;
-    if (EVP_Digest(input.data(), input.size(), digest, &len, EVP_sha1(), nullptr) != 1) {
+    if (!digestBytes(input, EVP_sha1(), digest, len)) {
         return "";
     }
-    return std::string(reinterpret_cast<const char*>(digest), len);
+    return std::string(reinterpret_cast<const char*>(digest.data()), len);
 }
 
 std::string hmacSha256Raw(std::string_view key, std::string_view message)
 {
-    unsigned char digest[EVP_MAX_MD_SIZE];
+    if (key.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return "";
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int len = 0;
-    HMAC(EVP_sha256(),
-         key.data(),
-         static_cast<int>(key.size()),
-         reinterpret_cast<const unsigned char*>(message.data()),
-         message.size(),
-         digest,
-         &len);
-    return std::string(reinterpret_cast<const char*>(digest), len);
+    if (!HMAC(EVP_sha256(),
+              key.data(),
+              static_cast<int>(key.size()),
+              reinterpret_cast<const unsigned char*>(message.data()),
+              message.size(),
+              digest.data(),
+              &len)) {
+        return "";
+    }
+    return std::string(reinterpret_cast<const char*>(digest.data()), len);
 }
 
 bool constantTimeEquals(std::string_view a, std::string_view b)
@@ -245,24 +284,32 @@ bool verifyPasswordScrypt(std::string_view password, std::string_view encodedHas
     if (parts.size() != 6 || parts[0] != "scrypt") {
         return false;
     }
+    auto parseU64 = [](const std::string& s, uint64_t& out) {
+        const char* begin = s.data();
+        const char* end = begin + s.size();
+        auto [ptr, ec] = std::from_chars(begin, end, out);
+        return ec == std::errc{} && ptr == end;
+    };
     uint64_t n = 0, r = 0, p = 0;
-    try {
-        n = std::stoull(parts[1]);
-        r = std::stoull(parts[2]);
-        p = std::stoull(parts[3]);
-    } catch (...) {
+    if (!parseU64(parts[1], n) || !parseU64(parts[2], r) || !parseU64(parts[3], p)) {
         return false;
     }
-    if (n < 2 || r == 0 || p == 0) {
+    // Bound scrypt parameters against CPU/memory DoS in attacker-controlled hashes.
+    constexpr uint64_t kMaxScryptMem = 128ULL * 1024ULL * 1024ULL;
+    if (n < 2 || (n & (n - 1)) != 0 || n > (1ULL << 20) || r == 0 || r > 32 ||
+        p == 0 || p > 16) {
+        return false;
+    }
+    if (n > kMaxScryptMem / (128ULL * r)) {
         return false;
     }
     auto salt = base64UrlDecode(parts[4]);
     auto expected = base64UrlDecode(parts[5]);
-    if (!salt || !expected || salt->empty() || expected->empty()) {
+    if (!salt || !expected || salt->empty() || expected->empty() ||
+        expected->size() > 128) {
         return false;
     }
     std::vector<uint8_t> dk(expected->size());
-    const uint64_t maxMem = 128ULL * 1024ULL * 1024ULL;
     if (EVP_PBE_scrypt(password.data(),
                        password.size(),
                        reinterpret_cast<const unsigned char*>(salt->data()),
@@ -270,7 +317,7 @@ bool verifyPasswordScrypt(std::string_view password, std::string_view encodedHas
                        n,
                        r,
                        p,
-                       maxMem,
+                       kMaxScryptMem,
                        dk.data(),
                        dk.size()) != 1) {
         return false;
@@ -279,10 +326,10 @@ bool verifyPasswordScrypt(std::string_view password, std::string_view encodedHas
     return constantTimeEquals(actual, *expected);
 }
 
-GeneratedApiKey generateApiKey(const std::string& preferredId)
+GeneratedApiKey generateApiKey(std::string_view preferredId)
 {
     GeneratedApiKey out;
-    out.id = preferredId.empty() ? randomHex(6) : preferredId;
+    out.id = preferredId.empty() ? randomHex(6) : std::string(preferredId);
     out.prefix = std::string(kApiKeyPrefix) + out.id;
     out.secret = randomBase64Url(32);
     out.fullKey = out.prefix + "." + out.secret;

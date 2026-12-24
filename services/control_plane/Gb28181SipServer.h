@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -59,16 +61,19 @@ public:
     explicit Gb28181SipServer(Gb28181Config cfg);
     ~Gb28181SipServer();
 
+    Gb28181SipServer(const Gb28181SipServer&) = delete;
+    Gb28181SipServer& operator=(const Gb28181SipServer&) = delete;
+
     bool start(std::string& errorOut);
     void stop();
 
     uint16_t boundPort() const { return m_boundPort.load(); }
     const Gb28181Config& config() const { return m_cfg; }
 
-    void setRegisterCallback(RegisterCallback cb) { m_onRegister = std::move(cb); }
-    void setCatalogCallback(CatalogCallback cb) { m_onCatalog = std::move(cb); }
-    void setOfflineCallback(OfflineCallback cb) { m_onOffline = std::move(cb); }
-    void setAlarmCallback(AlarmCallback cb) { m_onAlarm = std::move(cb); }
+    void setRegisterCallback(RegisterCallback cb);
+    void setCatalogCallback(CatalogCallback cb);
+    void setOfflineCallback(OfflineCallback cb);
+    void setAlarmCallback(AlarmCallback cb);
 
     std::vector<Gb28181DeviceSession> listRegisteredDevices() const;
 
@@ -93,6 +98,19 @@ public:
     static std::string buildPtzCmdHex(const std::string& action, double speed, int presetId);
 
 private:
+    struct UdpSocket {
+        int fd = -1;
+        ~UdpSocket();
+        UdpSocket() = default;
+        UdpSocket(const UdpSocket&) = delete;
+        UdpSocket& operator=(const UdpSocket&) = delete;
+    };
+
+    struct PendingNonce {
+        std::string nonce;
+        int64_t expiresAtMs = 0;
+    };
+
     struct MediaDialog {
         std::string callId;
         std::string gbDeviceId;
@@ -106,10 +124,10 @@ private:
         bool established = false;
     };
 
-    void recvLoop();
-    void reaperLoop();
-    void handleDatagram(const std::string& msg, const std::string& srcIp, uint16_t srcPort);
-    void sendRaw(const std::string& msg, const std::string& dstIp, uint16_t dstPort);
+    void recvLoop(std::stop_token stopToken);
+    void reaperLoop(std::stop_token stopToken);
+    void handleDatagram(std::string_view msg, const std::string& srcIp, uint16_t srcPort);
+    bool sendRaw(std::string_view msg, std::string_view dstIp, uint16_t dstPort);
 
     void handleRegister(const std::map<std::string, std::string>& hdrs,
                         const std::string& srcIp,
@@ -125,18 +143,21 @@ private:
                         uint16_t srcPort);
 
     Gb28181Config m_cfg;
-    int m_sockFd = -1;
+    std::mutex m_lifecycleMutex;
+    std::shared_ptr<UdpSocket> m_socket;
+    mutable std::mutex m_socketMutex;
     std::atomic<uint16_t> m_boundPort{0};
     std::atomic<bool> m_running{false};
     std::atomic<int> m_snCounter{1};
-    std::thread m_recvThread;
-    std::thread m_reaperThread;
+    std::jthread m_recvThread;
+    std::jthread m_reaperThread;
 
     mutable std::mutex m_mutex;
     std::map<std::string, Gb28181DeviceSession> m_sessions;
-    std::map<std::string, std::string> m_pendingNonces; // callId/device -> nonce
-    std::map<std::string, MediaDialog> m_dialogs;       // callId -> dialog
+    std::map<std::string, PendingNonce> m_pendingNonces; // gbDeviceId -> nonce
+    std::map<std::string, MediaDialog> m_dialogs;        // callId -> dialog
 
+    mutable std::mutex m_callbackMutex;
     RegisterCallback m_onRegister;
     CatalogCallback m_onCatalog;
     OfflineCallback m_onOffline;

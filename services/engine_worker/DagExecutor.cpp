@@ -9,7 +9,10 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
+#include <string_view>
+#include <utility>
 
 #include "Event.h"
 #include "MediaSource.h"
@@ -34,6 +37,12 @@ int64_t nowNs()
         .count();
 }
 
+int64_t msToNs(int64_t ms)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::milliseconds(ms))
+        .count();
+}
+
 json mergePatch(json base, const json& patch)
 {
     if (!patch.is_object()) return base;
@@ -54,18 +63,28 @@ void resolveModelPath(json& cfg, const std::unordered_map<std::string, std::stri
     }
 }
 
-std::string lowerCopy(std::string s)
+std::string lowerCopy(std::string_view in)
 {
+    std::string s(in);
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
-std::string fileBaseName(const std::string& path)
+std::string fileBaseName(std::string_view path)
 {
     const size_t slash = path.find_last_of("/\\");
-    const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
-    return base;
+    const std::string_view base =
+        slash == std::string_view::npos ? path : path.substr(slash + 1);
+    return std::string(base);
+}
+
+std::string jsonStringValue(const json& j, std::string_view key, std::string fallback = {})
+{
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(std::string(key));
+    if (it == j.end() || !it->is_string()) return fallback;
+    return it->get<std::string>();
 }
 
 void applyEventPolicyJson(EventPolicySettings& p, const json& j)
@@ -132,18 +151,6 @@ bool eventPolicyAllows(const EventPolicySettings& p, const std::string& eventTyp
     return false;
 }
 
-json sliceNewArray(const json& before, const json& after)
-{
-    json added = json::array();
-    if (!after.is_array()) return added;
-    const size_t beforeSize = (before.is_array()) ? before.size() : 0;
-    if (after.size() < beforeSize) {
-        // Operator replaced the array; treat all entries as produced by this node.
-        return after;
-    }
-    for (size_t i = beforeSize; i < after.size(); ++i) added.push_back(after[i]);
-    return added;
-}
 
 json sliceFromCount(const json& after, size_t beforeSize)
 {
@@ -160,27 +167,27 @@ size_t arrayCount(const json& j, const char* key)
     return j[key].size();
 }
 
-std::string deriveRuntimeFromOperatorType(const std::string& type)
+std::string deriveRuntimeFromOperatorType(std::string_view type)
 {
-    if (type.rfind("ort.", 0) == 0) return "onnxruntime";
-    if (type.rfind("ov.", 0) == 0) return "openvino";
-    if (type.rfind("trt.", 0) == 0) return "tensorrt";
-    if (type.rfind("python.", 0) == 0) return "python";
-    if (type.rfind("cv.", 0) == 0) return "opencv";
-    if (type.rfind("track.", 0) == 0 || type.rfind("rule.", 0) == 0) return "rule";
-    if (type.rfind("sink.", 0) == 0) return "system";
+    if (type.starts_with("ort.")) return "onnxruntime";
+    if (type.starts_with("ov.")) return "openvino";
+    if (type.starts_with("trt.")) return "tensorrt";
+    if (type.starts_with("python.")) return "python";
+    if (type.starts_with("cv.")) return "opencv";
+    if (type.starts_with("track.") || type.starts_with("rule.")) return "rule";
+    if (type.starts_with("sink.")) return "system";
     return "";
 }
 
-std::string deriveBackendFromOperatorType(const std::string& type)
+std::string deriveBackendFromOperatorType(std::string_view type)
 {
-    if (type.rfind("ort.", 0) == 0) return "cpu";
-    if (type.rfind("ov.", 0) == 0) return "cpu";
-    if (type.rfind("trt.", 0) == 0) return "cuda";
-    if (type.rfind("python.", 0) == 0) return "python_sandbox";
-    if (type.rfind("cv.", 0) == 0) return "cpu";
-    if (type.rfind("track.", 0) == 0 || type.rfind("rule.", 0) == 0) return "cpp";
-    if (type.rfind("sink.", 0) == 0) return "cpp";
+    if (type.starts_with("ort.")) return "cpu";
+    if (type.starts_with("ov.")) return "cpu";
+    if (type.starts_with("trt.")) return "cuda";
+    if (type.starts_with("python.")) return "python_sandbox";
+    if (type.starts_with("cv.")) return "cpu";
+    if (type.starts_with("track.") || type.starts_with("rule.")) return "cpp";
+    if (type.starts_with("sink.")) return "cpp";
     return "";
 }
 
@@ -230,8 +237,9 @@ framedag_core::EventArtifact makeFileArtifact(const std::string& kind,
     a.mimeType = mimeType;
     a.metadata = metadata;
     std::error_code ec;
-    if (!path.empty() && std::filesystem::exists(path, ec)) {
-        a.sizeBytes = static_cast<int64_t>(std::filesystem::file_size(path, ec));
+    if (!path.empty() && std::filesystem::exists(path, ec) && !ec) {
+        const auto size = std::filesystem::file_size(path, ec);
+        if (!ec) a.sizeBytes = static_cast<int64_t>(size);
     }
     return a;
 }
@@ -308,12 +316,8 @@ DagExecutor::DagExecutor(std::string deploymentId,
 DagExecutor::~DagExecutor()
 {
     stop();
-    for (auto& [_, ni] : m_nodes) {
-        if (ni->desc && ni->handle && ni->desc->destroy) {
-            ni->desc->destroy(ni->handle);
-            ni->handle = nullptr;
-        }
-    }
+    // NodeInstance owns PluginOperatorHandle, which destroys plugin handles in
+    // reverse order when m_nodes is cleared during member destruction.
 }
 
 bool DagExecutor::isVirtualSourceOrSink(const std::string& type)
@@ -325,7 +329,9 @@ bool DagExecutor::init(const std::string& pipelineJson,
                        const std::unordered_map<std::string, std::string>& modelPaths,
                        std::string& errorOut)
 {
-    if (!framedag_core::DagSpec::parseAndValidate(pipelineJson, m_spec, errorOut)) {
+    if (!framedag_core::DagSpec::parseAndValidate(std::string_view(pipelineJson),
+                                                 m_spec,
+                                                 errorOut)) {
         return false;
     }
 
@@ -350,7 +356,6 @@ bool DagExecutor::init(const std::string& pipelineJson,
         auto ni = std::make_unique<NodeInstance>();
         ni->id = n.id;
         ni->type = n.type;
-        ni->desc = desc;
         ni->config = n.config;
         ni->eventPolicy = m_pipelineEventPolicy;
         if (ni->config.contains("event_policy")) {
@@ -368,18 +373,17 @@ bool DagExecutor::init(const std::string& pipelineJson,
             }
         }
         resolveModelPath(ni->config, modelPaths);
-        ni->handle = desc->create();
-        if (!ni->handle) {
+        ni->op = PluginOperatorHandle(desc, desc->create ? desc->create() : nullptr);
+        if (!ni->op.handle) {
             errorOut = "Failed to instantiate operator: " + n.type;
             return false;
         }
         if (desc->configure) {
             char errBuf[512] = {};
             const std::string cfgStr = ni->config.dump();
-            if (desc->configure(ni->handle, cfgStr.c_str(), errBuf, sizeof(errBuf)) != 0) {
+            if (desc->configure(ni->op.handle, cfgStr.c_str(), errBuf, sizeof(errBuf)) != 0) {
                 errorOut = "Failed to configure node '" + n.id + "' (" + n.type + "): " +
                            (errBuf[0] ? std::string(errBuf) : "unknown error");
-                desc->destroy(ni->handle);
                 return false;
             }
         }
@@ -404,70 +408,91 @@ void DagExecutor::bindStream(StreamHub* hub,
 
 void DagExecutor::bindStreams(StreamHub* hub, const std::vector<StreamBinding>& bindings)
 {
-    m_streamHub = hub;
-    m_streamInputs.clear();
-    m_hasAutoStartCfg = false;
-    m_streamId.clear();
+    std::vector<BoundStream> newInputs;
+    newInputs.reserve(bindings.size());
     for (const auto& b : bindings) {
         if (b.streamId.empty()) continue;
         BoundStream bs;
-        bs.name = b.name.empty() ? ("input" + std::to_string(m_streamInputs.size())) : b.name;
+        bs.name = b.name.empty() ? ("input" + std::to_string(newInputs.size())) : b.name;
         bs.streamId = b.streamId;
         bs.hasAutoStart = b.hasAutoStart;
         bs.autoStartCfg = b.autoStartCfg;
-        m_streamInputs.push_back(std::move(bs));
+        newInputs.push_back(std::move(bs));
     }
-    if (!m_streamInputs.empty()) {
-        m_streamId = m_streamInputs.front().streamId;
-        m_sourceType = "source.managed_stream";
-        m_sourceConfig = json::object();
-        m_sourceConfig["stream_id"] = m_streamId;
-        if (m_streamInputs.size() > 1) {
+
+    std::string newStreamId;
+    json newSourceConfig = json::object();
+    if (!newInputs.empty()) {
+        newStreamId = newInputs.front().streamId;
+        newSourceConfig["stream_id"] = newStreamId;
+        if (newInputs.size() > 1) {
             json cfgInputs = json::array();
-            for (const auto& bs : m_streamInputs) {
+            for (const auto& bs : newInputs) {
                 cfgInputs.push_back({{"name", bs.name}, {"stream_id", bs.streamId}});
             }
-            m_sourceConfig["inputs"] = std::move(cfgInputs);
+            newSourceConfig["inputs"] = std::move(cfgInputs);
         }
+    }
+
+    std::lock_guard<std::mutex> lock(m_bindingMutex);
+    m_streamHub = hub;
+    m_streamInputs = std::move(newInputs);
+    m_hasAutoStartCfg = false;
+    m_streamId = std::move(newStreamId);
+    if (!m_streamInputs.empty()) {
+        m_sourceType = "source.managed_stream";
+        m_sourceConfig = std::move(newSourceConfig);
     }
 }
 
 void DagExecutor::ensureStreamBindingsFromSourceConfig()
 {
-    if (!m_streamInputs.empty() || !m_streamHub) return;
-    if (m_sourceConfig.contains("inputs") && m_sourceConfig["inputs"].is_array()) {
+    StreamHub* hub = nullptr;
+    std::string sourceType;
+    json sourceConfig = json::object();
+    std::string streamId;
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        if (!m_streamInputs.empty() || !m_streamHub) return;
+        hub = m_streamHub;
+        sourceType = m_sourceType;
+        sourceConfig = m_sourceConfig;
+        streamId = m_streamId;
+    }
+    if (sourceConfig.contains("inputs") && sourceConfig["inputs"].is_array()) {
         std::vector<StreamBinding> bindings;
         size_t idx = 0;
-        for (const auto& item : m_sourceConfig["inputs"]) {
+        for (const auto& item : sourceConfig["inputs"]) {
             if (!item.is_object()) {
                 ++idx;
                 continue;
             }
-            const std::string sid = item.value("stream_id", item.value("streamId", ""));
+            const std::string sid = jsonStringValue(
+                item, "stream_id", jsonStringValue(item, "streamId", ""));
             if (sid.empty()) {
                 ++idx;
                 continue;
             }
             StreamBinding b;
-            b.name = item.value("name", "input" + std::to_string(idx));
+            b.name = jsonStringValue(item, "name", "input" + std::to_string(idx));
             b.streamId = sid;
             bindings.push_back(std::move(b));
             ++idx;
         }
         if (!bindings.empty()) {
-            bindStreams(m_streamHub, bindings);
+            bindStreams(hub, bindings);
             return;
         }
     }
-    std::string sid = m_streamId;
-    if (sid.empty() && m_sourceType == "source.managed_stream") {
-        sid = m_sourceConfig.value("stream_id", "");
+    std::string sid = streamId;
+    if (sid.empty() && sourceType == "source.managed_stream") {
+        sid = jsonStringValue(sourceConfig, "stream_id");
     }
     if (!sid.empty()) {
         StreamBinding b;
         b.name = "frame";
         b.streamId = sid;
-        bindStreams(m_streamHub, {b});
+        bindStreams(hub, {b});
     }
 }
 
@@ -493,16 +518,24 @@ bool DagExecutor::enqueuePacket(framedag_core::FramePacket&& pkt, bool dropOldes
 
 void DagExecutor::flushPreRollToQueue()
 {
-    if (!m_streamHub || m_streamInputs.empty()) return;
-    const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
-    if (m_streamInputs.size() == 1) {
-        const auto& in = m_streamInputs.front();
-        auto pre = m_streamHub->copyPreRollFrames(in.streamId);
-        for (auto& hf : pre) {
+    StreamHub* hub = nullptr;
+    std::vector<BoundStream> inputs;
+    size_t maxQ = 1;
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        hub = m_streamHub;
+        inputs = m_streamInputs;
+        maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
+    }
+    if (!hub || inputs.empty()) return;
+    if (inputs.size() == 1) {
+        const auto& in = inputs.front();
+        auto pre = hub->copyPreRollFrames(in.streamId);
+        for (const auto& hf : pre) {
             if (!hf.image || hf.image->empty()) continue;
             framedag_core::FramePacket pkt;
             pkt.frameId = hf.frameId;
-            pkt.timestampNs = hf.timestampMs * 1000000LL;
+            pkt.timestampNs = msToNs(hf.timestampMs);
             pkt.streamId = in.streamId;
             pkt.image = *hf.image;
             pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
@@ -510,7 +543,7 @@ void DagExecutor::flushPreRollToQueue()
             fi.name = in.name;
             fi.streamId = in.streamId;
             fi.frameId = hf.frameId;
-            fi.timestampNs = hf.timestampMs * 1000000LL;
+            fi.timestampNs = pkt.timestampNs;
             fi.image = *hf.image;
             fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
             pkt.inputs.push_back(std::move(fi));
@@ -526,26 +559,26 @@ void DagExecutor::flushPreRollToQueue()
     // Multi-stream pre-roll: take the latest buffered frame from every input
     // and emit one barrier-synchronized multi-input packet.
     std::vector<HubFrame> latest;
-    latest.reserve(m_streamInputs.size());
-    for (const auto& in : m_streamInputs) {
-        auto pre = m_streamHub->copyPreRollFrames(in.streamId);
+    latest.reserve(inputs.size());
+    for (const auto& in : inputs) {
+        auto pre = hub->copyPreRollFrames(in.streamId);
         if (pre.empty()) return;
         latest.push_back(pre.back());
     }
     if (latest.empty() || !latest[0].image || latest[0].image->empty()) return;
     framedag_core::FramePacket pkt;
     pkt.frameId = latest[0].frameId;
-    pkt.timestampNs = latest[0].timestampMs * 1000000LL;
-    pkt.streamId = m_streamInputs.front().streamId;
+    pkt.timestampNs = msToNs(latest[0].timestampMs);
+    pkt.streamId = inputs.front().streamId;
     pkt.image = *latest[0].image;
     pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
-    for (size_t i = 0; i < m_streamInputs.size(); ++i) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
         if (!latest[i].image || latest[i].image->empty()) continue;
         framedag_core::FrameInput fi;
-        fi.name = m_streamInputs[i].name;
-        fi.streamId = m_streamInputs[i].streamId;
+        fi.name = inputs[i].name;
+        fi.streamId = inputs[i].streamId;
         fi.frameId = latest[i].frameId;
-        fi.timestampNs = latest[i].timestampMs * 1000000LL;
+        fi.timestampNs = msToNs(latest[i].timestampMs);
         fi.image = *latest[i].image;
         fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
         pkt.inputs.push_back(std::move(fi));
@@ -567,21 +600,38 @@ void DagExecutor::setActivation(const ActivationUpdate& upd)
     m_alertEnabled.store(upd.alertEnabled, std::memory_order_release);
     if (upd.targetFps > 0) {
         m_targetFps.store(upd.targetFps, std::memory_order_release);
-        for (auto& in : m_streamInputs) {
-            if (in.subscriber) in.subscriber->setTargetFps(upd.targetFps);
+        std::vector<std::shared_ptr<StreamSubscriber>> subscribers;
+        {
+            std::lock_guard<std::mutex> lock(m_bindingMutex);
+            for (const auto& in : m_streamInputs) {
+                if (in.subscriber) subscribers.push_back(in.subscriber);
+            }
         }
+        for (const auto& sub : subscribers) sub->setTargetFps(upd.targetFps);
     }
     {
         std::lock_guard<std::mutex> lock(m_actMutex);
         m_activationState = upd.activationState.empty() ? (upd.active ? "ACTIVE" : "STANDBY")
                                                         : upd.activationState;
         m_activationReason = upd.reason;
-        m_motionDetector.configure(upd.motion);
     }
+    m_motionDetector.configure(upd.motion);
 
-    // Flush pre-roll frames when waking up if requested
-    if (upd.flushPreRoll && !wasActive && upd.active && m_streamHub) {
-        flushPreRollToQueue();
+    // Queue pre-roll flushing to the process thread; gRPC activation threads
+    // must not touch m_streamInputs/m_spec or the frame queue directly.
+    if (upd.flushPreRoll && !wasActive && upd.active) {
+        bool hasHub = false;
+        {
+            std::lock_guard<std::mutex> lock(m_bindingMutex);
+            hasHub = m_streamHub != nullptr;
+        }
+        if (hasHub) {
+            {
+                std::lock_guard<std::mutex> lock(m_qMutex);
+                m_flushPreRollRequested = true;
+            }
+            m_qNotEmpty.notify_all();
+        }
     }
 }
 
@@ -590,20 +640,43 @@ bool DagExecutor::start(std::string& errorOut)
     if (m_running.exchange(true, std::memory_order_acq_rel)) {
         return true;
     }
-    if (m_streamId.empty() && m_sourceType == "source.managed_stream") {
-        m_streamId = m_sourceConfig.value("stream_id", "");
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        if (m_streamId.empty() && m_sourceType == "source.managed_stream") {
+            m_streamId = jsonStringValue(m_sourceConfig, "stream_id");
+        }
     }
     ensureStreamBindingsFromSourceConfig();
-    if (m_streamInputs.empty() && (!m_streamHub || m_streamId.empty())) {
+
+    bool hasStreamInputs = false;
+    StreamHub* hub = nullptr;
+    std::string streamId;
+    std::string sourceType;
+    json sourceConfig = json::object();
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        hasStreamInputs = !m_streamInputs.empty();
+        hub = m_streamHub;
+        streamId = m_streamId;
+        sourceType = m_sourceType;
+        sourceConfig = m_sourceConfig;
+    }
+    if (!hasStreamInputs && (!hub || streamId.empty())) {
         // Validate inline media source opens cleanly before starting threads
         MediaSource probe;
-        if (!probe.configure(m_sourceType, m_sourceConfig, errorOut)) {
+        if (!probe.configure(sourceType, sourceConfig, errorOut)) {
             m_running.store(false, std::memory_order_release);
             return false;
         }
     }
-    m_processThread = std::thread([this] { processLoop(); });
-    m_sourceThread = std::thread([this] { sourceLoop(); });
+    {
+        std::lock_guard<std::mutex> lock(m_qMutex);
+        m_queue.clear();
+        // Preserve a pre-roll flush request queued before start() (e.g. from
+        // initial activation) so the process thread services it immediately.
+    }
+    m_processThread = std::jthread([this](std::stop_token st) { processLoop(std::move(st)); });
+    m_sourceThread = std::jthread([this](std::stop_token st) { sourceLoop(std::move(st)); });
     return true;
 }
 
@@ -612,16 +685,40 @@ void DagExecutor::stop()
     if (!m_running.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    if (m_streamHub) {
-        for (auto& in : m_streamInputs) {
-            if (in.subscriber) m_streamHub->unsubscribe(in.subscriber);
+    if (m_sourceThread.joinable()) m_sourceThread.request_stop();
+    if (m_processThread.joinable()) m_processThread.request_stop();
+
+    // 1. Close/unsubscribe all current subscribers so blocked pops wake up.
+    StreamHub* hub = nullptr;
+    std::vector<std::shared_ptr<StreamSubscriber>> subscribers;
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        hub = m_streamHub;
+        for (const auto& in : m_streamInputs) {
+            if (in.subscriber) subscribers.push_back(in.subscriber);
         }
     }
-    for (auto& in : m_streamInputs) in.subscriber.reset();
+    if (hub) {
+        for (const auto& sub : subscribers) hub->unsubscribe(sub);
+    }
+
     m_qNotEmpty.notify_all();
     m_qNotFull.notify_all();
+
+    // 2. Join source/process threads before releasing shared subscriber refs.
     if (m_sourceThread.joinable()) m_sourceThread.join();
     if (m_processThread.joinable()) m_processThread.join();
+
+    // 3. Now it is safe to reset shared_ptrs.
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        for (auto& in : m_streamInputs) in.subscriber.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_qMutex);
+        m_queue.clear();
+        m_flushPreRollRequested = false;
+    }
 }
 
 bool DagExecutor::updateNodeConfig(const std::string& nodeId,
@@ -640,35 +737,68 @@ bool DagExecutor::updateNodeConfig(const std::string& nodeId,
     }
     auto& ni = *it->second;
     std::lock_guard<std::mutex> lock(ni.mutex);
-    ni.config = mergePatch(ni.config, patch);
-    if (ni.desc->hot_update) {
-        char errBuf[512] = {};
-        const std::string merged = ni.config.dump();
-        if (ni.desc->hot_update(ni.handle, merged.c_str(), errBuf, sizeof(errBuf)) != 0) {
-            errorOut = errBuf[0] ? std::string(errBuf) : "hot_update failed";
-            return false;
-        }
+    if (!ni.op.desc || !ni.op.desc->hot_update) {
+        errorOut = "Node does not support hot configuration updates: " + nodeId;
+        return false;
     }
+    const json merged = mergePatch(ni.config, patch);
+    char errBuf[512] = {};
+    const std::string mergedStr = merged.dump();
+    if (ni.op.desc->hot_update(ni.op.handle, mergedStr.c_str(), errBuf, sizeof(errBuf)) != 0) {
+        errorOut = errBuf[0] ? std::string(errBuf) : "hot_update failed";
+        return false;
+    }
+    ni.config = merged;
     return true;
 }
 
 OverlaySnapshot DagExecutor::latestSnapshot() const
 {
     std::lock_guard<std::mutex> lock(m_snapMutex);
+    return m_latest ? *m_latest : OverlaySnapshot{};
+}
+
+std::shared_ptr<const OverlaySnapshot> DagExecutor::latestSnapshotShared() const
+{
+    std::lock_guard<std::mutex> lock(m_snapMutex);
     return m_latest;
 }
 
-void DagExecutor::sourceLoop()
+bool DagExecutor::latestSnapshotIfNewer(
+    uint64_t sinceFrameId,
+    std::shared_ptr<const OverlaySnapshot>& out) const
 {
+    std::lock_guard<std::mutex> lock(m_snapMutex);
+    if (!m_latest || m_latest->frameId <= sinceFrameId) return false;
+    out = m_latest;
+    return true;
+}
+
+void DagExecutor::sourceLoop(std::stop_token st)
+{
+    using namespace std::chrono_literals;
     const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
     const bool dropOldest = (m_spec.executionMode == "realtime_stream");
+    const auto isRunning = [this, &st] {
+        return m_running.load(std::memory_order_acquire) && !st.stop_requested();
+    };
+    const auto interruptibleSleep = [&](std::chrono::milliseconds total) {
+        const auto deadline = std::chrono::steady_clock::now() + total;
+        while (isRunning()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+            std::this_thread::sleep_for(std::min(remaining, 50ms));
+        }
+    };
 
     auto makePacket = [](const std::string& name,
                          const std::string& streamId,
                          const HubFrame& hf) {
         framedag_core::FramePacket pkt;
         pkt.frameId = hf.frameId;
-        pkt.timestampNs = hf.timestampMs * 1000000LL;
+        pkt.timestampNs = msToNs(hf.timestampMs);
         pkt.streamId = streamId;
         pkt.image = *hf.image;
         pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
@@ -683,26 +813,81 @@ void DagExecutor::sourceLoop()
         return pkt;
     };
 
-    if (m_streamHub && !m_streamInputs.empty()) {
+    struct RuntimeInput {
+        std::string name;
+        std::string streamId;
+        bool hasAutoStart = false;
+        StreamConfig autoStartCfg;
+        std::shared_ptr<StreamSubscriber> subscriber;
+    };
+
+    StreamHub* hub = nullptr;
+    std::vector<RuntimeInput> inputs;
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        hub = m_streamHub;
+        inputs.reserve(m_streamInputs.size());
+        for (const auto& in : m_streamInputs) {
+            inputs.push_back(RuntimeInput{
+                .name = in.name,
+                .streamId = in.streamId,
+                .hasAutoStart = in.hasAutoStart,
+                .autoStartCfg = in.autoStartCfg,
+                .subscriber = nullptr,
+            });
+        }
+    }
+
+    if (hub && !inputs.empty()) {
         StreamSubscriberOptions opts;
         opts.targetFps = std::max(1, m_targetFps.load(std::memory_order_acquire));
         opts.queueCapacity = maxQ;
         opts.dropOldest = dropOldest;
-        for (auto& in : m_streamInputs) {
-            in.subscriber = m_streamHub->subscribe(
-                in.streamId, opts, in.hasAutoStart ? &in.autoStartCfg : nullptr);
-            if (!in.subscriber) {
-                for (auto& other : m_streamInputs) {
-                    if (other.subscriber) m_streamHub->unsubscribe(other.subscriber);
-                    other.subscriber.reset();
+
+        const auto cleanupSubscriptions = [&] {
+            for (auto& in : inputs) {
+                if (in.subscriber) {
+                    hub->unsubscribe(in.subscriber);
+                    in.subscriber.reset();
                 }
+            }
+            std::lock_guard<std::mutex> lock(m_bindingMutex);
+            for (auto& in : m_streamInputs) in.subscriber.reset();
+        };
+
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto& in = inputs[i];
+            if (!isRunning()) {
+                cleanupSubscriptions();
                 return;
             }
+            auto sub = hub->subscribe(
+                in.streamId, opts, in.hasAutoStart ? &in.autoStartCfg : nullptr);
+            if (!sub) {
+                cleanupSubscriptions();
+                return;
+            }
+            bool registered = false;
+            {
+                std::lock_guard<std::mutex> lock(m_bindingMutex);
+                if (isRunning() && i < m_streamInputs.size()) {
+                    m_streamInputs[i].subscriber = sub;
+                    registered = true;
+                }
+            }
+            if (!registered) {
+                hub->unsubscribe(sub);
+                cleanupSubscriptions();
+                return;
+            }
+            in.subscriber = std::move(sub);
         }
 
-        if (m_streamInputs.size() == 1) {
-            auto& in = m_streamInputs.front();
-            while (m_running.load(std::memory_order_acquire)) {
+        if (!isRunning()) return;
+
+        if (inputs.size() == 1) {
+            auto& in = inputs.front();
+            while (isRunning()) {
                 HubFrame hf;
                 if (!in.subscriber->pop(hf, 150)) continue;
                 if (!hf.image || hf.image->empty()) continue;
@@ -713,15 +898,15 @@ void DagExecutor::sourceLoop()
 
         // Multi-stream barrier sync: keep the latest pending frame per input
         // and emit one multi-input packet once every input has a fresh frame.
-        const size_t n = m_streamInputs.size();
+        const size_t n = inputs.size();
         std::vector<HubFrame> latest(n);
         std::vector<bool> hasFrame(n, false);
-        while (m_running.load(std::memory_order_acquire)) {
+        while (isRunning()) {
             bool gotAny = false;
             for (size_t i = 0; i < n; ++i) {
                 HubFrame hf;
-                while (m_streamInputs[i].subscriber &&
-                       m_streamInputs[i].subscriber->pop(hf, 0)) {
+                while (inputs[i].subscriber &&
+                       inputs[i].subscriber->pop(hf, 0)) {
                     if (!hf.image || hf.image->empty()) continue;
                     if (hasFrame[i]) {
                         m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -740,23 +925,23 @@ void DagExecutor::sourceLoop()
             }
             if (!all) {
                 if (!gotAny) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    interruptibleSleep(2ms);
                 }
                 continue;
             }
             framedag_core::FramePacket pkt;
             pkt.frameId = latest[0].frameId;
-            pkt.timestampNs = latest[0].timestampMs * 1000000LL;
-            pkt.streamId = m_streamInputs[0].streamId;
+            pkt.timestampNs = msToNs(latest[0].timestampMs);
+            pkt.streamId = inputs[0].streamId;
             pkt.image = *latest[0].image;
             pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
             pkt.inputs.reserve(n);
             for (size_t i = 0; i < n; ++i) {
                 framedag_core::FrameInput fi;
-                fi.name = m_streamInputs[i].name;
-                fi.streamId = m_streamInputs[i].streamId;
+                fi.name = inputs[i].name;
+                fi.streamId = inputs[i].streamId;
                 fi.frameId = latest[i].frameId;
-                fi.timestampNs = latest[i].timestampMs * 1000000LL;
+                fi.timestampNs = msToNs(latest[i].timestampMs);
                 fi.image = *latest[i].image;
                 fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
                 pkt.inputs.push_back(std::move(fi));
@@ -767,23 +952,30 @@ void DagExecutor::sourceLoop()
         return;
     }
 
+    std::string sourceType;
+    json sourceConfig = json::object();
+    {
+        std::lock_guard<std::mutex> lock(m_bindingMutex);
+        sourceType = m_sourceType;
+        sourceConfig = m_sourceConfig;
+    }
     MediaSource source;
     std::string err;
-    if (!source.configure(m_sourceType, m_sourceConfig, err)) {
+    if (!source.configure(sourceType, sourceConfig, err)) {
         return;
     }
     const int fps = std::max(1, source.targetFps());
     const auto interval = std::chrono::milliseconds(1000 / fps);
 
-    while (m_running.load(std::memory_order_acquire)) {
+    while (isRunning()) {
         const auto t0 = std::chrono::steady_clock::now();
         framedag_core::FramePacket pkt;
         pkt.timestampNs = nowNs();
         pkt.streamId = m_deploymentId;
         pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
         if (!source.nextFrame(pkt.image, pkt.frameId)) {
-            if (m_sourceType == "source.video_or_rtsp" || m_sourceType == "source.rtsp") {
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (sourceType == "source.video_or_rtsp" || sourceType == "source.rtsp") {
+                interruptibleSleep(200ms);
                 continue;
             }
             break;
@@ -801,7 +993,7 @@ void DagExecutor::sourceLoop()
 
         const auto elapsed = std::chrono::steady_clock::now() - t0;
         if (elapsed < interval) {
-            std::this_thread::sleep_for(interval - elapsed);
+            interruptibleSleep(std::chrono::duration_cast<std::chrono::milliseconds>(interval - elapsed));
         }
     }
 }
@@ -918,7 +1110,7 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
             ctx.input_count = inputViews.size();
 
             char errBuf[512] = {};
-            const int rc = ni.desc->process(ni.handle, &ctx, errBuf, sizeof(errBuf));
+            const int rc = ni.op.desc->process(ni.op.handle, &ctx, errBuf, sizeof(errBuf));
             if (rc != 0) {
                 nodeErr = errBuf[0] ? std::string(errBuf) : "operator failed";
             } else {
@@ -929,17 +1121,45 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
                     }
                 }
                 if (ctx.out_image_data && ctx.out_width > 0 && ctx.out_height > 0) {
-                    auto copied = framedag_core::ImageBuffer::allocateCpu(
-                        ctx.out_width, ctx.out_height, ctx.out_format);
-                    const size_t rowBytes =
-                        static_cast<size_t>(ctx.out_width) * static_cast<size_t>(ctx.out_channels);
-                    for (int y = 0; y < ctx.out_height; ++y) {
-                        std::memcpy(copied.data() + static_cast<size_t>(y) * copied.stride(),
-                                    ctx.out_image_data + static_cast<size_t>(y) * ctx.out_stride,
-                                    rowBytes);
+                    const bool packedFormat = ctx.out_format == FRAMEDAG_PIX_BGR8 ||
+                                              ctx.out_format == FRAMEDAG_PIX_RGB8 ||
+                                              ctx.out_format == FRAMEDAG_PIX_GRAY8;
+                    const int expectedChannels =
+                        packedFormat
+                            ? framedag_core::ImageBuffer::channelsForFormat(ctx.out_format)
+                            : 0;
+                    const int64_t rowBytes64 =
+                        packedFormat
+                            ? static_cast<int64_t>(ctx.out_width) * expectedChannels
+                            : 0;
+                    const bool validLayout =
+                        packedFormat && ctx.out_channels == expectedChannels && rowBytes64 > 0 &&
+                        ctx.out_stride >= rowBytes64 && ctx.out_stride <= (1 << 30) &&
+                        ctx.out_width <= 16384 && ctx.out_height <= 16384;
+                    if (!validLayout) {
+                        if (nodeErr.empty()) {
+                            nodeErr = "operator returned invalid output image layout";
+                        }
+                    } else {
+                        auto copied = framedag_core::ImageBuffer::allocateCpu(
+                            ctx.out_width, ctx.out_height, ctx.out_format);
+                        if (copied.empty()) {
+                            if (nodeErr.empty()) {
+                                nodeErr = "failed to allocate operator output image";
+                            }
+                        } else {
+                            const size_t rowBytes = static_cast<size_t>(rowBytes64);
+                            const size_t srcStride = static_cast<size_t>(ctx.out_stride);
+                            for (int y = 0; y < ctx.out_height; ++y) {
+                                std::copy_n(ctx.out_image_data + static_cast<size_t>(y) * srcStride,
+                                            rowBytes,
+                                            copied.data() +
+                                                static_cast<size_t>(y) * copied.stride());
+                            }
+                            pkt.image = std::move(copied);
+                            if (!pkt.inputs.empty()) pkt.inputs[0].image = pkt.image;
+                        }
                     }
-                    pkt.image = std::move(copied);
-                    if (!pkt.inputs.empty()) pkt.inputs[0].image = pkt.image;
                 }
             }
             if (ctx.release_output) {
@@ -1485,45 +1705,57 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
         actReason = m_activationReason;
     }
 
-    // Update latest preview snapshot for WebSocket overlay stream
+    // Publish latest preview snapshot for WebSocket overlay stream
     {
+        auto snap = std::make_shared<OverlaySnapshot>();
+        snap->frameId = pkt.frameId;
+        snap->timestampMs = nowMs();
+        snap->width = pkt.image.width();
+        snap->height = pkt.image.height();
+        snap->fps = m_fps.load(std::memory_order_acquire);
+        snap->droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
+        snap->jpeg = snapJpeg;
+        snap->annotationsJson = pkt.annotations.dump();
+        snap->nodeTimingsJson = timings.dump();
+        snap->activationState = actState;
+        snap->activationReason = actReason;
+        snap->alertEnabled = alertsOn;
+        snap->events = std::move(frameEvents);
         std::lock_guard<std::mutex> lock(m_snapMutex);
-        m_latest.frameId = pkt.frameId;
-        m_latest.timestampMs = nowMs();
-        m_latest.width = pkt.image.width();
-        m_latest.height = pkt.image.height();
-        m_latest.fps = m_fps.load(std::memory_order_acquire);
-        m_latest.droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
-        m_latest.jpeg = snapJpeg;
-        m_latest.annotationsJson = pkt.annotations.dump();
-        m_latest.nodeTimingsJson = timings.dump();
-        m_latest.activationState = actState;
-        m_latest.activationReason = actReason;
-        m_latest.alertEnabled = alertsOn;
-        m_latest.events = std::move(frameEvents);
+        m_latest = std::move(snap);
     }
     m_executedFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
-void DagExecutor::processLoop()
+void DagExecutor::processLoop(std::stop_token st)
 {
     auto fpsWindowStart = std::chrono::steady_clock::now();
     uint64_t fpsFrames = 0;
+    const auto isRunning = [this, &st] {
+        return m_running.load(std::memory_order_acquire) && !st.stop_requested();
+    };
 
-    while (m_running.load(std::memory_order_acquire)) {
+    while (isRunning()) {
         framedag_core::FramePacket pkt;
+        bool flushRequested = false;
         {
             std::unique_lock<std::mutex> lock(m_qMutex);
-            m_qNotEmpty.wait(lock, [this] {
-                return !m_running.load(std::memory_order_acquire) || !m_queue.empty();
+            m_qNotEmpty.wait(lock, [&] {
+                return !isRunning() || !m_queue.empty() || m_flushPreRollRequested;
             });
-            if (!m_running.load(std::memory_order_acquire) && m_queue.empty()) {
-                break;
+            flushRequested = m_flushPreRollRequested;
+            m_flushPreRollRequested = false;
+            if (flushRequested && isRunning()) {
+                lock.unlock();
+                flushPreRollToQueue();
+                continue;
             }
+            if (!isRunning()) break;
+            if (m_queue.empty()) continue;
             pkt = std::move(m_queue.front());
             m_queue.pop_front();
         }
-        m_qNotFull.notify_one();
+        m_qNotFull.notify_all();
 
         bool runFrame = m_active.load(std::memory_order_acquire);
         std::string actState;
@@ -1544,20 +1776,21 @@ void DagExecutor::processLoop()
                 actReason = m_activationReason;
             }
             const auto snapJpeg = pkt.image.encodeJpeg(70);
+            auto snap = std::make_shared<OverlaySnapshot>();
+            snap->frameId = pkt.frameId;
+            snap->timestampMs = nowMs();
+            snap->width = pkt.image.width();
+            snap->height = pkt.image.height();
+            snap->fps = 0.0;
+            snap->droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
+            snap->jpeg = snapJpeg;
+            snap->annotationsJson = framedag_core::FramePacket::makeEmptyAnnotations().dump();
+            snap->nodeTimingsJson = "{}";
+            snap->activationState = actState;
+            snap->activationReason = actReason;
+            snap->alertEnabled = m_alertEnabled.load(std::memory_order_acquire);
             std::lock_guard<std::mutex> lock(m_snapMutex);
-            m_latest.frameId = pkt.frameId;
-            m_latest.timestampMs = nowMs();
-            m_latest.width = pkt.image.width();
-            m_latest.height = pkt.image.height();
-            m_latest.fps = 0.0;
-            m_latest.droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
-            m_latest.jpeg = snapJpeg;
-            m_latest.annotationsJson = framedag_core::FramePacket::makeEmptyAnnotations().dump();
-            m_latest.nodeTimingsJson = "{}";
-            m_latest.activationState = actState;
-            m_latest.activationReason = actReason;
-            m_latest.alertEnabled = m_alertEnabled.load(std::memory_order_acquire);
-            m_latest.events.clear();
+            m_latest = std::move(snap);
             continue;
         }
 

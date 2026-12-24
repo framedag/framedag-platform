@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <type_traits>
 extern "C" {
 #endif
 
@@ -113,10 +114,22 @@ typedef struct FrameDAGOperatorDescriptorV1 {
 // Unique C ABI symbol exported by every FrameDAG plugin shared library (.so)
 typedef const FrameDAGOperatorDescriptorV1* (*FrameDAGRegisterOperatorsFn)(size_t* out_count);
 
+#if defined(_WIN32)
+#define FRAMEDAG_PLUGIN_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
 #define FRAMEDAG_PLUGIN_EXPORT __attribute__((visibility("default")))
+#else
+#define FRAMEDAG_PLUGIN_EXPORT
+#endif
 
 #ifdef __cplusplus
 } // extern "C"
+static_assert(FRAMEDAG_OPERATOR_ABI_VERSION == 1, "Unexpected FrameDAG operator ABI version");
+static_assert(std::is_standard_layout_v<FrameDAGImageView>);
+static_assert(std::is_standard_layout_v<FrameDAGInputView>);
+static_assert(std::is_standard_layout_v<FrameDAGFrameContext>);
+static_assert(std::is_standard_layout_v<FrameDAGOperatorDescriptorV1>);
+static_assert(std::is_standard_layout_v<FrameDAGOperatorPort>);
 #endif
 
 #endif // FRAMEDAG_SDK_OPERATOR_V1_H_
