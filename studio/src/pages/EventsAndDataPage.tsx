@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, Cuboid, Download, Flag, Gauge, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
+import { Check, Cuboid, Download, Flag, Gauge, Play, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -106,9 +106,10 @@ function StatBars({
 
 interface EventsAndDataPageProps {
   onOpen3D?: (eventId: string) => void
+  onOpenMedia?: (streamId: string, timestampMs: number) => void
 }
 
-export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
+export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPageProps) {
   const { t, formatTime } = useI18n()
   const [events, setEvents] = useState<FrameDAGEventInfo[]>([])
   const [totalEvents, setTotalEvents] = useState(0)
@@ -384,6 +385,17 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="flex flex-wrap gap-1.5 pt-0">
+                    {onOpenMedia && ev.streamId && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => onOpenMedia(ev.streamId || '', ev.timestampMs)}
+                      >
+                        <Play className="h-3 w-3 mr-1" />
+                        {t('View Recording')}
+                      </Button>
+                    )}
                     {onOpen3D &&
                       (ev.eventType === 'inference.reconstruction' ||
                         ev.artifacts?.some((a) =>

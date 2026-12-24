@@ -186,6 +186,9 @@ private:
     std::string buildSetRefreshCookie(const std::string& rawToken, int maxAgeSec) const;
 
     void handleReportEvent(const framedag::common::FrameDAGEvent& ev);
+    void processEventLinkage(const nlohmann::json& eventJson);
+    void clipLoop(std::stop_token stopToken);
+    bool processClipJob(const nlohmann::json& job);
     void notifyLoop(std::stop_token stopToken);
     void broadcastEvent(const nlohmann::json& event);
     void enqueueNotification(const nlohmann::json& event);
@@ -248,6 +251,7 @@ private:
     std::condition_variable m_notifyCv;
     std::deque<nlohmann::json> m_notifyQueue;
     std::jthread m_notifyThread;
+    std::jthread m_clipThread;
 
     // Training job process manager (dedicated trainer subprocesses)
     std::mutex m_trainMutex;

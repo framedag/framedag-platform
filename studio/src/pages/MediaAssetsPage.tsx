@@ -35,8 +35,10 @@ function formatDuration(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-export function MediaAssetsPage() {
+export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearch?: string; initialSeekMs?: number } = {}) {
   const { t, formatDateTime } = useI18n()
+  const [seekTargetMs, setSeekTargetMs] = useState(initialSeekMs ?? 0)
+  const autoOpenedRef = useRef(false)
   const [recordings, setRecordings] = useState<MediaRecordingInfo[]>([])
   const [assets, setAssets] = useState<MediaAssetInfo[]>([])
   const [clips, setClips] = useState<MediaClipJob[]>([])
@@ -89,19 +91,41 @@ export function MediaAssetsPage() {
     const video = videoRef.current
     if (!playbackOpen || !url || !video) return
     let hls: Hls | null = null
+    const applySeek = () => {
+      if (seekTargetMs > 0) video.currentTime = seekTargetMs / 1000
+    }
+    video.addEventListener('loadedmetadata', applySeek)
     if (Hls.isSupported()) {
       hls = new Hls({ enableWorker: true })
+      hls.on(Hls.Events.MANIFEST_PARSED, applySeek)
       hls.loadSource(url)
       hls.attachMedia(video)
     } else {
       video.src = url
     }
     return () => {
+      video.removeEventListener('loadedmetadata', applySeek)
       if (hls) hls.destroy()
       video.removeAttribute('src')
       video.load()
     }
-  }, [playback, playbackOpen])
+  }, [playback, playbackOpen, seekTargetMs])
+
+  useEffect(() => {
+    if (initialSearch) setSearch(initialSearch)
+  }, [initialSearch])
+
+  useEffect(() => {
+    if (!initialSearch || autoOpenedRef.current || assets.length === 0) return
+    const match = assets.find((a) => a.streamId === initialSearch || a.recordingId === initialSearch || a.sessionId === initialSearch)
+    if (match) {
+      autoOpenedRef.current = true
+      const seek = initialSeekMs && match.startedAtMs > 0
+        ? Math.max(0, initialSeekMs - match.startedAtMs)
+        : initialSeekMs
+      void openPlayback(match.id, seek)
+    }
+  }, [assets, initialSearch, initialSeekMs])
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -172,9 +196,10 @@ export function MediaAssetsPage() {
     }
   }
 
-  const openPlayback = async (assetId: string) => {
+  const openPlayback = async (assetId: string, seekMs?: number) => {
     try {
       const data = await fetchMediaPlayback(assetId)
+      setSeekTargetMs(seekMs ?? 0)
       setPlayback(data)
       setPlaybackOpen(true)
     } catch (err) {

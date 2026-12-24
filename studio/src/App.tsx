@@ -58,6 +58,8 @@ export function App() {
   const [monitorDepId, setMonitorDepId] = useState<string | undefined>(undefined)
   const [reconstructionEventId, setReconstructionEventId] = useState<string | undefined>(undefined)
   const [streamsFilterDeviceId, setStreamsFilterDeviceId] = useState<string | undefined>(undefined)
+  const [mediaSearch, setMediaSearch] = useState<string | undefined>(undefined)
+  const [mediaSeekMs, setMediaSeekMs] = useState<number | undefined>(undefined)
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
 
   useEffect(() => {
@@ -94,6 +96,12 @@ export function App() {
   const openReconstruction = (eventId: string) => {
     setReconstructionEventId(eventId)
     setTab('reconstruction')
+  }
+
+  const openMediaForEvent = (streamId: string, timestampMs: number) => {
+    setMediaSearch(streamId)
+    setMediaSeekMs(timestampMs)
+    setTab('media')
   }
 
   return (
@@ -176,12 +184,12 @@ export function App() {
           {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}
           {tab === 'training' && <TrainingPage />}
           {tab === 'monitor' && <LiveMonitorPage initialDeploymentId={monitorDepId} />}
-          {tab === 'media' && <MediaAssetsPage />}
+          {tab === 'media' && <MediaAssetsPage initialSearch={mediaSearch} initialSeekMs={mediaSeekMs} />}
           {tab === 'reconstruction' && (
             <ReconstructionPage initialEventId={reconstructionEventId} />
           )}
           {tab === 'models' && <ModelsPage />}
-          {tab === 'events' && <EventsAndDataPage onOpen3D={openReconstruction} />}
+          {tab === 'events' && <EventsAndDataPage onOpen3D={openReconstruction} onOpenMedia={openMediaForEvent} />}
           {tab === 'settings' && <SettingsPage />}
         </div>
       </main>

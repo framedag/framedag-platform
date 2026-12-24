@@ -352,6 +352,7 @@ PolicyEvalResult evaluatePolicyUnified(const nlohmann::json& policy,
     for (const auto& rule : policy["rules"]) {
         if (!rule.is_object()) continue;
         const std::string rtype = jsonStr(rule, "type");
+        if (rtype == "media_action") continue;
         const std::string rid = jsonStr(rule, "id", rtype.c_str());
         bool rMatch = false;
         std::string rReason;

@@ -849,6 +849,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
 
     m_running.store(true);
     m_notifyThread = std::jthread([this](std::stop_token st) { notifyLoop(st); });
+    m_clipThread = std::jthread([this](std::stop_token st) { clipLoop(st); });
     m_acceptThread = std::jthread([this](std::stop_token st) { acceptLoop(st); });
     m_policyThread = std::jthread([this](std::stop_token st) { policyLoop(st); });
     m_framedagReconcileThread =
@@ -890,6 +891,7 @@ void ControlPlaneServer::stop() {
     if (m_policyThread.joinable()) m_policyThread.request_stop();
     if (m_framedagReconcileThread.joinable()) m_framedagReconcileThread.request_stop();
     if (m_notifyThread.joinable()) m_notifyThread.request_stop();
+    if (m_clipThread.joinable()) m_clipThread.request_stop();
     if (m_trainThread.joinable()) m_trainThread.request_stop();
     m_trainCv.notify_all();
 
@@ -924,6 +926,9 @@ void ControlPlaneServer::stop() {
     }
     if (m_notifyThread.joinable()) {
         m_notifyThread.join();
+    }
+    if (m_clipThread.joinable()) {
+        m_clipThread.join();
     }
     if (m_trainThread.joinable()) {
         m_trainThread.join();
@@ -2210,6 +2215,7 @@ void ControlPlaneServer::handleReportEvent(const framedag::common::FrameDAGEvent
     if (!m_store.insertEvent(eventJson)) {
         spdlog::error("Failed to persist event {}", evId);
     }
+    processEventLinkage(eventJson);
 
     if (ev.is_hard_example() && !ev.snapshot_jpeg().empty()) {
         const std::string hxId = "hx_" + framedag_auth::randomHex(6);
@@ -5543,6 +5549,26 @@ bool ControlPlaneServer::startFramedagRecording(const std::string& recId,
     (*rec)["source"] = src;
     (*rec)["updatedAtMs"] = nowMs();
     m_store.upsertMediaRecording(*rec);
+    auto existing = m_store.listMediaAssets("", recId, "", 1);
+    if (!existing.is_array() || existing.empty()) {
+        const int64_t now = nowMs();
+        nlohmann::json asset = {
+            {"id", "asset_" + framedag_auth::randomHex(6)},
+            {"kind", "recording"},
+            {"recordingId", recId},
+            {"sessionId", sessionId},
+            {"streamId", (*rec).value("streamId", "")},
+            {"name", (*rec).value("name", recId)},
+            {"status", "processing"},
+            {"playlistPath", storedPath},
+            {"storagePrefix", (*rec).value("storagePrefix", "")},
+            {"startedAtMs", (*rec).value("startedAtMs", now)},
+            {"createdAtMs", now},
+            {"updatedAtMs", now},
+            {"tags", nlohmann::json::array()},
+        };
+        m_store.upsertMediaAsset(asset);
+    }
     recOut = *rec;
     return true;
 }
@@ -5631,6 +5657,265 @@ bool ControlPlaneServer::ingestRecordingMetadata(const std::string& recId,
     m_store.upsertMediaRecording(*rec);
     recOut = *rec;
     assetOut = asset;
+    return true;
+}
+
+
+void ControlPlaneServer::processEventLinkage(const nlohmann::json& eventJson) {
+    if (!eventJson.is_object()) return;
+    const std::string streamId = jStr(eventJson, "streamId", "");
+    if (streamId.empty()) return;
+    const int64_t ts = jInt64(eventJson, "timestampMs", nowMs());
+    const std::string eventId = jStr(eventJson, "id", "ev_" + framedag_auth::randomHex(6));
+    const std::string kind = jStr(eventJson, "kind", "custom");
+    const std::string eventType = jStr(eventJson, "eventType", kind);
+    const std::string severity = jStr(eventJson, "severity", "info");
+    const std::string label = jStr(eventJson, "label", jStr(eventJson, "subject", ""));
+    const nlohmann::json payload = eventJson.value("payload", nlohmann::json::object());
+    auto assets = m_store.listMediaAssets("", "", streamId, 200);
+    if (!assets.is_array()) return;
+    for (const auto& asset : assets) {
+        if (!asset.is_object() || asset.value("streamId", "") != streamId) continue;
+        const std::string recordingId = asset.value("recordingId", "");
+        if (recordingId.empty()) continue;
+        const int64_t started = asset.value("startedAtMs", int64_t{0});
+        int64_t assetTimeMs = started > 0 ? ts - started : 0;
+        const int64_t duration = asset.value("durationMs", int64_t{0});
+        if (assetTimeMs < -2000) continue;
+        if (duration > 0 && assetTimeMs > duration + 2000) continue;
+        if (assetTimeMs < 0) assetTimeMs = 0;
+        const std::string assetId = asset.value("id", "");
+        nlohmann::json marker = {
+            {"id", "mk_" + eventId + "_" + assetId},
+            {"assetId", assetId},
+            {"recordingId", recordingId},
+            {"eventId", eventId},
+            {"eventType", eventType},
+            {"severity", severity},
+            {"assetTimeMs", assetTimeMs},
+            {"wallclockMs", ts},
+            {"label", label},
+            {"payload", payload},
+            {"createdAtMs", nowMs()},
+        };
+        if (!m_store.upsertMediaEventMarker(marker)) {
+            spdlog::warn("Failed to persist media event marker for event {}", eventId);
+        }
+
+        std::set<std::string> policyIds;
+        const std::string depId = jStr(eventJson, "deploymentId", "");
+        auto deps = m_store.listDeployments();
+        if (deps.is_array()) {
+            for (const auto& dep : deps) {
+                if (!dep.is_object()) continue;
+                const bool match = (!depId.empty() && dep.value("id", "") == depId) ||
+                                   (dep.value("streamId", "") == streamId);
+                if (!match) continue;
+                const std::string pid = dep.value("policyId", "");
+                if (!pid.empty()) policyIds.insert(pid);
+            }
+        }
+        for (const auto& pid : policyIds) {
+            auto pol = m_store.findPolicy(pid);
+            if (!pol || !pol->contains("rules") || !(*pol)["rules"].is_array()) continue;
+            for (const auto& rule : (*pol)["rules"]) {
+                if (!rule.is_object() || rule.value("type", "") != "media_action") continue;
+                if (rule.contains("event_types") && rule["event_types"].is_array() &&
+                    !rule["event_types"].empty()) {
+                    bool matchedType = false;
+                    for (const auto& et : rule["event_types"]) {
+                        if (et.is_string() &&
+                            (PolicyEngine::wildcardMatch(et.get<std::string>(), eventType) ||
+                             PolicyEngine::wildcardMatch(et.get<std::string>(), kind))) {
+                            matchedType = true;
+                            break;
+                        }
+                    }
+                    if (!matchedType) continue;
+                }
+                bool wantClip = false;
+                if (rule.contains("actions") && rule["actions"].is_array()) {
+                    for (const auto& a : rule["actions"]) {
+                        if (a.is_string() && a.get<std::string>() == "clip") wantClip = true;
+                    }
+                } else {
+                    wantClip = true;
+                }
+                if (!wantClip) continue;
+                const int64_t preMs = rule.value("pre_roll_ms",
+                    rule.value<int64_t>("pre_roll_sec", 0) * 1000);
+                const int64_t postMs = rule.value("post_roll_ms",
+                    rule.value<int64_t>("post_roll_sec", 0) * 1000);
+                const std::string jobId = "clip_" + eventId + "_" + assetId;
+                if (m_store.findMediaClipJob(jobId)) continue;
+                nlohmann::json job = {
+                    {"id", jobId},
+                    {"recordingId", recordingId},
+                    {"assetId", assetId},
+                    {"startMs", assetTimeMs},
+                    {"endMs", assetTimeMs},
+                    {"preRollMs", preMs},
+                    {"postRollMs", postMs},
+                    {"reason", "event:" + eventType},
+                    {"status", "pending"},
+                    {"createdAtMs", nowMs()},
+                    {"updatedAtMs", nowMs()},
+                };
+                if (!m_store.upsertMediaClipJob(job)) {
+                    spdlog::warn("Failed to enqueue clip job {}", jobId);
+                }
+            }
+        }
+    }
+}
+
+void ControlPlaneServer::clipLoop(std::stop_token st) {
+    while (!st.stop_requested()) {
+        auto jobs = m_store.listMediaClipJobs("pending", "", 20);
+        if (jobs.is_array()) {
+            for (const auto& job : jobs) {
+                if (st.stop_requested()) break;
+                if (job.is_object()) processClipJob(job);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+}
+
+bool ControlPlaneServer::processClipJob(const nlohmann::json& job) {
+    const std::string jobId = jStr(job, "id", "");
+    auto fail = [&](const std::string& err) {
+        nlohmann::json bad = job;
+        bad["status"] = "error";
+        bad["error"] = err;
+        bad["updatedAtMs"] = nowMs();
+        m_store.upsertMediaClipJob(bad);
+        spdlog::warn("Clip job {} failed: {}", jobId, err);
+        return false;
+    };
+    const std::string recordingId = jStr(job, "recordingId", "");
+    nlohmann::json sourceAsset = nlohmann::json::object();
+    if (auto a = m_store.findMediaAsset(jStr(job, "assetId", ""))) sourceAsset = *a;
+    if (sourceAsset.empty()) {
+        auto list = m_store.listMediaAssets("", recordingId, "", 1);
+        if (list.is_array() && !list.empty()) sourceAsset = list[0];
+    }
+    if (sourceAsset.empty()) return fail("asset_not_found");
+    auto segments = m_store.listMediaSegments(recordingId);
+    if (!segments.is_array() || segments.empty()) return fail("no_segments");
+
+    int64_t anchorStart = jInt64(job, "startMs", 0);
+    int64_t anchorEnd = jInt64(job, "endMs", anchorStart);
+    if (anchorEnd < anchorStart) std::swap(anchorStart, anchorEnd);
+    const int64_t pre = std::max<int64_t>(0, jInt64(job, "preRollMs", 0));
+    const int64_t post = std::max<int64_t>(0, jInt64(job, "postRollMs", 0));
+    const int64_t rangeStart = std::max<int64_t>(0, anchorStart - pre);
+    const int64_t rangeEnd = std::max(rangeStart, anchorEnd + post);
+    nlohmann::json selected = nlohmann::json::array();
+    for (const auto& seg : segments) {
+        if (!seg.is_object()) continue;
+        const int64_t s = seg.value("startMs", int64_t{0});
+        const int64_t d = std::max<int64_t>(1, seg.value("durationMs", int64_t{0}));
+        if (s + d > rangeStart && s < rangeEnd) selected.push_back(seg);
+    }
+    if (selected.empty()) return fail("no_segments_in_range");
+
+    const std::filesystem::path sourceRoot =
+        std::filesystem::path(sourceAsset.value("playlistPath", "")).parent_path();
+    const std::filesystem::path clipDir =
+        std::filesystem::path(m_cfg.mediaStorageDir) / "clips" / jobId;
+    std::error_code ec;
+    std::filesystem::create_directories(clipDir, ec);
+    if (!sourceRoot.empty()) {
+        const auto initSrc = sourceRoot / "init.mp4";
+        if (std::filesystem::exists(initSrc, ec)) {
+            std::filesystem::copy_file(initSrc, clipDir / "init.mp4",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+        }
+    }
+
+    const std::string clipAssetId = "asset_" + framedag_auth::randomHex(6);
+    std::ostringstream playlist;
+    playlist << "#EXTM3U\n#EXT-X-VERSION:7\n";
+    int64_t totalMs = 0;
+    int64_t maxDurMs = 0;
+    int64_t firstStartMs = -1;
+    int64_t lastEndMs = 0;
+    int64_t totalBytes = 0;
+    int idx = 0;
+    nlohmann::json clipSegments = nlohmann::json::array();
+    for (const auto& seg : selected) {
+        const std::filesystem::path src(seg.value("filePath", ""));
+        if (!std::filesystem::exists(src, ec)) return fail("segment_file_missing");
+        const std::string dstName = "segment_" + std::to_string(idx) + ".m4s";
+        std::filesystem::copy_file(src, clipDir / dstName,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) return fail("segment_copy_failed");
+        int64_t durMs = std::max<int64_t>(1, seg.value("durationMs", int64_t{0}));
+        int64_t segStart = seg.value("startMs", int64_t{0});
+        if (firstStartMs < 0) firstStartMs = segStart;
+        lastEndMs = segStart + durMs;
+        totalMs += durMs;
+        maxDurMs = std::max(maxDurMs, durMs);
+        std::error_code fec;
+        totalBytes += static_cast<int64_t>(std::filesystem::file_size(clipDir / dstName, fec));
+        playlist << "#EXTINF:" << (static_cast<double>(durMs) / 1000.0) << ",\n"
+                 << dstName << "\n";
+        clipSegments.push_back({{"recordingId", clipAssetId}, {"seq", idx},
+                                {"filePath", (clipDir / dstName).string()},
+                                {"startMs", segStart - firstStartMs},
+                                {"durationMs", durMs},
+                                {"startedAtMs", sourceAsset.value("startedAtMs", int64_t{0}) +
+                                                    (segStart - firstStartMs)},
+                                {"sizeBytes", static_cast<int64_t>(std::filesystem::file_size(
+                                                  clipDir / dstName, fec))}});
+        ++idx;
+    }
+    const int64_t targetDur = std::max<int64_t>(1, (maxDurMs + 999) / 1000);
+    std::ostringstream finalPlaylist;
+    finalPlaylist << playlist.str() << "#EXT-X-TARGETDURATION:" << targetDur << "\n"
+                  << "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+                  << "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ENDLIST\n";
+    const std::filesystem::path clipPlaylist = clipDir / "index.m3u8";
+    {
+        std::ofstream out(clipPlaylist);
+        out << finalPlaylist.str();
+    }
+    const int64_t now = nowMs();
+    nlohmann::json clipAsset = nlohmann::json::object();
+    clipAsset["id"] = clipAssetId;
+    clipAsset["kind"] = "clip";
+    clipAsset["recordingId"] = clipAssetId;
+    clipAsset["sessionId"] = sourceAsset.value("sessionId", "");
+    clipAsset["streamId"] = sourceAsset.value("streamId", "");
+    clipAsset["name"] = sourceAsset.value("name", "recording") + "-" + jStr(job, "reason", "clip");
+    clipAsset["status"] = "ready";
+    clipAsset["playlistPath"] = clipPlaylist.string();
+    clipAsset["storagePrefix"] = clipDir.string();
+    clipAsset["durationMs"] = totalMs;
+    clipAsset["startedAtMs"] =
+        sourceAsset.value("startedAtMs", int64_t{0}) + (firstStartMs < 0 ? 0 : firstStartMs);
+    clipAsset["stoppedAtMs"] = sourceAsset.value("startedAtMs", int64_t{0}) + lastEndMs;
+    clipAsset["sizeBytes"] = totalBytes;
+    clipAsset["codecVideo"] = sourceAsset.value("codecVideo", "");
+    clipAsset["codecAudio"] = sourceAsset.value("codecAudio", "");
+    clipAsset["width"] = sourceAsset.value("width", 0);
+    clipAsset["height"] = sourceAsset.value("height", 0);
+    clipAsset["tags"] = nlohmann::json::array({"clip"});
+    clipAsset["sourceEventId"] = sourceAsset.value("sourceEventId", "");
+    clipAsset["createdAtMs"] = now;
+    clipAsset["updatedAtMs"] = now;
+    if (!m_store.upsertMediaAsset(clipAsset)) return fail("asset_store_failed");
+    for (auto s : clipSegments) {
+        nlohmann::json row = s;
+        m_store.upsertMediaSegment(row);
+    }
+    nlohmann::json done = job;
+    done["status"] = "ready";
+    done["outputAssetId"] = clipAsset["id"];
+    done["error"] = "";
+    done["updatedAtMs"] = now;
+    m_store.upsertMediaClipJob(done);
     return true;
 }
 

@@ -3923,19 +3923,22 @@ std::optional<nlohmann::json> MetadataStore::findMediaClipJob(const std::string&
 
 nlohmann::json MetadataStore::listMediaClipJobs(const std::string& status,
                                                const std::string& recordingId, int limit) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    nlohmann::json arr = nlohmann::json::array();
-    auto stmt = prepareSql(
-        "SELECT id FROM media_clip_jobs WHERE (?='' OR status=?) "
-        "AND (?='' OR recording_id=?) ORDER BY created_at_ms DESC LIMIT ?;");
-    if (!stmt || !bindParams(stmt, "listMediaClipJobs", status, status, recordingId, recordingId,
-                             static_cast<int64_t>(std::max(1, limit)))) {
-        return arr;
-    }
-    int rc = SQLITE_OK;
     std::vector<std::string> ids;
-    while ((rc = stmt.step()) == SQLITE_ROW) ids.push_back(colText(stmt, 0));
-    rowsFinished(rc, stmt, "listMediaClipJobs");
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto stmt = prepareSql(
+            "SELECT id FROM media_clip_jobs WHERE (?='' OR status=?) "
+            "AND (?='' OR recording_id=?) ORDER BY created_at_ms DESC LIMIT ?;");
+        if (!stmt || !bindParams(stmt, "listMediaClipJobs", status, status, recordingId,
+                                 recordingId,
+                                 static_cast<int64_t>(std::max(1, limit)))) {
+            return nlohmann::json::array();
+        }
+        int rc = SQLITE_OK;
+        while ((rc = stmt.step()) == SQLITE_ROW) ids.push_back(colText(stmt, 0));
+        rowsFinished(rc, stmt, "listMediaClipJobs");
+    }
+    nlohmann::json arr = nlohmann::json::array();
     for (const auto& id : ids) {
         if (auto j = findMediaClipJob(id)) arr.push_back(*j);
     }

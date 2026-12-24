@@ -1871,3 +1871,129 @@ TEST(ControlPlaneIntegrationTest, MediaRecordingCompletionAndPlayback) {
                               "/v1/assets/" + assetId + "/events", "", token);
     ASSERT_EQ(eventsRes.status, 200);
 }
+
+TEST(ControlPlaneIntegrationTest, MediaEventLinkageAndClipWorker) {
+    TempDir tmpDir("framedag_media_event_link_test");
+    ASSERT_TRUE(tmpDir.valid());
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+    const std::filesystem::path recDir =
+        std::filesystem::path(cfg.mediaStorageDir) / "recordings" / "rec_event";
+    std::filesystem::create_directories(recDir);
+    const std::filesystem::path playlist = recDir / "index.m3u8";
+    const std::filesystem::path metadataPath = recDir / "metadata.json";
+    {
+        std::ofstream(playlist) << "#EXTM3U\n#EXTINF:2.0,\nsegment_00000.m4s\n"
+                                << "#EXTINF:2.0,\nsegment_00001.m4s\n#EXT-X-ENDLIST\n";
+        std::ofstream(recDir / "init.mp4") << "init";
+        std::ofstream(recDir / "segment_00000.m4s") << "seg0";
+        std::ofstream(recDir / "segment_00001.m4s") << "seg1";
+        std::ofstream(metadataPath)
+            << R"({"id":"rec_event","startedAtMs":10000,"stoppedAtMs":14000,"durationMs":4000,"segments":[{"index":0,"file":"segment_00000.m4s","startMs":0,"durationMs":2000},{"index":1,"file":"segment_00001.m4s","startMs":2000,"durationMs":2000}]})";
+    }
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto recRes = httpCall(
+        port, http::verb::post, "/v1/recordings",
+        nlohmann::json({{"id", "rec_event"}, {"name", "cam"}, {"sessionId", "sess"},
+                        {"streamId", "str_link"}, {"status", "recording"},
+                        {"playlistPath", playlist.string()},
+                        {"metadataPath", metadataPath.string()},
+                        {"startedAtMs", 10000}})
+            .dump(),
+        token);
+    ASSERT_EQ(recRes.status, 201) << recRes.body;
+    auto completeRes = httpCall(port, http::verb::post,
+                                "/v1/recordings/rec_event/complete", "{}", token);
+    ASSERT_EQ(completeRes.status, 200) << completeRes.body;
+    const auto completeJson = nlohmann::json::parse(completeRes.body);
+    const std::string assetId = completeJson["asset"].value("id", "");
+    ASSERT_FALSE(assetId.empty());
+
+    ASSERT_TRUE(cp.store().insertPolicy({
+        {"id", "pol_media"}, {"name", "media action"}, {"logic", "ANY"},
+        {"rules", nlohmann::json::array({{{"id", "clip-person"}, {"type", "media_action"},
+                                          {"event_types", {"inference.person"}},
+                                          {"actions", {"clip"}},
+                                          {"pre_roll_sec", 1}, {"post_roll_sec", 1}}})}}));
+    ASSERT_TRUE(cp.store().insertDeployment({
+        {"id", "dep_media"}, {"name", "dep"}, {"pipelineId", "pipe"},
+        {"workerId", "w1"}, {"status", "running"}, {"streamId", "str_link"},
+        {"policyId", "pol_media"}, {"dag", nlohmann::json::object()}}));
+
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(cp.boundGrpcPort()),
+                                       grpc::InsecureChannelCredentials());
+    auto stub = framedag::worker::FrameDAGControlService::NewStub(channel);
+    {
+        grpc::ClientContext ctx;
+        framedag::common::FrameDAGEvent ev;
+        ev.set_id("ev_link_1");
+        ev.set_stream_id("str_link");
+        ev.set_kind("inference");
+        ev.set_event_type("inference.person");
+        ev.set_severity("warning");
+        ev.set_label("person");
+        ev.set_timestamp_ms(12000);
+        ev.set_payload_json("{}");
+        framedag::common::StatusReply rep;
+        ASSERT_TRUE(stub->ReportEvent(&ctx, ev, &rep).ok());
+    }
+
+    ASSERT_TRUE(pollFor(3s, [&] {
+        auto r = httpCall(port, http::verb::get, "/v1/assets/" + assetId + "/events", "", token);
+        if (r.status != 200) return false;
+        return nlohmann::json::parse(r.body)["events"].size() >= 1;
+    }, 100ms));
+    auto evRes = httpCall(port, http::verb::get, "/v1/assets/" + assetId + "/events", "", token);
+    const auto marker = nlohmann::json::parse(evRes.body)["events"][0];
+    EXPECT_EQ(marker.value("eventType", ""), "inference.person");
+    EXPECT_EQ(marker.value("assetTimeMs", int64_t{0}), 2000);
+
+    nlohmann::json readyJob;
+    ASSERT_TRUE(pollFor(5s, [&] {
+        auto r = httpCall(port, http::verb::get, "/v1/clips?recordingId=rec_event", "", token);
+        if (r.status != 200) return false;
+        auto clips = nlohmann::json::parse(r.body)["clips"];
+        if (!clips.is_array() || clips.empty()) return false;
+        if (clips[0].value("status", "") != "ready") return false;
+        readyJob = clips[0];
+        return true;
+    }, 100ms));
+
+    const std::string clipAssetId = readyJob.value("outputAssetId", "");
+    ASSERT_FALSE(clipAssetId.empty());
+    auto clipAssetRes = httpCall(port, http::verb::get, "/v1/assets/" + clipAssetId, "", token);
+    ASSERT_EQ(clipAssetRes.status, 200) << clipAssetRes.body;
+    const auto clipAsset = nlohmann::json::parse(clipAssetRes.body);
+    EXPECT_EQ(clipAsset.value("kind", ""), "clip");
+    EXPECT_EQ(clipAsset.value("status", ""), "ready");
+    EXPECT_EQ(clipAsset["segments"].size(), 2u);
+    EXPECT_GT(clipAsset.value("durationMs", int64_t{0}), 0);
+    auto srcAssetRes = httpCall(port, http::verb::get, "/v1/assets/" + assetId, "", token);
+    EXPECT_EQ(nlohmann::json::parse(srcAssetRes.body)["segments"].size(), 2u);
+    auto clipPlay = httpCall(port, http::verb::get,
+                             "/v1/assets/" + clipAssetId + "/playback", "", token);
+    ASSERT_EQ(clipPlay.status, 200);
+    const auto playJson = nlohmann::json::parse(clipPlay.body);
+    EXPECT_TRUE(playJson["playback"].value("ready", false));
+    auto clipFile = httpCall(port, http::verb::get,
+                             playJson["playback"].value("playlistUrl", ""));
+    ASSERT_EQ(clipFile.status, 200) << clipFile.body;
+    EXPECT_NE(clipFile.body.find("#EXT-X-MAP"), std::string::npos);
+}
