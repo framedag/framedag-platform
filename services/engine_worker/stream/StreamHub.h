@@ -25,24 +25,18 @@
 
 namespace framedag_engine {
 
-struct HubFrame {
-    std::shared_ptr<const framedag_core::ImageBuffer> image;
-    uint64_t frameId = 0;
-    int64_t timestampMs = 0;
-};
-
-struct StreamSubscriberOptions {
+struct VideoSubscriberOptions {
     int targetFps = 15;
     size_t queueCapacity = 4;
     bool dropOldest = true; // true: realtime_stream, false: strict_deterministic
 };
 
-class StreamSubscriber {
+class VideoSubscriber {
 public:
-    StreamSubscriber(std::string streamId, StreamSubscriberOptions opts);
+    VideoSubscriber(std::string streamId, VideoSubscriberOptions opts);
 
-    bool pop(HubFrame& out, int timeoutMs = 250);
-    void push(const HubFrame& frame);
+    bool pop(VideoFrame& out, int timeoutMs = 250);
+    void push(const VideoFrame& frame);
     void setTargetFps(int fps);
     void close();
 
@@ -59,7 +53,7 @@ private:
 
     std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::deque<HubFrame> m_queue;
+    std::deque<VideoFrame> m_queue;
     std::chrono::steady_clock::time_point m_lastAccept{};
 };
 
@@ -71,7 +65,7 @@ public:
     void push(std::shared_ptr<const AudioFrame> frame);
     void close();
 
-    uint64_t droppedChunks() const { return m_dropped.load(std::memory_order_relaxed); }
+    uint64_t droppedFrames() const { return m_dropped.load(std::memory_order_relaxed); }
     const std::string& streamId() const { return m_streamId; }
 
 private:
@@ -88,7 +82,7 @@ private:
 };
 
 struct PreRollMedia {
-    std::vector<HubFrame> video;
+    std::vector<VideoFrame> video;
     std::vector<AudioFrame> audio;
 };
 
@@ -135,10 +129,10 @@ public:
     bool hasStream(const std::string& streamId) const;
     bool isStreamRunning(const std::string& streamId) const;
 
-    std::shared_ptr<StreamSubscriber> subscribe(const std::string& streamId,
-                                                const StreamSubscriberOptions& opts,
-                                                const StreamConfig* autoStartCfg = nullptr);
-    void unsubscribe(const std::shared_ptr<StreamSubscriber>& sub);
+    std::shared_ptr<VideoSubscriber> subscribeVideo(const std::string& streamId,
+                                                    const VideoSubscriberOptions& opts,
+                                                    const StreamConfig* autoStartCfg = nullptr);
+    void unsubscribeVideo(const std::shared_ptr<VideoSubscriber>& sub);
 
     std::shared_ptr<AudioSubscriber> subscribeAudio(const std::string& streamId,
                                                     int maxBufferedMs = 500,
@@ -146,15 +140,15 @@ public:
                                                     const StreamConfig* autoStartCfg = nullptr);
     void unsubscribeAudio(const std::shared_ptr<AudioSubscriber>& sub);
 
-    std::vector<HubFrame> copyPreRollFrames(const std::string& streamId) const;
+    std::vector<VideoFrame> copyPreRollVideo(const std::string& streamId) const;
     std::vector<AudioFrame> copyPreRollAudio(const std::string& streamId) const;
     PreRollMedia copyPreRollMedia(const std::string& streamId,
                                   int64_t fromMs = 0,
                                   int64_t toMs = 0) const;
     StreamSnapshot latestSnapshot(const std::string& streamId) const;
-    uint64_t decodedFrames(const std::string& streamId) const;
+    uint64_t decodedVideoFrames(const std::string& streamId) const;
     uint64_t decodedAudioFrames(const std::string& streamId) const;
-    size_t subscriberCount(const std::string& streamId) const;
+    size_t videoSubscriberCount(const std::string& streamId) const;
     size_t audioSubscriberCount(const std::string& streamId) const;
 
     static bool probeStream(const StreamConfig& cfg,
@@ -175,17 +169,17 @@ private:
         int width = 0;
         int height = 0;
         std::string codec;
-        std::atomic<uint64_t> decodedFrames{0};
+        std::atomic<uint64_t> decodedVideoFrames{0};
         std::atomic<uint64_t> decodedAudioFrames{0};
         std::shared_ptr<const AudioFrame> latestAudio;
 
-        std::vector<std::shared_ptr<StreamSubscriber>> subscribers;
+        std::vector<std::shared_ptr<VideoSubscriber>> videoSubscribers;
         std::vector<std::shared_ptr<AudioSubscriber>> audioSubscribers;
-        std::deque<HubFrame> preRoll;
+        std::deque<VideoFrame> videoPreRoll;
         std::deque<AudioFrame> audioPreRoll;
         std::chrono::steady_clock::time_point lastPreRoll{};
         std::chrono::steady_clock::time_point lastSubscriberLeft = std::chrono::steady_clock::now();
-        HubFrame latest;
+        VideoFrame latestVideo;
     };
 
     std::shared_ptr<IStreamIn> createIngest(const StreamConfig& cfg);
@@ -197,11 +191,11 @@ private:
                       std::string& errorOut);
     void stopSessionIngestNoLock(const std::shared_ptr<Session>& s);
     void stopSessionIngest(const std::shared_ptr<Session>& s);
-    void onFrame(const std::shared_ptr<Session>& s,
+    void onVideoFrame(const std::shared_ptr<Session>& s,
                  const std::shared_ptr<IStreamIn>& source,
                  std::shared_ptr<const framedag_core::ImageBuffer> img,
                  uint64_t seq);
-    void onAudio(const std::shared_ptr<Session>& s,
+    void onAudioFrame(const std::shared_ptr<Session>& s,
                  const std::shared_ptr<IStreamIn>& source,
                  std::shared_ptr<const AudioFrame> audio,
                  uint64_t seq);

@@ -856,30 +856,30 @@ grpc::Status WorkerService::StreamPreview(
     grpc::ServerWriter<framedag::worker::OverlayFrame>* writer)
 {
     const std::string sid = request->stream_id();
-    auto sub = m_streamHub.subscribe(
-        sid, StreamSubscriberOptions{.targetFps = 10, .queueCapacity = 2, .dropOldest = true},
+    auto sub = m_streamHub.subscribeVideo(
+        sid, VideoSubscriberOptions{.targetFps = 10, .queueCapacity = 2, .dropOldest = true},
         nullptr);
     if (!sub) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND, "stream not active");
     }
     struct UnsubGuard {
         StreamHub* hub;
-        std::shared_ptr<StreamSubscriber> sub;
-        ~UnsubGuard() { hub->unsubscribe(sub); }
+        std::shared_ptr<VideoSubscriber> sub;
+        ~UnsubGuard() { hub->unsubscribeVideo(sub); }
     } guard{&m_streamHub, sub};
 
     while (!(context && context->IsCancelled()) &&
            m_running.load(std::memory_order_acquire)) {
-        HubFrame hf;
-        if (!sub->pop(hf, 200)) continue;
-        if (!hf.image || hf.image->empty()) continue;
-        auto jpg = hf.image->encodeJpeg(75);
+        VideoFrame videoFrame;
+        if (!sub->pop(videoFrame, 200)) continue;
+        if (!videoFrame.image || videoFrame.image->empty()) continue;
+        auto jpg = videoFrame.image->encodeJpeg(75);
         framedag::worker::OverlayFrame out;
         out.set_deployment_id(sid);
-        out.set_frame_id(hf.frameId);
-        out.set_timestamp_ms(hf.timestampMs);
-        out.set_width(hf.image->width());
-        out.set_height(hf.image->height());
+        out.set_frame_id(videoFrame.frameId);
+        out.set_timestamp_ms(videoFrame.timestampMs);
+        out.set_width(videoFrame.image->width());
+        out.set_height(videoFrame.image->height());
         out.set_fps(10.0);
         out.set_preview_jpeg(jpg.data(), jpg.size());
         out.set_annotations_json("{}");

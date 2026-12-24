@@ -29,14 +29,14 @@ public:
     bool isRunning() const override { return m_running.load(std::memory_order_acquire); }
     const StreamConfig& config() const { return m_cfg; }
 
-    void setFrameCallback(FrameCallback cb) override;
+    void setVideoFrameCallback(VideoFrameCallback cb) override;
     void setStateCallback(StateCallback cb) override;
 
     uint16_t boundPort() const { return m_boundPort.load(std::memory_order_acquire); }
     const std::string& bindIp() const { return m_bindIp; }
     uint32_t expectedSsrc() const { return m_expectedSsrc; }
     uint64_t rtpPacketsReceived() const { return m_rtpPackets.load(std::memory_order_relaxed); }
-    uint64_t decodedFrames() const { return m_decodedFrames.load(std::memory_order_relaxed); }
+    uint64_t decodedVideoFrames() const { return m_decodedVideoFrames.load(std::memory_order_relaxed); }
 
     // Binds the listening UDP/TCP socket synchronously so Control Plane can send SIP INVITE
     // with the exact SDP port before RTP packets arrive.
@@ -95,7 +95,7 @@ private:
 
     std::atomic<bool> m_running{false};
     std::atomic<uint64_t> m_rtpPackets{0};
-    std::atomic<uint64_t> m_decodedFrames{0};
+    std::atomic<uint64_t> m_decodedVideoFrames{0};
 
     std::jthread m_recvThread;
     std::jthread m_decodeThread;
@@ -107,7 +107,7 @@ private:
     static constexpr size_t kMaxPsBufBytes = 4 * 1024 * 1024;
 
     std::mutex m_cbMutex;
-    FrameCallback m_onFrame;
+    VideoFrameCallback m_onVideoFrame;
     StateCallback m_onState;
 };
 

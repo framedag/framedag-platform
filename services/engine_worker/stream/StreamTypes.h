@@ -13,6 +13,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "FramePacket.h"
+
 namespace framedag_engine {
 
 struct Point {
@@ -51,13 +53,12 @@ struct StreamConfig {
 };
 
 
-struct AudioFrame {
-    std::vector<int16_t> pcm;
-    int sampleRate = 48000;
-    int channels = 2;
-    int64_t ptsNs = 0;
-    uint64_t sequence = 0;
-    bool discontinuity = false;
+using AudioFrame = framedag_core::AudioFrame;
+
+struct VideoFrame {
+    std::shared_ptr<const framedag_core::ImageBuffer> image;
+    uint64_t frameId = 0;
+    int64_t timestampMs = 0;
 };
 struct StreamProbeInfo {
     std::string codec;
@@ -81,7 +82,7 @@ struct StreamStatusUpdate {
 };
 
 // Legacy transport packet description kept for stream type compatibility.
-// IStreamIn implementations exchange decoded ImageBuffer frames via FrameCallback.
+// IStreamIn implementations exchange decoded video/audio frames via VideoFrameCallback / AudioFrameCallback.
 struct EncodedVideoPacket {
     std::string codec; // h264 | hevc | vp8 | vp9 | mjpeg | mpeg4
     std::vector<uint8_t> data;

@@ -1167,7 +1167,7 @@ struct WhepStreamIn::Impl {
                     auto img = decoder.decodePacket(au.data(), au.size(), pkt.ts);
                     if (img && !img->empty()) {
                         lastDecodeError.clear();
-                        owner->m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
+                        owner->m_decodedVideoFrames.fetch_add(1, std::memory_order_relaxed);
                         ++framesInWin;
                         ++frameSeq;
                         outSeq = frameSeq;
@@ -1199,10 +1199,10 @@ struct WhepStreamIn::Impl {
         if (!outImg) return;
 
         // Copy callbacks under m_cbMutex, then invoke them with no decMutex held.
-        FrameCallback frameCb;
+        VideoFrameCallback frameCb;
         {
             std::lock_guard<std::mutex> cblock(owner->m_cbMutex);
-            frameCb = owner->m_onFrame;
+            frameCb = owner->m_onVideoFrame;
         }
         if (frameCb) frameCb(outImg, outSeq);
         if (emitOnline) {
@@ -1384,9 +1384,9 @@ WhepStreamIn::~WhepStreamIn() {
     stop();
 }
 
-void WhepStreamIn::setFrameCallback(FrameCallback cb) {
+void WhepStreamIn::setVideoFrameCallback(VideoFrameCallback cb) {
     std::lock_guard<std::mutex> lock(m_cbMutex);
-    m_onFrame = std::move(cb);
+    m_onVideoFrame = std::move(cb);
 }
 
 void WhepStreamIn::setStateCallback(StateCallback cb) {
@@ -1416,7 +1416,7 @@ void WhepStreamIn::emitState(const std::string& status,
 bool WhepStreamIn::start() {
     if (m_running.exchange(true, std::memory_order_acq_rel)) return true;
     if (m_thread.joinable()) m_thread.join();
-    m_decodedFrames.store(0, std::memory_order_release);
+    m_decodedVideoFrames.store(0, std::memory_order_release);
     m_rtpPackets.store(0, std::memory_order_release);
 
     m_thread = std::jthread([this](std::stop_token stopToken) {
@@ -1596,7 +1596,7 @@ bool WhepStreamIn::start() {
                 m_stopCv.wait_for(stopLock, 100ms, [&] { return !active(); });
                 if (!active()) break;
                 const auto now = std::chrono::steady_clock::now();
-                if (impl->dtlsReady.load() && m_decodedFrames.load() == 0 &&
+                if (impl->dtlsReady.load() && m_decodedVideoFrames.load() == 0 &&
                     now - lastPli > 1s) {
                     impl->sendPli();
                     lastPli = now;
@@ -1629,7 +1629,7 @@ bool WhepStreamIn::probe(const StreamConfig& cfg,
     bool gotFrame = false;
     std::string lastErr;
 
-    client.setFrameCallback([&](std::shared_ptr<const framedag_core::ImageBuffer> frame, uint64_t) {
+    client.setVideoFrameCallback([&](std::shared_ptr<const framedag_core::ImageBuffer> frame, uint64_t) {
         if (!frame || frame->empty()) return;
         std::lock_guard<std::mutex> lock(m);
         if (!gotFrame) {
@@ -1658,7 +1658,7 @@ bool WhepStreamIn::probe(const StreamConfig& cfg,
     client.stop();
     // Worker is joined; detach callbacks that capture probe locals before they
     // go out of scope.
-    client.setFrameCallback({});
+    client.setVideoFrameCallback({});
     client.setStateCallback({});
     if (!gotFrame) {
         errorOut = lastErr.empty() ? "WHEP probe timed out waiting for video frame" : lastErr;

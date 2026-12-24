@@ -33,23 +33,23 @@ bool streamConfigEquals(const StreamConfig& a, const StreamConfig& b) {
 
 } // namespace
 
-StreamSubscriber::StreamSubscriber(std::string streamId, StreamSubscriberOptions opts)
+VideoSubscriber::VideoSubscriber(std::string streamId, VideoSubscriberOptions opts)
     : m_streamId(std::move(streamId))
     , m_targetFps(std::max(1, opts.targetFps))
     , m_capacity(std::max<size_t>(1, opts.queueCapacity))
     , m_dropOldest(opts.dropOldest) {}
 
-void StreamSubscriber::setTargetFps(int fps) {
+void VideoSubscriber::setTargetFps(int fps) {
     m_targetFps.store(std::max(1, fps), std::memory_order_release);
 }
 
-void StreamSubscriber::close() {
+void VideoSubscriber::close() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_closed = true;
     m_cv.notify_all();
 }
 
-void StreamSubscriber::push(const HubFrame& frame) {
+void VideoSubscriber::push(const VideoFrame& frame) {
     const auto now = std::chrono::steady_clock::now();
     const int fps = m_targetFps.load(std::memory_order_acquire);
     const auto minGap = std::chrono::milliseconds(std::max(1, 1000 / std::max(1, fps)));
@@ -73,7 +73,7 @@ void StreamSubscriber::push(const HubFrame& frame) {
     m_cv.notify_one();
 }
 
-bool StreamSubscriber::pop(HubFrame& out, int timeoutMs) {
+bool VideoSubscriber::pop(VideoFrame& out, int timeoutMs) {
     std::unique_lock<std::mutex> lock(m_mutex);
     m_cv.wait_for(lock, std::chrono::milliseconds(std::max(0, timeoutMs)), [&] {
         return m_closed || !m_queue.empty();
@@ -171,8 +171,8 @@ void StreamHub::shutdown() {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& [_, s] : m_sessions) {
-            for (auto& sub : s->subscribers) sub->close();
-            s->subscribers.clear();
+            for (auto& sub : s->videoSubscribers) sub->close();
+            s->videoSubscribers.clear();
             for (auto& sub : s->audioSubscribers) sub->close();
             s->audioSubscribers.clear();
             sessions.push_back(s);
@@ -206,20 +206,20 @@ void StreamHub::wireIngestCallbacks(const std::shared_ptr<Session>& s,
                                     const std::shared_ptr<IStreamIn>& ing) {
     std::weak_ptr<Session> weakSession = s;
     std::weak_ptr<IStreamIn> weakIngest = ing;
-    ing->setFrameCallback(
+    ing->setVideoFrameCallback(
         [this, weakSession, weakIngest](std::shared_ptr<const framedag_core::ImageBuffer> img,
                                         uint64_t seq) {
             const auto session = weakSession.lock();
             const auto source = weakIngest.lock();
             if (!session || !source) return;
-            onFrame(session, source, std::move(img), seq);
+            onVideoFrame(session, source, std::move(img), seq);
         });
-    ing->setAudioCallback(
+    ing->setAudioFrameCallback(
         [this, weakSession, weakIngest](std::shared_ptr<const AudioFrame> audio, uint64_t seq) {
             const auto session = weakSession.lock();
             const auto source = weakIngest.lock();
             if (!session || !source) return;
-            onAudio(session, source, std::move(audio), seq);
+            onAudioFrame(session, source, std::move(audio), seq);
         });
     ing->setStateCallback([this, weakSession, weakIngest](const StreamStatusUpdate& upd) {
         const auto session = weakSession.lock();
@@ -323,9 +323,9 @@ bool StreamHub::startStream(const StreamConfig& cfg, std::string& errorOut) {
     if (restart) {
         stopSessionIngestNoLock(s);
         std::lock_guard<std::mutex> lock(m_mutex);
-        s->preRoll.clear();
-        s->latest = {};
-        s->decodedFrames.store(0, std::memory_order_release);
+        s->videoPreRoll.clear();
+        s->latestVideo = {};
+        s->decodedVideoFrames.store(0, std::memory_order_release);
         s->width = 0;
         s->height = 0;
         s->fps = 0.0;
@@ -366,11 +366,11 @@ bool StreamHub::startStreamWithIngest(const StreamConfig& cfg,
         s->ingest = ingest;
         s->running = true;
         s->status = "connecting";
-        s->preRoll.clear();
+        s->videoPreRoll.clear();
         s->audioPreRoll.clear();
-        s->latest = {};
+        s->latestVideo = {};
         s->latestAudio.reset();
-        s->decodedFrames.store(0, std::memory_order_release);
+        s->decodedVideoFrames.store(0, std::memory_order_release);
         s->decodedAudioFrames.store(0, std::memory_order_release);
         s->width = 0;
         s->height = 0;
@@ -438,9 +438,9 @@ bool StreamHub::openGb28181Receiver(const std::string& streamId,
         s->ingest = gb;
         s->running = true;
         s->status = "connecting";
-        s->preRoll.clear();
-        s->latest = {};
-        s->decodedFrames.store(0, std::memory_order_release);
+        s->videoPreRoll.clear();
+        s->latestVideo = {};
+        s->decodedVideoFrames.store(0, std::memory_order_release);
         s->width = 0;
         s->height = 0;
         s->fps = 0.0;
@@ -500,13 +500,13 @@ bool StreamHub::isStreamRunning(const std::string& streamId) const {
     return it != m_sessions.end() && it->second->running;
 }
 
-std::shared_ptr<StreamSubscriber> StreamHub::subscribe(
+std::shared_ptr<VideoSubscriber> StreamHub::subscribeVideo(
     const std::string& streamId,
-    const StreamSubscriberOptions& opts,
+    const VideoSubscriberOptions& opts,
     const StreamConfig* autoStartCfg) {
     std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
     std::shared_ptr<Session> s;
-    std::shared_ptr<StreamSubscriber> sub;
+    std::shared_ptr<VideoSubscriber> sub;
     StreamConfig cfgForStart;
     bool needStart = false;
     {
@@ -522,8 +522,8 @@ std::shared_ptr<StreamSubscriber> StreamHub::subscribe(
         } else {
             s = it->second;
         }
-        sub = std::make_shared<StreamSubscriber>(streamId, opts);
-        s->subscribers.push_back(sub);
+        sub = std::make_shared<VideoSubscriber>(streamId, opts);
+        s->videoSubscribers.push_back(sub);
         needStart = !s->running &&
                     (s->cfg.protocol != "framedag" || autoStartCfg != nullptr);
         if (needStart) cfgForStart = s->cfg;
@@ -536,13 +536,13 @@ std::shared_ptr<StreamSubscriber> StreamHub::subscribe(
     return sub;
 }
 
-void StreamHub::unsubscribe(const std::shared_ptr<StreamSubscriber>& sub) {
+void StreamHub::unsubscribeVideo(const std::shared_ptr<VideoSubscriber>& sub) {
     if (!sub) return;
     sub->close();
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(sub->streamId());
     if (it == m_sessions.end()) return;
-    auto& vec = it->second->subscribers;
+    auto& vec = it->second->videoSubscribers;
     vec.erase(std::remove(vec.begin(), vec.end(), sub), vec.end());
     if (vec.empty() && it->second->audioSubscribers.empty()) {
         it->second->lastSubscriberLeft = std::chrono::steady_clock::now();
@@ -593,24 +593,24 @@ void StreamHub::unsubscribeAudio(const std::shared_ptr<AudioSubscriber>& sub) {
     if (it == m_sessions.end()) return;
     auto& vec = it->second->audioSubscribers;
     vec.erase(std::remove(vec.begin(), vec.end(), sub), vec.end());
-    if (vec.empty() && it->second->subscribers.empty()) {
+    if (vec.empty() && it->second->videoSubscribers.empty()) {
         it->second->lastSubscriberLeft = std::chrono::steady_clock::now();
     }
 }
 
-void StreamHub::onFrame(const std::shared_ptr<Session>& s,
+void StreamHub::onVideoFrame(const std::shared_ptr<Session>& s,
                         const std::shared_ptr<IStreamIn>& source,
                         std::shared_ptr<const framedag_core::ImageBuffer> img,
                         uint64_t seq) {
     if (!img || img->empty()) return;
-    HubFrame hf{std::move(img), seq, nowMs()};
+    VideoFrame hf{std::move(img), seq, nowMs()};
 
-    std::vector<std::shared_ptr<StreamSubscriber>> subs;
+    std::vector<std::shared_ptr<VideoSubscriber>> videoSubs;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (s->ingest != source) return; // stale frame from a replaced/stopped ingest
-        s->decodedFrames.fetch_add(1, std::memory_order_relaxed);
-        s->latest = hf;
+        s->decodedVideoFrames.fetch_add(1, std::memory_order_relaxed);
+        s->latestVideo = hf;
         s->width = hf.image->width();
         s->height = hf.image->height();
 
@@ -622,19 +622,19 @@ void StreamHub::onFrame(const std::shared_ptr<Session>& s,
                 s->lastPreRoll = now;
                 const size_t maxKeep =
                     static_cast<size_t>(std::max(1, s->cfg.preRollSec) * 5);
-                s->preRoll.push_back(hf);
-                while (s->preRoll.size() > maxKeep) s->preRoll.pop_front();
+                s->videoPreRoll.push_back(hf);
+                while (s->videoPreRoll.size() > maxKeep) s->videoPreRoll.pop_front();
             }
         }
-        subs = s->subscribers;
+        videoSubs = s->videoSubscribers;
     }
 
-    for (auto& sub : subs) {
+    for (auto& sub : videoSubs) {
         sub->push(hf);
     }
 }
 
-void StreamHub::onAudio(const std::shared_ptr<Session>& s,
+void StreamHub::onAudioFrame(const std::shared_ptr<Session>& s,
                         const std::shared_ptr<IStreamIn>& source,
                         std::shared_ptr<const AudioFrame> audio,
                         uint64_t seq) {
@@ -657,11 +657,11 @@ void StreamHub::onAudio(const std::shared_ptr<Session>& s,
     for (auto& sub : audioSubs) sub->push(audio);
 }
 
-std::vector<HubFrame> StreamHub::copyPreRollFrames(const std::string& streamId) const {
+std::vector<VideoFrame> StreamHub::copyPreRollVideo(const std::string& streamId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(streamId);
     if (it == m_sessions.end()) return {};
-    return {it->second->preRoll.begin(), it->second->preRoll.end()};
+    return {it->second->videoPreRoll.begin(), it->second->videoPreRoll.end()};
 }
 
 std::vector<AudioFrame> StreamHub::copyPreRollAudio(const std::string& streamId) const {
@@ -681,25 +681,25 @@ PreRollMedia StreamHub::copyPreRollMedia(const std::string& streamId,
     const auto inRange = [&](int64_t tsMs) {
         return (fromMs <= 0 || tsMs >= fromMs) && (toMs <= 0 || tsMs <= toMs);
     };
-    for (const auto& f : it->second->preRoll) {
+    for (const auto& f : it->second->videoPreRoll) {
         if (inRange(f.timestampMs)) out.video.push_back(f);
     }
     for (const auto& a : it->second->audioPreRoll) {
-        const int64_t tsMs = a.ptsNs / 1000000LL;
+        const int64_t tsMs = a.timestampNs / 1000000LL;
         if (inRange(tsMs)) out.audio.push_back(a);
     }
     return out;
 }
 
 StreamSnapshot StreamHub::latestSnapshot(const std::string& streamId) const {
-    HubFrame hf;
+    VideoFrame hf;
     StreamSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_sessions.find(streamId);
         if (it == m_sessions.end()) return snap;
         const auto& s = it->second;
-        hf = s->latest;
+        hf = s->latestVideo;
         snap.fps = s->fps;
         snap.width = s->width;
         snap.height = s->height;
@@ -721,10 +721,10 @@ StreamSnapshot StreamHub::latestSnapshot(const std::string& streamId) const {
     return snap;
 }
 
-uint64_t StreamHub::decodedFrames(const std::string& streamId) const {
+uint64_t StreamHub::decodedVideoFrames(const std::string& streamId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(streamId);
-    return it == m_sessions.end() ? 0 : it->second->decodedFrames.load(std::memory_order_relaxed);
+    return it == m_sessions.end() ? 0 : it->second->decodedVideoFrames.load(std::memory_order_relaxed);
 }
 
 uint64_t StreamHub::decodedAudioFrames(const std::string& streamId) const {
@@ -734,10 +734,10 @@ uint64_t StreamHub::decodedAudioFrames(const std::string& streamId) const {
                                   : it->second->decodedAudioFrames.load(std::memory_order_relaxed);
 }
 
-size_t StreamHub::subscriberCount(const std::string& streamId) const {
+size_t StreamHub::videoSubscriberCount(const std::string& streamId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(streamId);
-    return it == m_sessions.end() ? 0 : it->second->subscribers.size();
+    return it == m_sessions.end() ? 0 : it->second->videoSubscribers.size();
 }
 
 size_t StreamHub::audioSubscriberCount(const std::string& streamId) const {
@@ -761,7 +761,7 @@ void StreamHub::reaperLoop(std::stop_token st) {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& [_, s] : m_sessions) {
                 if (s->running && s->cfg.lifecycleMode == "on_demand" &&
-                    s->subscribers.empty() && s->audioSubscribers.empty()) {
+                    s->videoSubscribers.empty() && s->audioSubscribers.empty()) {
                     const auto timeout =
                         std::chrono::seconds(std::max(1, s->cfg.idleTimeoutSec));
                     if (now - s->lastSubscriberLeft >= timeout) {

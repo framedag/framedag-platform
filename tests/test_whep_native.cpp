@@ -510,7 +510,7 @@ TEST(WhepNativeTest, LoopbackWhepIceDtlsSrtpH264EndToEnd) {
     std::condition_variable fcv;
     int gotW = 0;
     int gotH = 0;
-    client.setFrameCallback(
+    client.setVideoFrameCallback(
         [&](std::shared_ptr<const framedag_core::ImageBuffer> frame, uint64_t) {
             if (!frame || frame->empty()) return;
             std::lock_guard<std::mutex> lk(fm);

@@ -67,7 +67,7 @@ struct Frame {
     int64_t timestampNs = 0;
     std::string streamId;
     std::string name = "frame";
-    std::shared_ptr<const framedag_core::AudioBuffer> audio;
+    std::shared_ptr<const framedag_core::AudioFrame> audio;
 };
 
 struct FrameList {
@@ -2466,7 +2466,7 @@ bool executePluginNode(CompiledNode& node,
     std::deque<std::string> strStore;
     std::deque<FrameDAGAudioView> audioStore;
     std::vector<std::vector<FrameDAGFrameInput>> frameLists(node.desc.inputs.size());
-    auto appendAudioView = [&](const std::shared_ptr<const framedag_core::AudioBuffer>& audio) {
+    auto appendAudioView = [&](const std::shared_ptr<const framedag_core::AudioFrame>& audio) {
         const FrameDAGAudioView* view = nullptr;
         if (audio && !audio->pcm.empty()) {
             FrameDAGAudioView av{};
@@ -2943,7 +2943,7 @@ struct GraphRuntime::Impl {
             return false;
         }
         {
-            std::shared_ptr<const framedag_core::AudioBuffer> audioFromInput;
+            std::shared_ptr<const framedag_core::AudioFrame> audioFromInput;
             for (const auto& [_, v] : inputs) {
                 if (const auto* f = std::get_if<Frame>(&v)) {
                     if (f->audio) { audioFromInput = f->audio; break; }
@@ -3777,7 +3777,7 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
                            const std::string& streamId,
                            uint64_t frameId,
                            int64_t timestampNs,
-                           std::shared_ptr<const framedag_core::AudioBuffer> audio) {
+                           std::shared_ptr<const framedag_core::AudioFrame> audio) {
         Frame f;
         f.image = std::make_shared<framedag_core::ImageBuffer>(image);
         f.annotations = annotations.is_object() ? annotations : json::object();
@@ -3800,7 +3800,7 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
                         fi.frameId > 0 ? fi.frameId : packet.frameId,
                         fi.timestampNs != 0 ? fi.timestampNs : packet.timestampNs,
                         i == 0 ? packet.audio
-                               : std::shared_ptr<const framedag_core::AudioBuffer>());
+                               : std::shared_ptr<const framedag_core::AudioFrame>());
         }
     }
     if (externalFrames.empty() || !externalFrames.front().image ||

@@ -12,7 +12,7 @@
 
 namespace framedag_engine {
 
-using FrameCallback =
+using VideoFrameCallback =
     std::function<void(std::shared_ptr<const framedag_core::ImageBuffer>, uint64_t seq)>;
 using StateCallback = std::function<void(const StreamStatusUpdate&)>;
 using AudioFrameCallback =
@@ -29,9 +29,9 @@ public:
     virtual void stop() = 0;
     virtual bool isRunning() const = 0;
 
-    virtual void setFrameCallback(FrameCallback cb) = 0;
+    virtual void setVideoFrameCallback(VideoFrameCallback cb) = 0;
     virtual void setStateCallback(StateCallback cb) = 0;
-    virtual void setAudioCallback(AudioFrameCallback cb) { (void)cb; }
+    virtual void setAudioFrameCallback(AudioFrameCallback cb) { (void)cb; }
 };
 
 } // namespace framedag_engine

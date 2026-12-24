@@ -59,7 +59,7 @@ public:
                 af->sampleRate = 48000;
                 af->channels = 2;
                 af->pcm.assign(960 * 2, static_cast<int16_t>(1000 + (seq % 100)));
-                af->ptsNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                af->timestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::system_clock::now().time_since_epoch())
                                 .count();
                 af->sequence = ++seq;
@@ -74,12 +74,12 @@ public:
         if (worker.joinable()) worker.join();
     }
     bool isRunning() const override { return running.load(std::memory_order_acquire); }
-    void setFrameCallback(framedag_engine::FrameCallback) override {}
+    void setVideoFrameCallback(framedag_engine::VideoFrameCallback) override {}
     void setStateCallback(framedag_engine::StateCallback cb) override { stateCb = std::move(cb); }
-    void setAudioCallback(framedag_engine::AudioFrameCallback cb) override {
+    void setAudioFrameCallback(framedag_engine::AudioFrameCallback cb) override {
         audioCb = std::move(cb);
     }
-    framedag_engine::FrameCallback frameCb;
+    framedag_engine::VideoFrameCallback frameCb;
     framedag_engine::AudioFrameCallback audioCb;
     framedag_engine::StateCallback stateCb;
     std::atomic<bool> running{false};
@@ -115,27 +115,27 @@ TEST(StreamHubTest, FanOutPreRollSnapshotAndIdleReap) {
     ScopeExit hubGuard([&] { hub.shutdown(); });
 
     // Single decode fanned out to 2 subscribers at independent FPS
-    auto subFast = hub.subscribe(cfg.streamId, {15, 4, true}, &cfg);
-    auto subSlow = hub.subscribe(cfg.streamId, {3, 4, true}, nullptr);
+    auto subFast = hub.subscribeVideo(cfg.streamId, {15, 4, true}, &cfg);
+    auto subSlow = hub.subscribeVideo(cfg.streamId, {3, 4, true}, nullptr);
     ASSERT_NE(subFast, nullptr);
     ASSERT_NE(subSlow, nullptr);
-    EXPECT_EQ(hub.subscriberCount(cfg.streamId), 2u);
+    EXPECT_EQ(hub.videoSubscriberCount(cfg.streamId), 2u);
 
     int fastCount = 0;
     int slowCount = 0;
     const auto deadline = std::chrono::steady_clock::now() + 1400ms;
     while (std::chrono::steady_clock::now() < deadline) {
-        framedag_engine::HubFrame hf;
+        framedag_engine::VideoFrame hf;
         if (subFast->pop(hf, 50)) ++fastCount;
         if (subSlow->pop(hf, 10)) ++slowCount;
     }
 
     EXPECT_GT(fastCount, slowCount) << "fastCount=" << fastCount << " slowCount=" << slowCount;
     EXPECT_GE(slowCount, 2);
-    EXPECT_GE(hub.decodedFrames(cfg.streamId), static_cast<uint64_t>(fastCount));
+    EXPECT_GE(hub.decodedVideoFrames(cfg.streamId), static_cast<uint64_t>(fastCount));
 
     // Pre-roll ring buffer captured frames
-    auto preRoll = hub.copyPreRollFrames(cfg.streamId);
+    auto preRoll = hub.copyPreRollVideo(cfg.streamId);
     EXPECT_GE(preRoll.size(), 2u);
 
     // Snapshot works
@@ -144,9 +144,9 @@ TEST(StreamHubTest, FanOutPreRollSnapshotAndIdleReap) {
     EXPECT_EQ(snap.width, 320);
 
     // Unsubscribing all subscribers causes on_demand idle reaper to stop stream
-    hub.unsubscribe(subFast);
-    hub.unsubscribe(subSlow);
-    EXPECT_EQ(hub.subscriberCount(cfg.streamId), 0u);
+    hub.unsubscribeVideo(subFast);
+    hub.unsubscribeVideo(subSlow);
+    EXPECT_EQ(hub.videoSubscriberCount(cfg.streamId), 0u);
     EXPECT_TRUE(pollFor(5s, [&] { return !hub.isStreamRunning(cfg.streamId); }, 25ms))
         << "on_demand stream was not reaped after idle timeout";
 }
@@ -184,7 +184,7 @@ TEST(StreamHubTest, AudioSubscriberBackpressureAndPreRoll) {
     }
     EXPECT_GT(chunks, 0);
     EXPECT_GT(hub.decodedAudioFrames(cfg.streamId), 0u);
-    EXPECT_GT(sub->droppedChunks(), 0u);
+    EXPECT_GT(sub->droppedFrames(), 0u);
     EXPECT_GT(seenDiscontinuity, 0);
 
     auto preAudio = hub.copyPreRollAudio(cfg.streamId);

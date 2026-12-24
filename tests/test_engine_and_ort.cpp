@@ -769,7 +769,7 @@ TEST(EngineAndOrtTest, MultiStreamSyncMultiInputDagExecutor) {
     EXPECT_EQ(payload["inputs"][1].value("stream_id", ""), "ms-right");
 
     exec.stop();
-    EXPECT_EQ(hub.subscriberCount("ms-left"), 0u);
-    EXPECT_EQ(hub.subscriberCount("ms-right"), 0u);
+    EXPECT_EQ(hub.videoSubscriberCount("ms-left"), 0u);
+    EXPECT_EQ(hub.videoSubscriberCount("ms-right"), 0u);
     hub.shutdown();
 }

@@ -116,9 +116,9 @@ Gb28181StreamIn::~Gb28181StreamIn() {
     stop();
 }
 
-void Gb28181StreamIn::setFrameCallback(FrameCallback cb) {
+void Gb28181StreamIn::setVideoFrameCallback(VideoFrameCallback cb) {
     std::lock_guard<std::mutex> lock(m_cbMutex);
-    m_onFrame = std::move(cb);
+    m_onVideoFrame = std::move(cb);
 }
 
 void Gb28181StreamIn::setStateCallback(StateCallback cb) {
@@ -240,7 +240,7 @@ bool Gb28181StreamIn::start() {
         m_psHead = 0;
     }
     m_rtpPackets.store(0, std::memory_order_release);
-    m_decodedFrames.store(0, std::memory_order_release);
+    m_decodedVideoFrames.store(0, std::memory_order_release);
     emitState("connecting", 0, 0, 0, 0, "mpeg-ps", "");
 
     m_recvThread = std::jthread([this](std::stop_token st) { recvLoop(st); });
@@ -517,13 +517,13 @@ void Gb28181StreamIn::decodeLoop(std::stop_token stopToken) {
         if (si == videoIdx) {
             auto img = decoder.decodePacket(pkt->data, static_cast<size_t>(pkt->size), pkt->pts);
             if (img && !img->empty()) {
-                m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
+                m_decodedVideoFrames.fetch_add(1, std::memory_order_relaxed);
                 ++frameSeq;
                 ++winFrames;
-                FrameCallback cb;
+                VideoFrameCallback cb;
                 {
                     std::lock_guard<std::mutex> lock(m_cbMutex);
-                    cb = m_onFrame;
+                    cb = m_onVideoFrame;
                 }
                 if (cb) cb(img, frameSeq);
 

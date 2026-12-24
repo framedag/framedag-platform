@@ -64,8 +64,8 @@ void PlatformAgentService::fillInfo(const Session& s,
     out->set_workerid(m_workerId);
     out->set_timestampms(nowMs());
     if (s.ingest) {
-        out->set_framesvideo(s.ingest->decodedVideoFrames());
-        out->set_framesaudio(s.ingest->decodedAudioFrames());
+        out->set_videoframes(s.ingest->decodedVideoFrames());
+        out->set_audioframes(s.ingest->decodedAudioFrames());
         std::string st = s.ingest->status();
         if (st == "idle") st = "connecting";
         out->set_status(st);

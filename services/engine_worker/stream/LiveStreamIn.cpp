@@ -151,9 +151,9 @@ std::string LiveStreamIn::buildEffectiveUri(const StreamConfig& cfg) {
     return injectAuthIntoUri(cfg.uri, cfg.auth);
 }
 
-void LiveStreamIn::setFrameCallback(FrameCallback cb) {
+void LiveStreamIn::setVideoFrameCallback(VideoFrameCallback cb) {
     std::lock_guard<std::mutex> lock(m_cbMutex);
-    m_onFrame = std::move(cb);
+    m_onVideoFrame = std::move(cb);
 }
 
 void LiveStreamIn::setStateCallback(StateCallback cb) {
@@ -197,7 +197,7 @@ bool LiveStreamIn::start() {
         m_thread.join();
     }
     m_timeout = std::make_unique<TimeoutHandler>();
-    m_decodedFrames.store(0, std::memory_order_release);
+    m_decodedVideoFrames.store(0, std::memory_order_release);
     if (m_cfg.protocol == "test_pattern") {
         m_thread = std::jthread([this](std::stop_token st) { testPatternLoop(st); });
     } else {
@@ -245,12 +245,12 @@ void LiveStreamIn::testPatternLoop(std::stop_token stopToken) {
         uint64_t seq = 0;
         if (src.nextFrame(buf, seq)) {
             auto sp = std::make_shared<const framedag_core::ImageBuffer>(std::move(buf));
-            m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
+            m_decodedVideoFrames.fetch_add(1, std::memory_order_relaxed);
             ++framesInWin;
-            FrameCallback cb;
+            VideoFrameCallback cb;
             {
                 std::lock_guard<std::mutex> lock(m_cbMutex);
-                cb = m_onFrame;
+                cb = m_onVideoFrame;
             }
             if (cb) cb(sp, seq);
         }
@@ -399,13 +399,13 @@ void LiveStreamIn::receiveLoop(std::stop_token stopToken) {
                 bytesInWin += static_cast<uint64_t>(std::max(0, pkt->size));
                 auto img = decoder.decodeAvPacket(pkt.get());
                 if (img && !img->empty()) {
-                    m_decodedFrames.fetch_add(1, std::memory_order_relaxed);
+                    m_decodedVideoFrames.fetch_add(1, std::memory_order_relaxed);
                     ++framesInWin;
                     ++seq;
-                    FrameCallback cb;
+                    VideoFrameCallback cb;
                     {
                         std::lock_guard<std::mutex> lock(m_cbMutex);
-                        cb = m_onFrame;
+                        cb = m_onVideoFrame;
                     }
                     if (cb) cb(img, seq);
                     if (isFile) {

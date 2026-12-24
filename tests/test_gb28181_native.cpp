@@ -309,9 +309,9 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
     const auto psData = muxSyntheticMpegPsH264(160, 120, 20);
     ASSERT_FALSE(psData.empty())
         << "libx264 encoder unavailable in FFmpeg build; cannot verify GB28181 PS decode";
-    auto sub = hub.subscribe("gb-test-stream", {15, 4, true});
+    auto sub = hub.subscribeVideo("gb-test-stream", {15, 4, true});
     ASSERT_NE(sub, nullptr);
-    ScopeExit subGuard([&] { hub.unsubscribe(sub); });
+    ScopeExit subGuard([&] { hub.unsubscribeVideo(sub); });
     ScopedFd mediaFd(::socket(AF_INET, SOCK_DGRAM, 0));
     ASSERT_TRUE(mediaFd.valid());
     const sockaddr_in dst = makeLoopbackSockaddr(listenPort);
@@ -337,7 +337,7 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
     }
     mediaFd.reset();
 
-    framedag_engine::HubFrame frame;
+    framedag_engine::VideoFrame frame;
     const bool got = pollFor(3s, [&] { return sub->pop(frame, 50); }, 1ms);
     EXPECT_TRUE(got) << "Expected decoded H.264 frame from GB28181 RTP MPEG-PS stream";
     if (got && frame.image) {

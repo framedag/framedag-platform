@@ -54,14 +54,14 @@ public:
     void stop() override;
     bool isRunning() const override { return m_running.load(std::memory_order_acquire); }
 
-    void setFrameCallback(FrameCallback cb) override;
+    void setVideoFrameCallback(VideoFrameCallback cb) override;
     void setStateCallback(StateCallback cb) override;
-    void setAudioCallback(AudioFrameCallback cb) override;
+    void setAudioFrameCallback(AudioFrameCallback cb) override;
 
     uint64_t decodedVideoFrames() const { return m_videoFrames.load(std::memory_order_relaxed); }
     uint64_t decodedAudioFrames() const { return m_audioFrames.load(std::memory_order_relaxed); }
     uint64_t droppedVideoFrames() const;
-    uint64_t droppedAudioChunks() const;
+    uint64_t droppedAudioFrames() const;
     std::string status() const;
     std::string lastError() const;
 
@@ -81,8 +81,8 @@ private:
     std::atomic<uint32_t> m_lastVideoTimestamp{0};
 
     mutable std::mutex m_cbMutex;
-    FrameCallback m_onFrame;
-    AudioFrameCallback m_onAudio;
+    VideoFrameCallback m_onVideoFrame;
+    AudioFrameCallback m_onAudioFrame;
     StateCallback m_onState;
 
     mutable std::mutex m_stateMutex;

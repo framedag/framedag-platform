@@ -93,7 +93,7 @@ struct FramedagInternalStreamIn::Impl {
     class AudioSink final : public FrameDestination {
     public:
         explicit AudioSink(Impl* owner) : m_owner(owner) {}
-        void onFrame(const Frame& frame) override { m_owner->handleAudio(frame); }
+        void onFrame(const Frame& frame) override { m_owner->handleEncodedAudio(frame); }
     private:
         Impl* m_owner;
     };
@@ -120,7 +120,7 @@ struct FramedagInternalStreamIn::Impl {
             m_videoQ.clear();
             m_audioQ.clear();
             m_droppedVideo = 0;
-            m_droppedAudio = 0;
+            m_droppedAudioFrames = 0;
             m_audioGap = false;
         }
         m_videoThread = std::thread([this] { videoLoop(); });
@@ -269,7 +269,7 @@ struct FramedagInternalStreamIn::Impl {
         }
     }
 
-    void handleAudio(const Frame& frame) {
+    void handleEncodedAudio(const Frame& frame) {
         if (!frame.payload || frame.length == 0) return;
         if (!framedag_base::isAudioFrame(frame)) return;
         QueuedFrame q;
@@ -290,7 +290,7 @@ struct FramedagInternalStreamIn::Impl {
             if (m_stop) return;
             while (m_audioQ.size() >= kMaxAudioQueue) {
                 m_audioQ.pop_front();
-                ++m_droppedAudio;
+                ++m_droppedAudioFrames;
                 m_audioGap = true;
             }
             if (m_audioGap) {
@@ -406,7 +406,7 @@ struct FramedagInternalStreamIn::Impl {
             audio->pcm = std::move(pcm);
             audio->sampleRate = 48000;
             audio->channels = 2;
-            audio->ptsNs = q.arrivalNs;
+            audio->timestampNs = q.arrivalNs;
             audio->sequence = ++seq;
             audio->discontinuity = q.discontinuity;
             m_owner->m_audioFrames.fetch_add(1, std::memory_order_relaxed);
@@ -433,7 +433,7 @@ struct FramedagInternalStreamIn::Impl {
     bool m_stop = false;
     bool m_audioGap = false;
     uint64_t m_droppedVideo = 0;
-    uint64_t m_droppedAudio = 0;
+    uint64_t m_droppedAudioFrames = 0;
     std::thread m_videoThread;
     std::thread m_audioThread;
 
@@ -487,8 +487,8 @@ void FramedagInternalStreamIn::stop() {
     m_impl->stop();
     {
         std::scoped_lock lock(m_cbMutex);
-        m_onFrame = nullptr;
-        m_onAudio = nullptr;
+        m_onVideoFrame = nullptr;
+        m_onAudioFrame = nullptr;
         m_onState = nullptr;
     }
     if (wasRunning) {
@@ -499,14 +499,14 @@ void FramedagInternalStreamIn::stop() {
     m_status = "stopped";
 }
 
-void FramedagInternalStreamIn::setFrameCallback(FrameCallback cb) {
+void FramedagInternalStreamIn::setVideoFrameCallback(VideoFrameCallback cb) {
     std::scoped_lock lock(m_cbMutex);
-    m_onFrame = std::move(cb);
+    m_onVideoFrame = std::move(cb);
 }
 
-void FramedagInternalStreamIn::setAudioCallback(AudioFrameCallback cb) {
+void FramedagInternalStreamIn::setAudioFrameCallback(AudioFrameCallback cb) {
     std::scoped_lock lock(m_cbMutex);
-    m_onAudio = std::move(cb);
+    m_onAudioFrame = std::move(cb);
 }
 
 void FramedagInternalStreamIn::setStateCallback(StateCallback cb) {
@@ -530,10 +530,10 @@ uint64_t FramedagInternalStreamIn::droppedVideoFrames() const {
     return m_impl->m_droppedVideo;
 }
 
-uint64_t FramedagInternalStreamIn::droppedAudioChunks() const {
+uint64_t FramedagInternalStreamIn::droppedAudioFrames() const {
     if (!m_impl) return 0;
     std::scoped_lock lock(m_impl->m_qMutex);
-    return m_impl->m_droppedAudio;
+    return m_impl->m_droppedAudioFrames;
 }
 
 void FramedagInternalStreamIn::emitState(const std::string& status, const std::string& err) {
@@ -572,10 +572,10 @@ void FramedagInternalStreamIn::emitVideo(
             first = true;
         }
     }
-    FrameCallback cb;
+    VideoFrameCallback cb;
     {
         std::scoped_lock lock(m_cbMutex);
-        cb = m_onFrame;
+        cb = m_onVideoFrame;
     }
     if (cb) cb(std::move(image), m_videoFrames.load(std::memory_order_relaxed));
     if (first) {
@@ -611,7 +611,7 @@ void FramedagInternalStreamIn::emitAudio(std::shared_ptr<const AudioFrame> audio
     AudioFrameCallback cb;
     {
         std::scoped_lock lock(m_cbMutex);
-        cb = m_onAudio;
+        cb = m_onAudioFrame;
     }
     if (cb) cb(std::move(audio), m_audioFrames.load(std::memory_order_relaxed));
     if (first) {

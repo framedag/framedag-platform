@@ -30,10 +30,10 @@ public:
     void stop() override;
     bool isRunning() const override { return m_running.load(std::memory_order_acquire); }
 
-    void setFrameCallback(FrameCallback cb) override;
+    void setVideoFrameCallback(VideoFrameCallback cb) override;
     void setStateCallback(StateCallback cb) override;
 
-    uint64_t decodedFrames() const { return m_decodedFrames.load(std::memory_order_acquire); }
+    uint64_t decodedVideoFrames() const { return m_decodedVideoFrames.load(std::memory_order_acquire); }
 
     static bool probe(const StreamConfig& cfg,
                       int timeoutMs,
@@ -56,12 +56,12 @@ private:
 
     StreamConfig m_cfg;
     std::atomic<bool> m_running{false};
-    std::atomic<uint64_t> m_decodedFrames{0};
+    std::atomic<uint64_t> m_decodedVideoFrames{0};
     std::jthread m_thread;
     std::unique_ptr<TimeoutHandler> m_timeout;
 
     mutable std::mutex m_cbMutex;
-    FrameCallback m_onFrame;
+    VideoFrameCallback m_onVideoFrame;
     StateCallback m_onState;
 };
 

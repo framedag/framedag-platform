@@ -143,7 +143,7 @@ private:
         std::string streamId;
         bool hasAutoStart = false;
         StreamConfig autoStartCfg;
-        std::shared_ptr<StreamSubscriber> subscriber;
+        std::shared_ptr<VideoSubscriber> videoSubscriber;
     };
 
     // m_bindingMutex guards all stream binding/source configuration fields

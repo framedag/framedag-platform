@@ -210,8 +210,8 @@ int main(int argc, char** argv) {
   auto st = stub->ListMediaSessions(&ctx, req, &rep);
   if (!st.ok()) { std::cerr << st.error_message() << "\n"; return 1; }
   for (const auto& s : rep.sessions()) {
-    std::cout << s.platform_stream_id() << " video=" << s.framesvideo()
-              << " audio=" << s.framesaudio() << " status=" << s.status() << "\n";
+    std::cout << s.platform_stream_id() << " video=" << s.videoframes()
+              << " audio=" << s.audioframes() << " status=" << s.status() << "\n";
   }
   return 0;
 }

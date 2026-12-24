@@ -278,8 +278,8 @@ PlatformAgentService::StartMediaSession(req)
 
 沿用 v1 设计中的 StreamHub 音频扩展，并针对 Agent 模式简化：
 
-- 视频路径保持 `FrameCallback`/`HubFrame`/`StreamSubscriber` 不变；`StreamHub::createIngest` 新增 `protocol=="framedag"` 分支创建由 PlatformAgent 会话管理的 `FramedagInternalStreamIn`（或直接由 `StartMediaSession` 把已构造实例注册到 StreamHub Session）。
-- 音频：新增 `AudioFrame`（`pcm`、`sampleRate=48000`、`channels=2`、`samplesPerChannel`、`ptsNs`、`sequence`、`discontinuity`）、`IStreamIn::setAudioCallback()` 可选回调、`AudioSubscriber`（有界时长队列、非 FPS 限频）、`StreamHub::subscribeAudio()`、音频/视频分别 pre-roll 及 `copyPreRollMedia(streamId, fromMs, toMs)`。
+- 视频路径保持 `VideoFrameCallback`/`VideoFrame`/`VideoSubscriber` 不变；`StreamHub::createIngest` 新增 `protocol=="framedag"` 分支创建由 PlatformAgent 会话管理的 `FramedagInternalStreamIn`（或直接由 `StartMediaSession` 把已构造实例注册到 StreamHub Session）。
+- 音频：新增 `AudioFrame`（`pcm`、`sampleRate=48000`、`channels=2`、`samplesPerChannel`、`ptsNs`、`sequence`、`discontinuity`）、`IStreamIn::setAudioFrameCallback()` 可选回调、`AudioSubscriber`（有界时长队列、非 FPS 限频）、`StreamHub::subscribeAudio()`、音频/视频分别 pre-roll 及 `copyPreRollMedia(streamId, fromMs, toMs)`。
 - `StreamStatusUpdate`/`StreamSnapshot`/`ProbeStream` 增加音频/轨道/上游信息（`hasAudio/audioCodec/sampleRate/channels`、`fromStreamId`、`framedagSubId`、`agentId`、`generation`、`reconnectCount`、`droppedAudio` 等），仍兼容旧字段。
 - `FramePacket` 可选 `audio` 字段与 `hasVideo/hasAudio`，现有视频算子/插件/Python 沙箱无需改动；音频-only/音视频混合图在后续阶段扩展；多输入 barrier/latest 语义保持（多路 framedag 流各自一个 StreamHub streamId，Agent 本地同步）。
 - 多流/多输入：一个部署绑定多路 framedag 流时，平台控制面必须把这几路媒体会话都调度到同一 Agent（见 6.3），使 StreamHub 在本地做 barrier 同步；同一 `platformStreamId` 只创建一个 framedag 订阅，多部署共用 StreamHub 扇出。
@@ -513,11 +513,11 @@ PASS: framedag PlatformAgent -> StreamHub video+audio -> DAG/events end-to-end
 
 ### 13.3 第二轮补齐（已完成）
 
-- **异步有界解码流水线**：`FramedagInternalStreamIn` 改为 `InternalClient` 回调只做 payload 拷贝入有界队列，视频/音频各一个独立解码线程；视频队列满时保留关键帧策略并丢弃非关键帧，音频队列按 256 包上限丢弃最旧并标记 `discontinuity`；新增 `droppedVideoFrames()`/`droppedAudioChunks()`。
+- **异步有界解码流水线**：`FramedagInternalStreamIn` 改为 `InternalClient` 回调只做 payload 拷贝入有界队列，视频/音频各一个独立解码线程；视频队列满时保留关键帧策略并丢弃非关键帧，音频队列按 256 包上限丢弃最旧并标记 `discontinuity`；新增 `droppedVideoFrames()`/`droppedAudioFrames()`。
 - **关键帧等待与 Feedback**：解码器初始化/格式切换时进入等待关键帧状态，通过 `FrameDestination::deliverFeedbackMsg(REQUEST_KEY_FRAME)` 周期性向 framedag 请求关键帧，等待期间不再把 interframe 送进解码器产生错误日志；超时有界放行兜底。
 - **StreamHub 音频订阅与 pre-roll**：新增 `AudioSubscriber`（时长+数量双上限、丢弃旧块并标记 gap）、`StreamHub::subscribeAudio/unsubscribeAudio`、`onAudio` 扇出、音频 pre-roll 环形缓冲、`copyPreRollAudio()`、`copyPreRollMedia()`、`audioSubscriberCount()`；`on_demand` 回收同时考虑音频订阅者。
 - **FramePacket.audio 与音频算子 ABI**：
-  - `framedag_core::AudioBuffer` + `FramePacket.audio`；
+  - `framedag_core::AudioFrame` + `FramePacket.audio`；
   - `DagExecutor` 为源流订阅 StreamHub 音频、按视频帧时间窗聚合 PCM 并挂载到 `FramePacket.audio`，多输入同样支持；
   - C ABI 新增 `FrameDAGAudioView`，`FrameDAGFrameContext.audio` / `FrameDAGValue.audio` 透传；
   - Python 沙箱新增 `AudioView`（`FrameView.audio`），`python.sandbox_op` 将 PCM 以 base64 随控制消息传给沙箱；内置 `audio_probe_py` 算子读取 PCM 计算 RMS/peak 并产生 `algorithm.audio_energy` 事件（端到端脚本已实测 `rate=48000 ch=2 samples=12480 rms=0.062286`）。

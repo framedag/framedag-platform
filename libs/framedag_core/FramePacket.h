@@ -43,11 +43,12 @@ struct FrameEvent {
     nlohmann::json payload = nlohmann::json::object();
 };
 
-struct AudioBuffer {
+struct AudioFrame {
     std::vector<int16_t> pcm; // interleaved S16
     int sampleRate = 48000;
     int channels = 2;
     int64_t timestampNs = 0;
+    uint64_t sequence = 0;
     bool discontinuity = false;
 
     [[nodiscard]] size_t samplesPerChannel() const {
@@ -76,7 +77,7 @@ struct FramePacket {
     std::vector<FrameInput> inputs;
     // Optional audio sidecar aligned to this frame's time window (from the
     // primary input). Video-only pipelines keep this null.
-    std::shared_ptr<const AudioBuffer> audio;
+    std::shared_ptr<const AudioFrame> audio;
 
     static nlohmann::json makeEmptyAnnotations();
     static std::string toYoloTxt(const nlohmann::json& annotations, int imgW, int imgH);
