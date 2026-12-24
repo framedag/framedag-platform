@@ -33,7 +33,7 @@ target_include_directories(framedag_platform_agent PRIVATE
   "${FD_SRC}/core/framedag_base/internal"
   "${FD_SRC}/core/common"
   "${FD_SRC}/cluster_manager/cpp"
-  "${FD_SRC}/agent/audio/cpp"
+  "${FD_SRC}/agent/audio"
   "${FRAMEDAG_AGENT_ROOT}/third_party/asio/include"
   "${FD_BUILD}/source/protos"
 )
@@ -42,7 +42,7 @@ target_compile_definitions(framedag_platform_agent PRIVATE ASIO_STANDALONE ASIO_
 
 target_link_libraries(framedag_platform_agent PRIVATE
   framedag_engine_lib
-  "${FD_BUILD}/source/agent/audio/cpp/libframedag_audio_agent_lib.a"
+  "${FD_BUILD}/source/agent/audio/libframedag_audio_agent_lib.a"
   "${FD_BUILD}/source/core/framedag_base/libframedag_base.a"
   "${FD_BUILD}/source/core/common/libframedag_common.a"
   "${FD_BUILD}/source/cluster_manager/cpp/libframedag_cluster_client.a"

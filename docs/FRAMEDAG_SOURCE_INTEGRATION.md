@@ -137,7 +137,7 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
 | --- | --- | --- |
 | `framedag_source_gateway` | 新二进制 `source/source_gateway/cpp/` | 面向可信上游的媒体出口：源发现、解析、会话租约、音视频子系统订阅、媒体流、源事件流；不承担算法，不做默认转码 |
 | `source_gateway.proto` | `source/protos/` | 控制面 API + 媒体流 API 契约 |
-| MediaHub 扩展 | `source/agent/media_hub/cpp/` | `AddServerSideMediaSubscription` 支持新 `serverSubType="platform"`（或 `"egress"`）；沿用 MediaStreaming/Recording 相同的内部订阅机制；`DeleteMediaSubscription` 时释放并通知 gateway |
+| MediaHub 扩展 | `source/agent/media_hub/` | `AddServerSideMediaSubscription` 支持新 `serverSubType="platform"`（或 `"egress"`）；沿用 MediaStreaming/Recording 相同的内部订阅机制；`DeleteMediaSubscription` 时释放并通知 gateway |
 | InternalClient 复用 | `source/core` / internal | gateway 作为内部客户端连接 MediaHub 的内部分发端口，接收压缩视频帧与音频帧（含时间戳/格式/附加信息）；不经过 Portal WHEP/端点路径 |
 | 认证/审计 | `frame management_api`/auth 库 | 为 gateway 增加 scoped API Key 校验或内部 mTLS；记录源订阅审计 |
 
