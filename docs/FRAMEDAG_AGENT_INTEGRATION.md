@@ -6,7 +6,7 @@
 
 ## 1. 结论与边界建议
 
-**方向可行，而且比“新增 Source Gateway 自定义协议”更契合 framedag 现有架构。** framedag 的 `framedag_analytics_agent` / `framedag_recording_agent` / `framedag_streaming_agent` 已经演示了标准模式：
+**方向可行，而且比“新增 Source Gateway 自定义协议”更契合 framedag 现有架构。** framedag 的 `framedag_recording_agent` / `framedag_streaming_agent` 已经演示了标准模式：
 
 1. Agent 启动时通过 `ClusterWorkerClient` 向 Cluster Manager 注册 `purpose + ip + grpcPort`，由心跳维持存活与负载；
 2. 需要媒体的服务调用 `MediaHub::AddServerSideMediaSubscription`；
@@ -65,11 +65,11 @@
 
 | framedag 现有角色 | 平台对应角色 |
 | --- | --- |
-| `framedag_analytics_agent`（`purpose="analytics"`，端口 50057） | `framedag_platform_agent`（`purpose="platform"`，可复用平台现有 50080 端口） |
-| `AnalyticsAgent` gRPC `StartAnalysis/StopAnalysis/ListAnalyses` | `PlatformAgent` gRPC `StartMediaSession/StopMediaSession/ListMediaSessions` |
-| `AnalyticsAgentService::startAnalysis` 用 `InternalClient` 拉流并解码 | `FramedagInternalMediaStreamIn` 用 `InternalClient` 拉流并解码 |
-| `MediaHub::AddServerSideMediaSubscription("analytics")` | `AddServerSideMediaSubscription("platform")` / `DeleteMediaSubscription` |
-| `ManagementApiServer` `/v1/sessions/:session/analytics` | `/v1/sessions/:session/platform-sources` |
+| `framedag_recording_agent` / `framedag_streaming_agent`（`purpose="recording"` / `"streaming"`） | `framedag_platform_agent`（`purpose="platform"`，可复用平台现有 50080 端口） |
+| `RecordingAgent` / `StreamingAgent` gRPC `Start*` / `Stop*` / `List*` | `PlatformAgent` gRPC `StartMediaSession/StopMediaSession/ListMediaSessions` |
+| `RecordingAgent` / `StreamingAgent` 用 `InternalClient` 拉流并解码 | `FramedagInternalMediaStreamIn` 用 `InternalClient` 拉流并解码 |
+| `MediaHub::AddServerSideMediaSubscription("recording"` / `"streaming")` | `AddServerSideMediaSubscription("platform")` / `DeleteMediaSubscription` |
+| `ManagementApiServer` `/v1/sessions/:session/{recordings\|streaming-outs}` | `/v1/sessions/:session/platform-sources` |
 | `ClusterWorkerClient` 注册与心跳 | 同一套 `ClusterWorkerClient`，`purpose="platform"` |
 | `InternalClient` + `Frame(format,payload,length,timeStamp,additionalInfo)` | 平台适配层直接接收，转成 `ImageBuffer` / `AudioFrame` 后送入 MediaStreamHub |
 
@@ -141,7 +141,7 @@ syntax = "proto3";
 package framedag.platform_agent;
 import "access_agent.proto";
 
-// 与 analytics_agent.InternalSource 对齐；建议后续抽到公共 proto
+// 与其他 Agent 的 InternalSource 对齐；建议后续抽到公共 proto
 message MediaSource {
   string id = 1;
   string ip = 2;
@@ -194,24 +194,24 @@ service PlatformAgent {
 
 ### 3.4 MediaHub 改动
 
-严格复用现有 `recording/streaming/analytics` 模式：
+严格复用现有 `recording/streaming` 模式：
 
 1. `MediaAgentBridge` 新增：
-   - `resolvePlatformAgent(taskOrId, endpointOut, err)`：优先按 `targetAgentId` 用 Cluster Manager `GetWorkerAttr` 查询 `purpose="platform"` 的 worker 地址；否则调 `Schedule(purpose="platform", task=platformMediaStreamId)`；若配置了固定地址（`MediaHubConfig::platformAgentAddress`，用于单机/测试）则回退直接地址。与现有 `resolveAnalyticsAgent` 同构。
+   - `resolvePlatformAgent(taskOrId, endpointOut, err)`：优先按 `targetAgentId` 用 Cluster Manager `GetWorkerAttr` 查询 `purpose="platform"` 的 worker 地址；否则调 `Schedule(purpose="platform", task=platformMediaStreamId)`；若配置了固定地址（`MediaHubConfig::platformAgentAddress`，用于单机/测试）则回退直接地址。与现有 `resolveRecordingAgent` / `resolveStreamingAgent` 同构。
    - `startPlatformMediaSession(endpoint, StartMediaSessionRequest, infoOut, err)`。
    - `stopPlatformMediaSession(endpoint, subId, err)`。
 2. `ServerMediaSubscriptionRequest` / `AddServerSideMediaSubscription` 新增 `subType == "platform"` 分支：
    - 解析 `info.media().audio().from` / `video().from` 的内部源地址（现有 `resolveMediaStreamInternalSourceLocked` 已支持 forward 和 mixed view）；
    - 解析 `targetAgentId`（从 `subInfo.connection`/新增字段透传）与 `platformMediaStreamId`、`generation`、`options`（通过小幅扩展 `media_hub.proto` 的 `ServerMediaSubscriptionRequest` 或放在 `subInfo.attributes` JSON，建议显式字段更清晰、向后兼容）；
    - 调用 `PlatformAgent.StartMediaSession`；把返回的 session info/agent endpoint 写入 `MediaSubscriptionEntry`（`serverSubType="platform"`, `serverSubEndpoint=endpoint`）；
-   - 在 `MediaSubscription` proto 增补可选 `platform` 信息或复用 `analytics`/`connection` 字符串字段的兼容做法（建议新增 `PlatformMediaSubscriptionInfo` message 字段）。
+   - 在 `MediaSubscription` proto 中新增 `PlatformMediaSubscriptionInfo` message 字段，承载平台订阅信息。
 3. `DeleteMediaSubscription` 分支：`serverType == "platform"` → `stopPlatformMediaSession(serverEp, id)`；失败也移除本地订阅并返回错误信息/日志。
 4. `GetMediaSubscriptions`（当前实现忽略 `TypeRequest.type()`，可顺手按 type 过滤，保持其他调用方兼容）；`GetMediaSubscriptionInfo` 返回订阅详情。
 5. 订阅生命周期注意：`m_mediaSubscriptions` 当前只在 MediaHub 内存中；MediaHub 重启会丢订阅。由平台控制面复活 reconciler 负责重建（见第 6 节），后续可选在 MediaHub 持久化 subscriptions 或加入管理面查询重建接口。
 
 ### 3.5 Management API 新增路由
 
-沿用并扩展现有 `/v1/sessions/:session/{recordings|streaming-outs|analytics}` 模式，新增 `platform-sources`：
+沿用并扩展现有 `/v1/sessions/:session/{recordings|streaming-outs}` 模式，新增 `platform-sources`：
 
 - `POST /v1/sessions/:session/platform-sources`
   ```json
@@ -262,7 +262,7 @@ PlatformAgentService::StartMediaSession(req)
 ```
 
 - **复用 framedag 解码器**：
-  - 视频：`framedag_base::FFmpegFrameDecoder`（已在 AnalyticsAgentService 中处理 H264/H265/VP8/VP9/AV1/I420），输出 `I420Buffer`；通过 libswscale/libyuv（或 OpenCV `cvtColor`）转 BGR8 `framedag_core::ImageBuffer`。若 Input 已是 `FRAME_FORMAT_I420` 直接转换；`FRAME_FORMAT_MSDK` 等不支持格式 → `error unsupported_video_format`。
+  - 视频：`framedag_base::FFmpegFrameDecoder`（FFmpeg 解码链路已支持 H264/H265/VP8/VP9/AV1/I420），输出 `I420Buffer`；通过 libswscale/libyuv（或 OpenCV `cvtColor`）转 BGR8 `framedag_core::ImageBuffer`。若 Input 已是 `FRAME_FORMAT_I420` 直接转换；`FRAME_FORMAT_MSDK` 等不支持格式 → `error unsupported_video_format`。
   - 音频：`framedag_audio::AudioDecoder`（`framedag_audio_agent_lib` 已在 framedag 中提供）将 Opus/PCMU/PCMA/AAC/G722 解码为 48 kHz 双声道 S16；`FRAME_FORMAT_PCM_48000_2` 直接拷贝；输出 `AudioFrame`。
   - 这样不再需要上一版计划为平台新增的 WHEP 音频 depacketizer 与独立 `FFmpegAudioDecoder` 重写（`local` 模式下平台原有 `FFmpegVideoDecoder` 仍保留）。
 - **帧格式判断**：使用 `framedag_base::isVideoFrame/isAudioFrame`；不依赖具体流 codec；格式变化时重建解码器并标记 `discontinuity/new epoch`。
@@ -428,7 +428,7 @@ PlatformAgentService::StartMediaSession(req)
 ### 10.2 端到端
 
 1. framedag 全套（cluster_manager/media_hub/audio/video/webrtc/streaming-in 或 WHIP）启动 + `framedag_platform_agent` + 平台控制面；会话发布视频+音频；平台创建 framedag 流、启动订阅、部署 DAG → 收到帧/事件，音频进入 AudioSubscriber/pre-roll。
-2. 与 framedag 现有 `framedag_analytics_agent` 对照验证 path：同样的 `AddServerSideMediaSubscription` 机制；`platform` 订阅出现在 Management API 列表；DELETE 后 Agent 列表与 MediaStreamHub 资源清空。
+2. 参考 framedag 现有 `framedag_recording_agent` / `framedag_streaming_agent` 的 `AddServerSideMediaSubscription` 机制验证 platform path；`platform` 订阅出现在 Management API 列表；DELETE 后 Agent 列表与 MediaStreamHub 资源清空。
 3. 故障注入：杀 Agent、杀 MediaHub、杀 Management API、杀发布者/音视频 Agent、断内部 TCP、重启控制面，验证 reconcile/重连/无重复订阅/无泄漏/状态正确；多部署共享同一流只开一个订阅。
 4. 多输入/多视角 VGGT 两路 framedag 流共置同一 Agent，barrier 同步正常。
 5. 严格模式拒绝所有本地协议/直连节点；`local` 模式原测试全绿；Agent 无 cluster 配置时本地模式可用。

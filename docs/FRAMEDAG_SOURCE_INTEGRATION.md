@@ -8,7 +8,7 @@
 
 ### 1.1 背景
 
-- `framedag` 是 C++20 WebRTC / 音视频媒体服务器（Portal WHIP/WHEP、MediaHub、SIP Gateway、MediaStreaming Agent、Recording/MediaStreaming/Analytics Agent 等），负责会话、端点、推拉流、混流、SIP、录制与媒体分发。
+- `framedag` 是 C++20 WebRTC / 音视频媒体服务器（Portal WHIP/WHEP、MediaHub、SIP Gateway、MediaStreaming Agent、Recording Agent 等），负责会话、端点、推拉流、混流、SIP、录制与媒体分发。
 - `framedag-platform` 是帧级视觉算法编排与推理平台：
   - 控制面：`services/control_plane`（HTTP/WS + SQLite + gRPC + 策略引擎 + GB28181 SIP）。
   - 引擎：`services/engine_worker`，内部通过 `MediaStreamHub` 做 1-to-N 零拷贝分发、背压/限频、pre-roll 环形缓冲和 `on_demand` 回收。
@@ -65,7 +65,7 @@
         ▼
 ┌──────────────────────── framedag ────────────────────────┐
 │ Portal(WHIP/WHEP) · MediaHub/SFU · SIP · MediaStreaming     │
-│ Recording/Analytics · 新 Source Gateway（媒体出口）       │
+│ Recording · 新 Source Gateway（媒体出口）                │
 └───────────────────────────┬──────────────────────────────┘
                             │ 受控媒体订阅（gRPC，音视频分轨）
                             ▼
@@ -91,7 +91,7 @@
 | --- | --- | --- | --- |
 | A. 复用 framedag Portal WHEP (`POST /whep/{session}?stream={id}`，会话 JWT) | framedag 无需改动；标准协议；现有 `WhepMediaStreamIn` 可扩展；支持音频 SDP | 平台伪装成 viewer 端点；流选择/拓扑变化需自行轮询 Management API；Portal 的 `WhipWhepResource` 在内存中，进程崩溃可能遗留资源；无服务端事件与断点恢复；现有客户端只支持 H.264/VP8 视频 | **Phase 1 / 兼容回退**：让平台立即能接入当前 framedag；补齐音频与流选择 |
 | B. 经 framedag MediaStreaming Agent 转 RTSP/RTMP/HLS/FLV 再 FFmpeg 拉流 | 平台几乎零改动；音频易带出 | 转封装/可能转码增加延迟与 CPU；需要额外代理会话；无帧级源事件/租约；并非 framedag 原生媒体出口 | **不推荐为主路径**；仅作为外部旧设备/第三方系统兼容手段 |
-| C. framedag 新增 server-side media egress（Source Gateway + 新订阅类型） | 直接复用 framedag 内部 `AddServerSideMediaSubscription` 机制（类似 Analytics/Recording/MediaStreaming）；音视频原始压缩帧直出、无需转码；可做租约、幂等、事件、恢复、关键帧请求 | 需要改动 framedag：新服务/协议 + MediaHub 新订阅类型 | **目标态生产路径** |
+| C. framedag 新增 server-side media egress（Source Gateway + 新订阅类型） | 直接复用 framedag 内部 `AddServerSideMediaSubscription` 机制（类似 Recording/MediaStreaming）；音视频原始压缩帧直出、无需转码；可做租约、幂等、事件、恢复、关键帧请求 | 需要改动 framedag：新服务/协议 + MediaHub 新订阅类型 | **目标态生产路径** |
 
 设计让 `FramedagMediaStreamIn` 内部通过 `transport` 选择 `gateway`（C）或 `whep`（A），对 MediaStreamHub 暴露同一个 `IMediaStreamIn` 与相同状态语义；控制面无需感知具体传输。配置 `transport: auto` 时优先 `gateway`，探测失败可按策略回退 `whep`（`framedag_only` 严格模式仍只允许这两个 framedag 来源之一，不允许回退本地协议）。
 
@@ -137,11 +137,11 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
 | --- | --- | --- |
 | `framedag_source_gateway` | 新二进制 `source/source_gateway/cpp/` | 面向可信上游的媒体出口：源发现、解析、会话租约、音视频子系统订阅、媒体流、源事件流；不承担算法，不做默认转码 |
 | `source_gateway.proto` | `source/protos/` | 控制面 API + 媒体流 API 契约 |
-| MediaHub 扩展 | `source/agent/media_hub/cpp/` | `AddServerSideMediaSubscription` 支持新 `serverSubType="platform"`（或 `"egress"`）；沿用 Analytics/MediaStreaming/Recording 相同的内部订阅机制；`DeleteMediaSubscription` 时释放并通知 gateway |
+| MediaHub 扩展 | `source/agent/media_hub/cpp/` | `AddServerSideMediaSubscription` 支持新 `serverSubType="platform"`（或 `"egress"`）；沿用 MediaStreaming/Recording 相同的内部订阅机制；`DeleteMediaSubscription` 时释放并通知 gateway |
 | InternalClient 复用 | `source/core` / internal | gateway 作为内部客户端连接 MediaHub 的内部分发端口，接收压缩视频帧与音频帧（含时间戳/格式/附加信息）；不经过 Portal WHEP/端点路径 |
 | 认证/审计 | `frame management_api`/auth 库 | 为 gateway 增加 scoped API Key 校验或内部 mTLS；记录源订阅审计 |
 
-> 说明：framedag 现有 `AnalyticsAgentService` / `MediaStreamingAgentService` 已展示如何通过 `AddServerSideMediaSubscription` 获得 `InternalSource{ip,port}` 再用 `InternalClient` 接收 `Frame`，gateway 应复用该模式，避免直接解析 MediaHub 私有状态。`Frame` 包含 `format`、`timeStamp`、`additionalInfo.audio` 与压缩/解码格式（H264/H265/VP8/VP9/AV1/Opus/PCMU/PCMA/PCM_48000_2 等），可作为透传基础。
+> 说明：framedag 现有 `MediaStreamingAgentService` / Recording Agent 已展示如何通过 `AddServerSideMediaSubscription` 获得 `InternalSource{ip,port}` 再用 `InternalClient` 接收 `Frame`，gateway 应复用该模式，避免直接解析 MediaHub 私有状态。`Frame` 包含 `format`、`timeStamp`、`additionalInfo.audio` 与压缩/解码格式（H264/H265/VP8/VP9/AV1/Opus/PCMU/PCMA/PCM_48000_2 等），可作为透传基础。
 
 ### 4.2 framedag-platform 侧新增/调整
 
