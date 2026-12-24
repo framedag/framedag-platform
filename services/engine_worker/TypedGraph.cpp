@@ -559,351 +559,351 @@ json sliderUi(double step, std::string unit = {})
 std::vector<NodeDescriptor> buildDescriptors()
 {
     std::vector<NodeDescriptor> d;
-    auto frameIn = [] { return port("frame", "图像帧", ValueType::Frame, true, false); };
+    auto frameIn = [] { return port("frame", "Frame", ValueType::Frame, true, false); };
     auto maskOut = [] { return outPort("mask", "Mask", ValueType::Mask); };
-    auto transformOut = [] { return outPort("transform", "变换矩阵", ValueType::Transform2D); };
+    auto transformOut = [] { return outPort("transform", "Transform Matrix", ValueType::Transform2D); };
 
     // ---- color / tone -----------------------------------------------------
     d.push_back(descriptor(
-        "image.exposure", "曝光补偿", "image.color",
-        "线性光空间按 EV 调整曝光（sRGB 解码 -> 增益 -> 编码）", "none",
+        "image.exposure", "Exposure Compensation", "image.color",
+        "Adjust exposure in linear light by EV (sRGB decode -> gain -> encode)", "none",
         {frameIn(),
-         port("ev", "曝光 EV", ValueType::Float, false, true, 0.0,
+         port("ev", "Exposure EV", ValueType::Float, false, true, 0.0,
               numSchema(-10.0, 10.0), sliderUi(0.1, "EV"))},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.grayscale", "灰度处理", "image.color",
-        "彩色图转单通道灰度，可选 Rec.601 / Rec.709 / 平均权重", "none",
+        "image.grayscale", "Grayscale Conversion", "image.color",
+        "Convert color image to single-channel grayscale using Rec.601 / Rec.709 / average weights", "none",
         {frameIn(),
-         port("weights", "灰度权重", ValueType::Enum, false, true, "rec601",
+         port("weights", "Grayscale Weights", ValueType::Enum, false, true, "rec601",
               enumSchema({"rec601", "rec709", "average"}),
               json{{"widget", "select"}})},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.channel_extract", "颜色通道提取", "image.color",
-        "按像素格式语义提取 R/G/B/灰度通道输出单通道帧", "none",
+        "image.channel_extract", "Channel Extraction", "image.color",
+        "Extract R/G/B/gray channel according to pixel format semantics", "none",
         {frameIn(),
-         port("channel", "提取通道", ValueType::Enum, false, true, "R",
+         port("channel", "Channel", ValueType::Enum, false, true, "R",
               enumSchema({"R", "G", "B", "GRAY"}),
               json{{"widget", "select"}})},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.convert", "像素格式转换", "image.color",
-        "在 BGR8 / RGB8 / GRAY8 之间显式转换像素格式", "none",
+        "image.convert", "Pixel Format Conversion", "image.color",
+        "Explicitly convert pixel format between BGR8 / RGB8 / GRAY8", "none",
         {frameIn(),
-         port("format", "目标格式", ValueType::Enum, false, true, "bgr8",
+         port("format", "Target Format", ValueType::Enum, false, true, "bgr8",
               enumSchema({"bgr8", "rgb8", "gray8"}),
               json{{"widget", "select"}})},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     // ---- geometry ---------------------------------------------------------
     d.push_back(descriptor(
-        "image.resize", "缩放", "image.geometry",
-        "缩放图像，支持拉伸/适配/填充模式，并同步变换 annotations 与可选 Mask", "transform",
+        "image.resize", "Resize", "image.geometry",
+        "Resize image with stretch/fit/pad modes and transform annotations and optional Mask", "transform",
         {frameIn(),
-         port("width", "目标宽度", ValueType::Int, true, true, 640, intSchema(1, 16384)),
-         port("height", "目标高度", ValueType::Int, true, true, 480, intSchema(1, 16384)),
-         port("mode", "缩放模式", ValueType::Enum, false, true, "stretch",
+         port("width", "Target Width", ValueType::Int, true, true, 640, intSchema(1, 16384)),
+         port("height", "Target Height", ValueType::Int, true, true, 480, intSchema(1, 16384)),
+         port("mode", "Resize Mode", ValueType::Enum, false, true, "stretch",
               enumSchema({"stretch", "fit", "fill"}), json{{"widget", "select"}}),
-         port("interpolation", "插值算法", ValueType::Enum, false, true, "linear",
+         port("interpolation", "Interpolation", ValueType::Enum, false, true, "linear",
               enumSchema({"nearest", "linear", "area", "cubic", "lanczos"}),
               json{{"widget", "select"}}),
-         port("pad_color", "填充颜色", ValueType::Color, false, true, "#000000"),
-         port("mask", "输入 Mask（可选）", ValueType::Mask, false, false)},
-        {outPort("frame", "图像帧", ValueType::Frame), maskOut(), transformOut()}));
+         port("pad_color", "Fill Color", ValueType::Color, false, true, "#000000"),
+         port("mask", "Input Mask (optional)", ValueType::Mask, false, false)},
+        {outPort("frame", "Frame", ValueType::Frame), maskOut(), transformOut()}));
 
     d.push_back(descriptor(
-        "image.rotate", "旋转", "image.geometry",
-        "按角度旋转图像（逆时针为正），支持扩展画布和边界填充", "transform",
+        "image.rotate", "Rotate", "image.geometry",
+        "Rotate image by angle (counter-clockwise positive) with canvas expansion and border fill", "transform",
         {frameIn(),
-         port("angle", "角度", ValueType::Float, false, true, 0.0,
+         port("angle", "Angle", ValueType::Float, false, true, 0.0,
               numSchema(-360.0, 360.0), sliderUi(1.0, "°")),
-         port("expand", "扩展画布", ValueType::Bool, false, true, false),
-         port("border", "边界模式", ValueType::Enum, false, true, "constant",
+         port("expand", "Expand Canvas", ValueType::Bool, false, true, false),
+         port("border", "Border Mode", ValueType::Enum, false, true, "constant",
               enumSchema({"constant", "replicate", "reflect"}),
               json{{"widget", "select"}}),
-         port("interpolation", "插值算法", ValueType::Enum, false, true, "linear",
+         port("interpolation", "Interpolation", ValueType::Enum, false, true, "linear",
               enumSchema({"nearest", "linear", "cubic", "lanczos"}),
               json{{"widget", "select"}}),
-         port("mask", "输入 Mask（可选）", ValueType::Mask, false, false)},
-        {outPort("frame", "图像帧", ValueType::Frame), maskOut(), transformOut()}));
+         port("mask", "Input Mask (optional)", ValueType::Mask, false, false)},
+        {outPort("frame", "Frame", ValueType::Frame), maskOut(), transformOut()}));
 
     d.push_back(descriptor(
-        "image.crop", "裁剪", "image.geometry",
-        "裁剪矩形区域并同步变换 annotations 与可选 Mask", "transform",
+        "image.crop", "Crop", "image.geometry",
+        "Crop a rectangle and transform annotations and optional Mask", "transform",
         {frameIn(),
          port("x", "X", ValueType::Int, true, true, 0, intSchema(0, 16384)),
          port("y", "Y", ValueType::Int, true, true, 0, intSchema(0, 16384)),
-         port("width", "宽度", ValueType::Int, true, true, 320, intSchema(1, 16384)),
-         port("height", "高度", ValueType::Int, true, true, 240, intSchema(1, 16384)),
-         port("mask", "输入 Mask（可选）", ValueType::Mask, false, false)},
-        {outPort("frame", "图像帧", ValueType::Frame), maskOut(), transformOut()}));
+         port("width", "Width", ValueType::Int, true, true, 320, intSchema(1, 16384)),
+         port("height", "Height", ValueType::Int, true, true, 240, intSchema(1, 16384)),
+         port("mask", "Input Mask (optional)", ValueType::Mask, false, false)},
+        {outPort("frame", "Frame", ValueType::Frame), maskOut(), transformOut()}));
 
     d.push_back(descriptor(
-        "image.flip", "翻转", "image.geometry",
-        "水平/垂直翻转图像，并同步变换 annotations 与可选 Mask", "transform",
+        "image.flip", "Flip", "image.geometry",
+        "Flip image horizontally/vertically and transform annotations and optional Mask", "transform",
         {frameIn(),
-         port("axis", "翻转方向", ValueType::Enum, false, true, "horizontal",
+         port("axis", "Flip Axis", ValueType::Enum, false, true, "horizontal",
               enumSchema({"horizontal", "vertical", "both"}),
               json{{"widget", "select"}}),
-         port("mask", "输入 Mask（可选）", ValueType::Mask, false, false)},
-        {outPort("frame", "图像帧", ValueType::Frame), maskOut(), transformOut()}));
+         port("mask", "Input Mask (optional)", ValueType::Mask, false, false)},
+        {outPort("frame", "Frame", ValueType::Frame), maskOut(), transformOut()}));
 
     // ---- masks ------------------------------------------------------------
     d.push_back(descriptor(
-        "mask.rect", "矩形遮罩", "image.mask",
-        "在参考图像空间生成矩形 Mask", "none",
-        {port("reference", "参考图像帧", ValueType::Frame, true, false),
+        "mask.rect", "Rectangle Mask", "image.mask",
+        "Generate a rectangle Mask in reference image space", "none",
+        {port("reference", "Reference Frame", ValueType::Frame, true, false),
          port("x", "X", ValueType::Int, true, true, 0, intSchema(0, 16384)),
          port("y", "Y", ValueType::Int, true, true, 0, intSchema(0, 16384)),
-         port("width", "宽度", ValueType::Int, true, true, 100, intSchema(1, 16384)),
-         port("height", "高度", ValueType::Int, true, true, 100, intSchema(1, 16384))},
+         port("width", "Width", ValueType::Int, true, true, 100, intSchema(1, 16384)),
+         port("height", "Height", ValueType::Int, true, true, 100, intSchema(1, 16384))},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.ellipse", "椭圆遮罩", "image.mask",
-        "在参考图像空间生成填充椭圆 Mask", "none",
-        {port("reference", "参考图像帧", ValueType::Frame, true, false),
-         port("cx", "中心 X", ValueType::Float, true, true, 100.0, numSchema(0.0, 32768.0)),
-         port("cy", "中心 Y", ValueType::Float, true, true, 100.0, numSchema(0.0, 32768.0)),
-         port("rx", "半径 X", ValueType::Float, true, true, 50.0, numSchema(0.1, 32768.0)),
-         port("ry", "半径 Y", ValueType::Float, true, true, 50.0, numSchema(0.1, 32768.0))},
+        "mask.ellipse", "Ellipse Mask", "image.mask",
+        "Generate a filled ellipse Mask in reference image space", "none",
+        {port("reference", "Reference Frame", ValueType::Frame, true, false),
+         port("cx", "Center X", ValueType::Float, true, true, 100.0, numSchema(0.0, 32768.0)),
+         port("cy", "Center Y", ValueType::Float, true, true, 100.0, numSchema(0.0, 32768.0)),
+         port("rx", "Radius X", ValueType::Float, true, true, 50.0, numSchema(0.1, 32768.0)),
+         port("ry", "Radius Y", ValueType::Float, true, true, 50.0, numSchema(0.1, 32768.0))},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.polygon", "多边形遮罩", "image.mask",
-        "在参考图像空间生成多边形 Mask（points 为像素坐标 JSON 数组）", "none",
-        {port("reference", "参考图像帧", ValueType::Frame, true, false),
-         port("points", "顶点 [[x,y],...]", ValueType::String, true, true,
+        "mask.polygon", "Polygon Mask", "image.mask",
+        "Generate a polygon Mask in reference image space (points is a JSON array of pixel coordinates)", "none",
+        {port("reference", "Reference Frame", ValueType::Frame, true, false),
+         port("points", "Vertices [[x,y],...]", ValueType::String, true, true,
               "[[20,20],[180,20],[100,160]]", json::object(),
               json{{"widget", "textarea"}})},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.threshold", "阈值遮罩", "image.mask",
-        "对图像亮度做阈值化并输出 Mask", "none",
+        "mask.threshold", "Threshold Mask", "image.mask",
+        "Threshold image luminance and output a Mask", "none",
         {frameIn(),
-         port("threshold", "阈值", ValueType::Float, false, true, 128.0,
+         port("threshold", "Threshold", ValueType::Float, false, true, 128.0,
               numSchema(0.0, 255.0), sliderUi(1.0)),
-         port("invert", "反转", ValueType::Bool, false, true, false)},
+         port("invert", "Invert", ValueType::Bool, false, true, false)},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.invert", "反转遮罩", "image.mask",
-        "Mask 反相：m' = 255 - m", "none",
+        "mask.invert", "Invert Mask", "image.mask",
+        "Invert Mask: m' = 255 - m", "none",
         {port("mask", "Mask", ValueType::Mask, true, false)},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.combine", "合并遮罩", "image.mask",
-        "两个同空间 Mask 的 AND/OR/XOR/差集运算", "none",
+        "mask.combine", "Combine Masks", "image.mask",
+        "AND/OR/XOR/difference of two Masks in the same space", "none",
         {port("mask_a", "Mask A", ValueType::Mask, true, false),
          port("mask_b", "Mask B", ValueType::Mask, true, false),
-         port("mode", "运算", ValueType::Enum, false, true, "and",
+         port("mode", "Operation", ValueType::Enum, false, true, "and",
               enumSchema({"and", "or", "xor", "difference"}),
               json{{"widget", "select"}})},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.feather", "遮罩羽化", "image.mask",
-        "对 Mask 做高斯羽化", "none",
+        "mask.feather", "Feather Mask", "image.mask",
+        "Apply Gaussian feathering to Mask", "none",
         {port("mask", "Mask", ValueType::Mask, true, false),
-         port("radius", "羽化半径", ValueType::Float, false, true, 3.0,
+         port("radius", "Feather Radius", ValueType::Float, false, true, 3.0,
               numSchema(0.0, 100.0), sliderUi(0.5))},
         {maskOut()}));
 
     d.push_back(descriptor(
-        "mask.apply", "遮罩应用", "image.mask",
-        "保留 Mask 内图像，将 Mask 外区域替换为指定颜色", "none",
+        "mask.apply", "Apply Mask", "image.mask",
+        "Keep pixels inside Mask and replace outside with the specified color", "none",
         {frameIn(),
          port("mask", "Mask", ValueType::Mask, true, false),
-         port("fill", "填充颜色", ValueType::Color, false, true, "#000000"),
-         port("opacity", "不透明度", ValueType::Float, false, true, 1.0,
+         port("fill", "Fill Color", ValueType::Color, false, true, "#000000"),
+         port("opacity", "Opacity", ValueType::Float, false, true, 1.0,
               numSchema(0.0, 1.0), sliderUi(0.05)),
-         port("invert", "反转遮罩", ValueType::Bool, false, true, false)},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+         port("invert", "Invert Mask", ValueType::Bool, false, true, false)},
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "mask.composite", "遮罩合成", "image.mask",
-        "按 Mask 将前景 Frame 与背景 Frame 在线性光空间合成", "none",
-        {port("fg", "前景图像帧", ValueType::Frame, true, false),
-         port("bg", "背景图像帧", ValueType::Frame, true, false),
+        "mask.composite", "Composite Masks", "image.mask",
+        "Composite foreground Frame over background Frame in linear light using Mask", "none",
+        {port("fg", "Foreground Frame", ValueType::Frame, true, false),
+         port("bg", "Background Frame", ValueType::Frame, true, false),
          port("mask", "Mask", ValueType::Mask, true, false),
-         port("opacity", "不透明度", ValueType::Float, false, true, 1.0,
+         port("opacity", "Opacity", ValueType::Float, false, true, 1.0,
               numSchema(0.0, 1.0), sliderUi(0.05)),
-         port("invert", "反转遮罩", ValueType::Bool, false, true, false)},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+         port("invert", "Invert Mask", ValueType::Bool, false, true, false)},
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     // ---- values / parameters ---------------------------------------------
     d.push_back(descriptor(
-        "value.number", "数值", "value",
-        "浮点常量，可连接到任意 Float 参数 socket", "none",
-        {port("value", "值", ValueType::Float, false, true, 0.0)},
-        {outPort("value", "值", ValueType::Float)}));
+        "value.number", "Value", "value",
+        "Float constant connectable to any Float parameter socket", "none",
+        {port("value", "Value", ValueType::Float, false, true, 0.0)},
+        {outPort("value", "Value", ValueType::Float)}));
 
     d.push_back(descriptor(
-        "value.int", "整数", "value",
-        "整数常量，可连接到任意 Int 参数 socket", "none",
-        {port("value", "值", ValueType::Int, false, true, 0,
+        "value.int", "Integer", "value",
+        "Integer constant connectable to any Int parameter socket", "none",
+        {port("value", "Value", ValueType::Int, false, true, 0,
               intSchema(-2147483648LL, 2147483647LL))},
-        {outPort("value", "值", ValueType::Int)}));
+        {outPort("value", "Value", ValueType::Int)}));
 
     d.push_back(descriptor(
-        "value.bool", "布尔", "value",
-        "布尔常量，可连接到任意 Bool 参数 socket", "none",
-        {port("value", "值", ValueType::Bool, false, true, false)},
-        {outPort("value", "值", ValueType::Bool)}));
+        "value.bool", "Boolean", "value",
+        "Boolean constant connectable to any Bool parameter socket", "none",
+        {port("value", "Value", ValueType::Bool, false, true, false)},
+        {outPort("value", "Value", ValueType::Bool)}));
 
     d.push_back(descriptor(
-        "value.color", "颜色", "value",
-        "颜色常量，可连接到 Color 参数 socket", "none",
-        {port("value", "颜色", ValueType::Color, false, true, "#000000")},
-        {outPort("value", "颜色", ValueType::Color)}));
+        "value.color", "Color", "value",
+        "Color constant connectable to any Color parameter socket", "none",
+        {port("value", "Color", ValueType::Color, false, true, "#000000")},
+        {outPort("value", "Color", ValueType::Color)}));
 
     d.push_back(descriptor(
-        "value.math", "数学运算", "value",
-        "标量数学运算：add/sub/mul/div/min/max/pow/clamp", "none",
+        "value.math", "Math Operation", "value",
+        "Scalar math operation: add/sub/mul/div/min/max/pow/clamp", "none",
         {port("a", "A", ValueType::Float, false, true, 0.0),
          port("b", "B", ValueType::Float, false, true, 0.0),
-         port("c", "C (clamp 上限)", ValueType::Float, false, true, 0.0),
-         port("op", "运算", ValueType::Enum, false, true, "add",
+         port("c", "C (clamp upper bound)", ValueType::Float, false, true, 0.0),
+         port("op", "Operation", ValueType::Enum, false, true, "add",
               enumSchema({"add", "sub", "mul", "div", "min", "max", "pow", "clamp"}),
               json{{"widget", "select"}})},
-        {outPort("value", "结果", ValueType::Float)}));
+        {outPort("value", "Result", ValueType::Float)}));
 
     d.push_back(descriptor(
-        "value.compare", "比较", "value",
-        "标量比较，输出 Bool", "none",
+        "value.compare", "Comparison", "value",
+        "Compare scalars and output Bool", "none",
         {port("a", "A", ValueType::Float, false, true, 0.0),
          port("b", "B", ValueType::Float, false, true, 0.0),
-         port("op", "比较", ValueType::Enum, false, true, "gt",
+         port("op", "Comparison", ValueType::Enum, false, true, "gt",
               enumSchema({"gt", "ge", "lt", "le", "eq", "ne"}),
               json{{"widget", "select"}})},
-        {outPort("value", "结果", ValueType::Bool)}));
+        {outPort("value", "Result", ValueType::Bool)}));
 
     d.push_back(descriptor(
-        "value.switch", "条件选择", "value",
-        "condition 为真时输出 if_true，否则 if_false", "none",
-        {port("condition", "条件", ValueType::Bool, false, true, false),
-         port("if_true", "真值", ValueType::Float, false, true, 1.0),
-         port("if_false", "假值", ValueType::Float, false, true, 0.0)},
-        {outPort("value", "结果", ValueType::Float)}));
+        "value.switch", "Conditional Select", "value",
+        "Output if_true when condition is true, otherwise if_false", "none",
+        {port("condition", "Condition", ValueType::Bool, false, true, false),
+         port("if_true", "If True", ValueType::Float, false, true, 1.0),
+         port("if_false", "If False", ValueType::Float, false, true, 0.0)},
+        {outPort("value", "Result", ValueType::Float)}));
 
     d.push_back(descriptor(
-        "image.size", "图像尺寸", "image",
-        "读取 Frame 的宽高，供 resize 等节点动态计算参数", "none",
+        "image.size", "Image Size", "image",
+        "Read Frame width/height for dynamic parameter calculation in resize and other nodes", "none",
         {frameIn()},
-        {outPort("width", "宽度", ValueType::Int), outPort("height", "高度", ValueType::Int)}));
+        {outPort("width", "Width", ValueType::Int), outPort("height", "Height", ValueType::Int)}));
 
     d.push_back(descriptor(
-        "image.gaussian_blur", "高斯模糊", "image.filter",
-        "高斯模糊（sigma 半径）", "none",
+        "image.gaussian_blur", "Gaussian Blur", "image.filter",
+        "Gaussian blur (sigma radius)", "none",
         {frameIn(),
          port("sigma", "Sigma", ValueType::Float, false, true, 2.0,
               numSchema(0.0, 100.0), sliderUi(0.5))},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.threshold", "阈值二值化", "image.filter",
-        "对灰度/亮度做二值化，保持原像素格式", "none",
+        "image.threshold", "Binary Threshold", "image.filter",
+        "Binarize grayscale/luminance while preserving pixel format", "none",
         {frameIn(),
-         port("threshold", "阈值", ValueType::Float, false, true, 128.0,
+         port("threshold", "Threshold", ValueType::Float, false, true, 128.0,
               numSchema(0.0, 255.0), sliderUi(1.0)),
-         port("max_value", "最大值", ValueType::Float, false, true, 255.0,
+         port("max_value", "Max Value", ValueType::Float, false, true, 255.0,
               numSchema(1.0, 255.0)),
-         port("mode", "模式", ValueType::Enum, false, true, "binary",
+         port("mode", "Mode", ValueType::Enum, false, true, "binary",
               enumSchema({"binary", "binary_inv"}),
               json{{"widget", "select"}})},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.clahe", "CLAHE 对比度增强", "image.filter",
-        "限制对比度自适应直方图均衡（彩色图在亮度通道处理）", "none",
+        "image.clahe", "CLAHE Contrast Enhancement", "image.filter",
+        "Contrast-limited adaptive histogram equalization (processed on luminance channel for color images)", "none",
         {frameIn(),
-         port("clip_limit", "对比度限制", ValueType::Float, false, true, 2.0,
+         port("clip_limit", "Clip Limit", ValueType::Float, false, true, 2.0,
               numSchema(0.1, 40.0), sliderUi(0.1)),
-         port("tile_width", "网格宽度", ValueType::Int, false, true, 8, intSchema(1, 64)),
-         port("tile_height", "网格高度", ValueType::Int, false, true, 8, intSchema(1, 64))},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+         port("tile_width", "Tile Grid Width", ValueType::Int, false, true, 8, intSchema(1, 64)),
+         port("tile_height", "Tile Grid Height", ValueType::Int, false, true, 8, intSchema(1, 64))},
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.morphology", "形态学处理", "image.filter",
-        "腐蚀/膨胀/开运算/闭运算", "none",
+        "image.morphology", "Morphological Processing", "image.filter",
+        "Erode/dilate/open/close", "none",
         {frameIn(),
-         port("op", "运算", ValueType::Enum, false, true, "open",
+         port("op", "Operation", ValueType::Enum, false, true, "open",
               enumSchema({"erode", "dilate", "open", "close"}), json{{"widget", "select"}}),
-         port("kernel_size", "核大小", ValueType::Int, false, true, 3, intSchema(1, 31)),
-         port("iterations", "迭代次数", ValueType::Int, false, true, 1, intSchema(1, 10))},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+         port("kernel_size", "Kernel Size", ValueType::Int, false, true, 3, intSchema(1, 31)),
+         port("iterations", "Iterations", ValueType::Int, false, true, 1, intSchema(1, 10))},
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.lut", "查找表映射", "image.color",
-        "用 256 项查找表逐通道映射像素值（values 为 256 个 0..255 整数）", "none",
+        "image.lut", "LUT Mapping", "image.color",
+        "Map pixel values per channel with a 256-entry LUT (values is 256 integers 0..255)", "none",
         {frameIn(),
-         port("values", "LUT 数组", ValueType::Json, false, true, json::array(), json::object(),
+         port("values", "LUT Array", ValueType::Json, false, true, json::array(), json::object(),
               json{{"widget", "textarea"}})},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "image.affine", "仿射变换", "image.geometry",
-        "按 2x3 仿射矩阵 [a,b,tx,c,d,ty] 变换图像并同步 annotations/Mask", "transform",
+        "image.affine", "Affine Transform", "image.geometry",
+        "Transform image by 2x3 affine matrix [a,b,tx,c,d,ty] and transform annotations/Mask", "transform",
         {frameIn(),
-         port("matrix", "仿射矩阵 [a,b,tx,c,d,ty]", ValueType::Json, false, true,
+         port("matrix", "Affine Matrix [a,b,tx,c,d,ty]", ValueType::Json, false, true,
               json::array({1, 0, 0, 0, 1, 0}), json::object(),
               json{{"widget", "textarea"}}),
-         port("width", "目标宽度 (0=原尺寸)", ValueType::Int, false, true, 0, intSchema(0, 16384)),
-         port("height", "目标高度 (0=原尺寸)", ValueType::Int, false, true, 0, intSchema(0, 16384)),
-         port("interpolation", "插值算法", ValueType::Enum, false, true, "linear",
+         port("width", "Target Width (0=original)", ValueType::Int, false, true, 0, intSchema(0, 16384)),
+         port("height", "Target Height (0=original)", ValueType::Int, false, true, 0, intSchema(0, 16384)),
+         port("interpolation", "Interpolation", ValueType::Enum, false, true, "linear",
               enumSchema({"nearest", "linear", "cubic", "lanczos"}),
               json{{"widget", "select"}}),
-         port("border", "边界模式", ValueType::Enum, false, true, "constant",
+         port("border", "Border Mode", ValueType::Enum, false, true, "constant",
               enumSchema({"constant", "replicate", "reflect"}),
               json{{"widget", "select"}}),
-         port("mask", "输入 Mask（可选）", ValueType::Mask, false, false)},
-        {outPort("frame", "图像帧", ValueType::Frame), maskOut(), transformOut()}));
+         port("mask", "Input Mask (optional)", ValueType::Mask, false, false)},
+        {outPort("frame", "Frame", ValueType::Frame), maskOut(), transformOut()}));
 
     // ---- source / sink ----------------------------------------------------
     d.push_back(descriptor(
-        "source.test_pattern", "合成测试流", "source",
-        "内置动态测试图案流", "none",
-        {port("width", "宽度", ValueType::Int, false, true, 640, intSchema(1, 8192)),
-         port("height", "高度", ValueType::Int, false, true, 360, intSchema(1, 8192)),
-         port("target_fps", "目标帧率", ValueType::Int, false, true, 15, intSchema(1, 120))},
-        {outPort("frame", "图像帧", ValueType::Frame),
-         outPort("frames", "多路图像帧", ValueType::Frame, true)}));
+        "source.test_pattern", "Synthetic Test Stream", "source",
+        "Built-in dynamic test pattern stream", "none",
+        {port("width", "Width", ValueType::Int, false, true, 640, intSchema(1, 8192)),
+         port("height", "Height", ValueType::Int, false, true, 360, intSchema(1, 8192)),
+         port("target_fps", "Target FPS", ValueType::Int, false, true, 15, intSchema(1, 120))},
+        {outPort("frame", "Frame", ValueType::Frame),
+         outPort("frames", "Multiple Frames", ValueType::Frame, true)}));
 
     d.push_back(descriptor(
-        "source.video_or_rtsp", "RTSP / 视频文件源", "source",
-        "RTSP 或本地视频文件输入", "none",
-        {port("url", "RTSP / 文件路径", ValueType::String, false, true, ""),
-         port("target_fps", "采样帧率", ValueType::Int, false, true, 15, intSchema(1, 120))},
-        {outPort("frame", "图像帧", ValueType::Frame),
-         outPort("frames", "多路图像帧", ValueType::Frame, true)}));
+        "source.video_or_rtsp", "RTSP / Video File Source", "source",
+        "RTSP or local video file input", "none",
+        {port("url", "RTSP / File Path", ValueType::String, false, true, ""),
+         port("target_fps", "Sample FPS", ValueType::Int, false, true, 15, intSchema(1, 120))},
+        {outPort("frame", "Frame", ValueType::Frame),
+         outPort("frames", "Multiple Frames", ValueType::Frame, true)}));
 
     d.push_back(descriptor(
-        "source.managed_stream", "托管视频流", "source",
-        "从 StreamHub 订阅一路或多路视频流", "none",
-        {port("stream_id", "视频流 ID", ValueType::String, false, true, ""),
-         port("inputs", "多流绑定 [{name,stream_id}]", ValueType::Json, false, true,
+        "source.managed_stream", "Managed Video Stream", "source",
+        "Subscribe to one or more video streams from StreamHub", "none",
+        {port("stream_id", "Stream ID", ValueType::String, false, true, ""),
+         port("inputs", "Multi-stream Bindings [{name,stream_id}]", ValueType::Json, false, true,
               json::array(), json::object(), json{{"widget", "textarea"}})},
-        {outPort("frame", "图像帧", ValueType::Frame),
-         outPort("frames", "多路图像帧", ValueType::Frame, true)}));
+        {outPort("frame", "Frame", ValueType::Frame),
+         outPort("frames", "Multiple Frames", ValueType::Frame, true)}));
 
     d.push_back(descriptor(
-        "sink.whip_preview", "实时预览输出", "sink",
-        "实时画面与标注预览输出", "none",
-        {port("frame", "图像帧", ValueType::Frame, true, false),
-         port("portal_url", "Portal URL（可选）", ValueType::String, false, true, "")},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        "sink.whip_preview", "Live Preview Output", "sink",
+        "Live video and annotation preview output", "none",
+        {port("frame", "Frame", ValueType::Frame, true, false),
+         port("portal_url", "Portal URL (optional)", ValueType::String, false, true, "")},
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     d.push_back(descriptor(
-        "sink.event", "事件输出", "sink",
-        "事件派发终端", "none",
-        {port("frame", "图像帧", ValueType::Frame, true, false)},
-        {outPort("frame", "图像帧", ValueType::Frame)}));
+        "sink.event", "Event Output", "sink",
+        "Event Dispatch Sink", "none",
+        {port("frame", "Frame", ValueType::Frame, true, false)},
+        {outPort("frame", "Frame", ValueType::Frame)}));
 
     return d;
 }
@@ -3085,7 +3085,7 @@ namespace {
 // A group is a reusable subgraph stored in DAG.top_level.groups:
 //   "groups": {
 //     "crop_gray": {
-//       "name": "裁剪灰度",
+//       "name": "Crop & Grayscale",
 //       "inputs":  [{"name":"frame","type":"Frame","required":true,"target":"crop:frame"}],
 //       "outputs": [{"name":"frame","type":"Frame","source":"gray:frame"}],
 //       "nodes": [...], "edges": [...]

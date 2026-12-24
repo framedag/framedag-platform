@@ -903,7 +903,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
 
     nlohmann::json demo1 = {
         {"id", "industrial-defect-demo"},
-        {"name", "产线轮廓缺陷检测 + 追踪 + 区域入侵"},
+        {"name", "Production Line Contour Defect Detection + Tracking + Zone Intrusion"},
         {"execution_mode", "realtime_stream"},
         {"queue_capacity", 4},
         {"nodes",
@@ -925,7 +925,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
               {"inputs",
                {{"debounce_ms", 2000},
                 {"zones",
-                 nlohmann::json::array({{{"name", "警戒检测区"},
+                 nlohmann::json::array({{{"name", "Alert Detection Zone"},
                                          {"points",
                                           nlohmann::json::array(
                                               {{160, 72}, {500, 72}, {500, 306}, {160, 306}})}}})}}}},
@@ -951,7 +951,7 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
 
     nlohmann::json demo2 = {
         {"id", "python-sandbox-demo"},
-        {"name", "混合 CV + Python SHM 边缘缺陷算子"},
+        {"name", "Hybrid CV + Python SHM Edge Defect Operator"},
         {"execution_mode", "realtime_stream"},
         {"queue_capacity", 4},
         {"nodes",
@@ -999,11 +999,11 @@ void MetadataStore::seedDemoPipelinesIfEmpty() {
         }
     };
 
-    seedOne("industrial-defect-demo", "产线轮廓缺陷检测 + 追踪 + 区域入侵",
-            "OpenCV 轮廓检测 -> ByteTrack 多目标追踪 -> ROI 区域入侵 -> 几何尺寸测量 -> 难例回流",
+    seedOne("industrial-defect-demo", "Production Line Contour Defect Detection + Tracking + Zone Intrusion",
+            "OpenCV contour detection -> ByteTrack multi-object tracking -> ROI intrusion -> geometric dimension measurement -> hard-example loop",
             demo1);
-    seedOne("python-sandbox-demo", "混合 CV + Python SHM 边缘缺陷算子",
-            "C++ OpenCV 预处理 + 独立 Python 沙箱共享内存边缘缺陷算子 (支持崩溃自动拉起)", demo2);
+    seedOne("python-sandbox-demo", "Hybrid CV + Python SHM Edge Defect Operator",
+            "C++ OpenCV preprocess + standalone Python sandbox shared-memory edge defect operator (with crash auto-restart)", demo2);
 }
 
 std::optional<AdminUserRecord> MetadataStore::findUserByUsername(const std::string& username) {
@@ -2884,12 +2884,12 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
                     return;
                 }
             };
-            seedStream("stream-conveyor-demo", "1号产线传送带 (合成流)",
-                       "内置工业传送带测试源，常驻拉流并保留 3 秒 Pre-roll 预录缓冲",
-                       "always_on", 3, R"(["产线","demo"])");
-            seedStream("stream-entrance-demo", "园区大门通道 (按需流)",
-                       "按需拉流演示源，仅在策略激活或预览时解码", "on_demand", 0,
-                       R"(["安防","demo"])");
+            seedStream("stream-conveyor-demo", "Line 1 Conveyor (Synthetic Stream)",
+                       "Built-in industrial conveyor test source with always-on pull and 3-second pre-roll buffer",
+                       "always_on", 3, R"(["production","demo"])");
+            seedStream("stream-entrance-demo", "Campus Gate Channel (On-Demand Stream)",
+                       "On-demand demo source decoded only when a policy is active or during preview", "on_demand", 0,
+                       R"(["security","demo"])");
         }
     }
     {
@@ -2915,10 +2915,10 @@ void MetadataStore::seedDemoStreamsAndPoliciesIfEmpty() {
                     return;
                 }
             };
-            seedPol("pol-always-on", "7×24 全时生效", "全天候持续全速推理并上报所有告警事件",
+            seedPol("pol-always-on", "7×24 Always Active", "Continuous full-speed inference around the clock with all alert events reported",
                     "compute_gate", 15, 0, "ANY", nlohmann::json::array());
-            seedPol("pol-smart-guard", "夜间布防 + 事件/运动智能唤醒",
-                    "夜间 20:00–07:30 或收到 PLC/门禁事件或检测到画面运动时立即唤醒推理",
+            seedPol("pol-smart-guard", "Night Watch + Event/Motion Smart Wake-up",
+                    "Immediately wake inference at night 20:00–07:30, on PLC/access-control events, or when motion is detected",
                     "compute_gate", 15, 1, "ANY",
                     nlohmann::json::array({
                         {{"id", "night_shift"},
@@ -3500,11 +3500,11 @@ void MetadataStore::seedDemoDevicesIfEmpty() {
         }
     };
 
-    insDev("dev-hik-conveyor-01", "1号产线海康枪机 (演示)", "hik_sadp", "Hikvision",
+    insDev("dev-hik-conveyor-01", "Line 1 Hikvision Bullet Camera (Demo)", "hik_sadp", "Hikvision",
            "DS-2CD3T47G2-LS", "DS-2CD3T47G220260101AAWR123456", "C4:2F:90:11:22:01",
            "192.168.1.101", 80, 554, "V5.7.15",
            {{"isapi", true}, {"ptz", false}, {"rtsp", true}});
-    insDev("dev-onvif-entrance-01", "园区大门 ONVIF 球机 (演示)", "onvif", "ONVIF-Demo",
+    insDev("dev-onvif-entrance-01", "Campus Gate ONVIF PTZ Camera (Demo)", "onvif", "ONVIF-Demo",
            "IPC-PTZ-4K", "ONV-PTZ-2026-0002", "00:1A:79:AA:BB:02",
            "192.168.1.102", 80, 554, "V3.2.0",
            {{"onvif", true}, {"ptz", true}, {"rtsp", true}});
@@ -3523,14 +3523,14 @@ void MetadataStore::seedDemoDevicesIfEmpty() {
         }
     };
 
-    insCh("ch-conveyor-1", "dev-hik-conveyor-01", 1, "1", "1号传送带主视角", false,
+    insCh("ch-conveyor-1", "dev-hik-conveyor-01", 1, "1", "Line 1 Conveyor Main View", false,
           nlohmann::json::array({
               {{"profile", "main"}, {"token", "101"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25},
                {"uri", "rtsp://192.168.1.101:554/Streaming/Channels/101"}},
               {{"profile", "sub"}, {"token", "102"}, {"codec", "h264"}, {"width", 640}, {"height", 360}, {"fps", 15},
                {"uri", "rtsp://192.168.1.101:554/Streaming/Channels/102"}},
           }));
-    insCh("ch-entrance-1", "dev-onvif-entrance-01", 1, "Profile_1", "大门出入口云台", true,
+    insCh("ch-entrance-1", "dev-onvif-entrance-01", 1, "Profile_1", "Gate Entrance PTZ", true,
           nlohmann::json::array({
               {{"profile", "main"}, {"token", "Profile_1"}, {"codec", "h264"}, {"width", 1920}, {"height", 1080}, {"fps", 25},
                {"uri", "rtsp://192.168.1.102:554/onvif/live/main"}},
@@ -3893,7 +3893,7 @@ bool MetadataStore::replaceDeviceChannels(const std::string& deviceId, const nlo
             return false;
         }
         if (!bindParams(ins, "replaceDeviceChannels.insert", cid, deviceId, chNo, ext,
-                        ch.value("name", "通道 " + std::to_string(chNo)),
+                        ch.value("name", "Channel " + std::to_string(chNo)),
                         ch.value("status", "online"),
                         ch.value("ptzSupported", false) ? 1 : 0,
                         ch.value("profiles", nlohmann::json::array()).dump(),

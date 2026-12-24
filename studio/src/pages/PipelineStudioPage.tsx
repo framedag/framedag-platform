@@ -52,6 +52,7 @@ import {
   saveCustomOperator,
   updatePipeline,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type {
   ActivationPolicyInfo,
   CustomOperatorInfo,
@@ -119,40 +120,40 @@ const CATEGORY_ORDER = [
 ]
 
 const CATEGORY_LABELS: Record<string, string> = {
-  source: '输入源',
-  'image.color': '图像 · 色彩/曝光',
-  'image.geometry': '图像 · 几何变换',
-  'image.mask': '图像 · 遮罩',
-  'image.filter': '图像 · 滤波',
-  'image.custom': '自定义节点',
-  group: '节点组',
-  value: '参数/数值',
-  preprocess: '预处理（旧版）',
-  ai_infer: 'AI 推理',
-  cv_classic: '经典视觉',
-  postprocess: '后处理',
-  logic: '逻辑/规则',
-  sink: '输出终端',
+  source: 'Source',
+  'image.color': 'Image · Color/Exposure',
+  'image.geometry': 'Image · Geometry',
+  'image.mask': 'Image · Mask',
+  'image.filter': 'Image · Filter',
+  'image.custom': 'Custom Node',
+  group: 'Node Group',
+  value: 'Parameters/Values',
+  preprocess: 'Preprocess (Legacy)',
+  ai_infer: 'AI Inference',
+  cv_classic: 'Classic CV',
+  postprocess: 'Post-process',
+  logic: 'Logic/Rules',
+  sink: 'Sink',
 }
 
 const TYPE_STYLE: Record<string, { color: string; shape: string; label: string }> = {
-  Frame: { color: '#3b82f6', shape: 'rounded-[3px]', label: '图像帧' },
-  Mask: { color: '#a855f7', shape: 'rotate-45 rounded-[2px]', label: '遮罩' },
-  Float: { color: '#94a3b8', shape: 'rounded-full', label: '浮点' },
-  Int: { color: '#64748b', shape: 'rounded-full', label: '整数' },
-  Bool: { color: '#ef4444', shape: 'rounded-full', label: '布尔' },
-  String: { color: '#f59e0b', shape: 'rounded-[3px]', label: '文本' },
-  Enum: { color: '#f59e0b', shape: 'rounded-[3px]', label: '枚举' },
-  Color: { color: '#22c55e', shape: 'rounded-full', label: '颜色' },
-  Transform2D: { color: '#14b8a6', shape: 'rounded-[2px]', label: '变换' },
+  Frame: { color: '#3b82f6', shape: 'rounded-[3px]', label: 'Frame' },
+  Mask: { color: '#a855f7', shape: 'rotate-45 rounded-[2px]', label: 'Mask' },
+  Float: { color: '#94a3b8', shape: 'rounded-full', label: 'Float' },
+  Int: { color: '#64748b', shape: 'rounded-full', label: 'Int' },
+  Bool: { color: '#ef4444', shape: 'rounded-full', label: 'Bool' },
+  String: { color: '#f59e0b', shape: 'rounded-[3px]', label: 'String' },
+  Enum: { color: '#f59e0b', shape: 'rounded-[3px]', label: 'Enum' },
+  Color: { color: '#22c55e', shape: 'rounded-full', label: 'Color' },
+  Transform2D: { color: '#14b8a6', shape: 'rounded-[2px]', label: 'Transform' },
 }
 
 function portStyle(type: string) {
   return TYPE_STYLE[type] ?? { color: '#71717a', shape: 'rounded-[3px]', label: type }
 }
 
-const FALLBACK_IN: OperatorPort[] = [{ name: 'frame', type: 'Frame', label: '图像帧', required: true }]
-const FALLBACK_OUT: OperatorPort[] = [{ name: 'frame', type: 'Frame', label: '图像帧' }]
+const FALLBACK_IN: OperatorPort[] = [{ name: 'frame', type: 'Frame', label: 'Frame', required: true }]
+const FALLBACK_OUT: OperatorPort[] = [{ name: 'frame', type: 'Frame', label: 'Frame' }]
 
 
 function defaultLiteralValue(port: OperatorPort): unknown {
@@ -301,6 +302,7 @@ function InputPortRow({
   port: OperatorPort
   inputs: Record<string, unknown>
 }) {
+  const { t } = useI18n()
   const connections = useNodeConnections({
     id: nodeId,
     handleType: 'target',
@@ -323,7 +325,7 @@ function InputPortRow({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1">
           <span className="truncate text-[10px] text-muted-foreground" title={port.name}>
-            {port.label ?? port.name}
+            {t(port.label ?? port.name)}
           </span>
           {port.required && !connected && !editable ? (
             <span className="text-[9px] text-destructive">*</span>
@@ -349,11 +351,12 @@ function InputPortRow({
 }
 
 function OutputPortRow({ port }: { port: OperatorPort }) {
+  const { t } = useI18n()
   const style = portStyle(port.type)
   return (
     <div className="relative flex min-h-[20px] items-center justify-end gap-1.5 pl-2 pr-2">
       <span className="truncate text-right text-[10px] text-muted-foreground" title={port.name}>
-        {port.label ?? port.name}
+        {t(port.label ?? port.name)}
       </span>
       <span className="shrink-0 text-[9px] font-mono text-muted-foreground/70">{port.type}</span>
       <Handle
@@ -368,6 +371,7 @@ function OutputPortRow({ port }: { port: OperatorPort }) {
 }
 
 function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
+  const { t } = useI18n()
   const accent = CATEGORY_COLORS[data.category] ?? 'border-border'
   const inputs = data.inputPorts?.length ? data.inputPorts : FALLBACK_IN
   const outputs = data.outputPorts?.length ? data.outputPorts : FALLBACK_OUT
@@ -378,8 +382,8 @@ function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
       }`}
     >
       <div className="flex items-center justify-between gap-2 border-b px-2.5 py-1.5">
-        <span className="truncate text-xs font-semibold" title={data.description ?? data.label}>
-          {data.label}
+        <span className="truncate text-xs font-semibold" title={t(data.description ?? data.label)}>
+          {t(data.label)}
         </span>
         <Badge variant={data.runtime === 'python' ? 'outline' : 'secondary'} className="shrink-0 px-1.5 py-0 text-[9px]">
           {data.runtime === 'python' ? 'Py' : data.category === 'group' ? 'G' : 'C++'}
@@ -442,7 +446,7 @@ export function groupToDescriptor(key: string, def: NodeGroupDef): OperatorDescr
     displayName: def.name || key,
     category: 'group',
     runtime: 'group',
-    description: def.description || '用户自定义节点组（复合节点）',
+    description: def.description || 'User-defined node group (composite node)',
     inputPorts: inputPorts.length ? inputPorts : FALLBACK_IN,
     outputPorts: outputPorts.length ? outputPorts : FALLBACK_OUT,
   }
@@ -546,6 +550,7 @@ interface Props {
 }
 
 export function PipelineStudioPage({ onDeployed }: Props) {
+  const { t } = useI18n()
   const [operators, setOperators] = useState<OperatorDescriptor[]>([])
   const [pipelines, setPipelines] = useState<PipelineInfo[]>([])
   const [streams, setStreams] = useState<StreamInfo[]>([])
@@ -627,10 +632,10 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           loadPipelineIntoCanvas(pipes[0], ops)
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '加载算子/流水线失败')
+        toast.error(err instanceof Error ? err.message : t('Failed to load operators / pipelines'))
       }
     })()
-  }, [loadPipelineIntoCanvas])
+  }, [loadPipelineIntoCanvas, t])
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -705,11 +710,11 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       const targetPort = findPort(conn.target, conn.targetHandle, 'input')
       if (!sourcePort || !targetPort) return
       if (!typeCompatible(sourcePort.type, targetPort.type)) {
-        toast.error(`类型不兼容：${sourcePort.type} 不能连接到 ${targetPort.type}`)
+        toast.error(t('Incompatible types: {source} cannot connect to {target}', { source: sourcePort.type, target: targetPort.type }))
         return
       }
       if (sourcePort.variadic && !targetPort.variadic) {
-        toast.error('多路帧输出只能连接到可变 Frame 输入端口')
+        toast.error(t('Variadic frame output can only connect to a variadic Frame input'))
         return
       }
       const targetHandle = conn.targetHandle ?? 'frame'
@@ -719,7 +724,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           (e) => e.target === conn.target && (e.targetHandle ?? 'frame') === targetHandle,
         )
       if (duplicate) {
-        toast.error('目标输入端口已有一条连线')
+        toast.error(t('Target input port already has a connection'))
         return
       }
       setEdges((eds) =>
@@ -733,7 +738,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         ),
       )
     },
-    [edges, findPort, setEdges],
+    [edges, findPort, setEdges, t],
   )
 
   const addOperatorNode = (op: OperatorDescriptor) => {
@@ -791,9 +796,9 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           n.id === selectedNodeId ? { ...n, data: { ...n.data, inputs: parsed } } : n,
         ),
       )
-      toast.success('已应用节点 JSON 配置')
+      toast.success(t('Node JSON configuration applied'))
     } catch {
-      toast.error('JSON 格式无效')
+      toast.error(t('Invalid JSON'))
     }
   }
 
@@ -807,13 +812,13 @@ export function PipelineStudioPage({ onDeployed }: Props) {
 
   const openGroupDialog = () => {
     if (selectedNodeIds.length === 0) {
-      toast.error('请先在画布中选择至少一个节点（可按住 Shift 多选）')
+      toast.error(t('Select at least one node on the canvas (hold Shift for multi-select)'))
       return
     }
     let n = 1
     while (groups[`group_${n}`]) n += 1
     setGroupKey(`group_${n}`)
-    setGroupName(`节点组 ${n}`)
+    setGroupName(t('Node Group {n}', { n }))
     setGroupOpen(true)
   }
 
@@ -836,17 +841,17 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const createNodeGroup = () => {
     const key = groupKey.trim()
     if (!/^[A-Za-z0-9_.-]+$/.test(key)) {
-      toast.error('节点组标识只能包含字母、数字、下划线、点和连字符')
+      toast.error(t('Node group key may only contain letters, digits, underscores, dots and hyphens'))
       return
     }
     if (groups[key]) {
-      toast.error(`节点组标识已存在: ${key}`)
+      toast.error(t('Node group key already exists: {key}', { key }))
       return
     }
     const selectedSet = new Set(selectedNodeIds)
     const selectedNodes = nodes.filter((n) => selectedSet.has(n.id))
     if (selectedNodes.length === 0) {
-      toast.error('没有选中的节点')
+      toast.error(t('No nodes selected'))
       return
     }
     const selectedEdges = edges.filter((e) => selectedSet.has(e.source) || selectedSet.has(e.target))
@@ -973,20 +978,20 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     setSelectedNodeIds([groupNodeId])
     setGroupOpen(false)
     setJsonDraft(JSON.stringify(defaultInputs, null, 2))
-    toast.success(`已创建节点组 ${def.name}（${internalNodes.length} 个内部节点）`)
+    toast.success(t('Created node group {name} ({count} internal nodes)', { name: def.name ?? key, count: internalNodes.length }))
   }
 
   const ungroupSelected = () => {
     if (!selectedNodeId) return
     const groupNode = nodes.find((n) => n.id === selectedNodeId)
     if (!groupNode || !groupNode.data.typeId.startsWith('group.')) {
-      toast.error('请选择一个节点组节点')
+      toast.error(t('Select a node group node'))
       return
     }
     const key = groupNode.data.typeId.slice(6)
     const def = groups[key]
     if (!def) {
-      toast.error(`节点组定义不存在: ${key}`)
+      toast.error(t('Node group definition not found: {key}', { key }))
       return
     }
     const prefix = `${groupNode.id}_`
@@ -1072,7 +1077,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     setEdges([...keptEdges, ...newEdges])
     setSelectedNodeId(newNodes[0]?.id ?? null)
     setSelectedNodeIds([])
-    toast.success(`已展开节点组 ${def.name ?? key}`)
+    toast.success(t('Expanded node group {name}', { name: def.name ?? key }))
   }
 
   const customTemplate = (name: string) =>
@@ -1112,11 +1117,11 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const handleSaveCustomOperator = async () => {
     const id = customId.trim()
     if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(id)) {
-      toast.error('算子名需以字母/下划线开头，只能包含字母、数字、下划线、点和连字符')
+      toast.error(t('Operator name must start with a letter/underscore and contain only letters, digits, underscores, dots and hyphens'))
       return
     }
     if (!customSource.trim()) {
-      toast.error('请填写算子代码')
+      toast.error(t('Please enter operator code'))
       return
     }
     try {
@@ -1130,16 +1135,16 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         const rest = ops.filter((o) => o.id !== saved.id)
         return [saved, ...rest].sort((a, b) => b.updatedAt - a.updatedAt)
       })
-      toast.success(`已保存自定义算子 ${saved.id}`)
+      toast.success(t('Saved custom operator {id}', { id: saved.id }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存自定义算子失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to save custom operator'))
     }
   }
 
   const handleDeleteCustomOperator = async () => {
     if (!customId) return
     if (!customOperators.some((o) => o.id === customId)) {
-      toast.error('当前算子尚未保存')
+      toast.error(t('Save the custom operator first'))
       return
     }
     try {
@@ -1148,21 +1153,21 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       setCustomOperators(rest)
       if (rest.length > 0) selectCustomOperator(rest[0])
       else startNewCustomOperator()
-      toast.success('已删除自定义算子')
+      toast.success(t('Deleted custom operator'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('Delete failed'))
     }
   }
 
   const insertCustomOperatorNode = () => {
     const id = customId.trim()
     if (!customOperators.some((o) => o.id === id)) {
-      toast.error('请先保存自定义算子，再插入节点')
+      toast.error(t('Save the custom operator before inserting a node'))
       return
     }
     const desc = opsMap.get('python.custom_op')
     if (!desc) {
-      toast.error('Worker 尚未提供 python.custom_op 节点')
+      toast.error(t('Worker does not provide the python.custom_op node yet'))
       return
     }
     const { inputPorts, outputPorts } = portsForDescriptor(desc)
@@ -1197,7 +1202,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     setSelectedNodeIds([nodeId])
     setJsonDraft(JSON.stringify(defaultInputs, null, 2))
     setCustomOpen(false)
-    toast.success(`已插入自定义节点 ${id}`)
+    toast.success(t('Inserted custom node {id}', { id }))
   }
 
   const handleSave = async () => {
@@ -1210,9 +1215,9 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         dag: buildDag(),
       })
       setPipelines((ps) => ps.map((p) => (p.id === updated.id ? updated : p)))
-      toast.success(`已保存 v${updated.version}`)
+      toast.success(t('Saved v{version}', { version: updated.version }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('Save failed'))
     } finally {
       setBusy(false)
     }
@@ -1236,9 +1241,9 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           }
         }),
       )
-      toast.success(`单帧调试完成 (${(res.totalDurationUs / 1000).toFixed(2)} ms)`)
+      toast.success(t('Single-frame debug complete ({ms} ms)', { ms: (res.totalDurationUs / 1000).toFixed(2) }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '调试失败')
+      toast.error(err instanceof Error ? err.message : t('Debug failed'))
     } finally {
       setBusy(false)
     }
@@ -1246,7 +1251,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
 
   const openDeployDialog = () => {
     if (!currentPipe) return
-    setDeployName(`${currentPipe.name} 实例`)
+    setDeployName(t('{name} Instance', { name: currentPipe.name }))
     setDeployOpen(true)
   }
 
@@ -1256,16 +1261,16 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     try {
       const dep = await createDeployment({
         pipelineId: currentPipe.id,
-        name: deployName.trim() || `${currentPipe.name} 实例`,
+        name: deployName.trim() || t('{name} Instance', { name: currentPipe.name }),
         streamId: deployStreamId === '__builtin__' ? undefined : deployStreamId,
         policyId: deployPolicyId === '__none__' ? undefined : deployPolicyId,
         autoStart: true,
       })
-      toast.success(`已部署并启动: ${dep.name}`)
+      toast.success(t('Deployed and started: {name}', { name: dep.name }))
       setDeployOpen(false)
       onDeployed(dep.id)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '部署失败')
+      toast.error(err instanceof Error ? err.message : t('Deployment failed'))
     } finally {
       setBusy(false)
     }
@@ -1278,7 +1283,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       const res = String(reader.result ?? '')
       const b64 = res.includes(',') ? res.split(',')[1] : res
       setCustomImageB64(b64)
-      toast.success(`已载入测试帧: ${file.name}`)
+      toast.success(t('Test frame loaded: {name}', { name: file.name }))
     }
     reader.readAsDataURL(file)
   }
@@ -1297,9 +1302,9 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     const filtered = allOperators.filter((op) => {
       if (!q) return true
       return (
-        op.displayName.toLowerCase().includes(q) ||
+        t(op.displayName).toLowerCase().includes(q) ||
         op.typeId.toLowerCase().includes(q) ||
-        op.description.toLowerCase().includes(q)
+        t(op.description).toLowerCase().includes(q)
       )
     })
     const groups = new Map<string, OperatorDescriptor[]>()
@@ -1317,7 +1322,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       if (!CATEGORY_ORDER.includes(cat)) ordered.push([cat, list])
     }
     return ordered
-  }, [allOperators, paletteSearch])
+  }, [allOperators, paletteSearch, t])
 
   const activeDebugPortData = useMemo(() => {
     if (!activeDebugNode || !activeDebugPort) return null
@@ -1328,7 +1333,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <h1 className="text-xl font-semibold tracking-tight">DAG 流程编排</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{t('DAG Pipeline Studio')}</h1>
           <Select
             value={selectedPipeId}
             onValueChange={(id) => {
@@ -1338,7 +1343,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             }}
           >
             <SelectTrigger className="w-[290px]">
-              <SelectValue placeholder="选择流水线" />
+              <SelectValue placeholder={t('Select a pipeline')} />
             </SelectTrigger>
             <SelectContent>
               {pipelines.map((p) => (
@@ -1359,33 +1364,33 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             />
             <span className="inline-flex h-8 items-center rounded-md border bg-background px-3 text-xs font-medium hover:bg-accent">
               <Upload className="h-3.5 w-3.5 mr-1.5" />
-              {customImageB64 ? '已选测试图' : '载入测试图'}
+              {customImageB64 ? t('Test Image Selected') : t('Load Test Image')}
             </span>
           </label>
-          <Button variant="outline" size="sm" onClick={openCustomDialog} title="管理自定义 Python 算子">
-            自定义算子
+          <Button variant="outline" size="sm" onClick={openCustomDialog} title={t('Manage custom Python operators')}>
+            {t('Custom Operators')}
           </Button>
           <Button
             variant="outline"
             size="sm"
             onClick={openGroupDialog}
             disabled={selectedNodeIds.length === 0}
-            title="将选中的节点封装为可复用节点组"
+            title={t('Wrap selected nodes into a reusable node group')}
           >
             <Plus className="h-3.5 w-3.5 mr-1.5" />
-            创建节点组
+            {t('Create Node Group')}
           </Button>
           <Button variant="outline" size="sm" onClick={() => void handleDebugFrame()} disabled={busy}>
             <Bug className="h-3.5 w-3.5 mr-1.5" />
-            单帧步进调试
+            {t('Step Debug Single Frame')}
           </Button>
           <Button variant="outline" size="sm" onClick={() => void handleSave()} disabled={busy}>
             <Save className="h-3.5 w-3.5 mr-1.5" />
-            保存
+            {t('Save')}
           </Button>
           <Button size="sm" onClick={openDeployDialog} disabled={busy}>
             <Play className="h-3.5 w-3.5 mr-1.5" />
-            部署并运行
+            {t('Deploy and Run')}
           </Button>
         </div>
       </div>
@@ -1394,11 +1399,11 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         {/* Operator Palette */}
         <Card className="lg:col-span-3">
           <CardHeader className="py-3 px-3">
-            <CardTitle className="text-sm">节点库 ({operators.length})</CardTitle>
+            <CardTitle className="text-sm">{t('Node Library')} ({operators.length})</CardTitle>
             <Input
               value={paletteSearch}
               onChange={(e) => setPaletteSearch(e.target.value)}
-              placeholder="搜索节点..."
+              placeholder={t('Search nodes...')}
               className="mt-2 h-8 text-xs"
             />
           </CardHeader>
@@ -1408,7 +1413,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 {groupedOperators.map(([category, ops]) => (
                   <div key={category}>
                     <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                      {CATEGORY_LABELS[category] ?? category}
+                      {t(CATEGORY_LABELS[category] ?? category)}
                     </div>
                     <div className="space-y-1.5">
                       {ops.map((op) => (
@@ -1419,8 +1424,8 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                           className="w-full overflow-hidden rounded-md border bg-card p-2 text-left hover:bg-accent transition-colors"
                         >
                           <div className="flex min-w-0 items-center justify-between gap-1">
-                            <span className="min-w-0 flex-1 text-xs font-medium truncate" title={op.displayName}>
-                              {op.displayName}
+                            <span className="min-w-0 flex-1 text-xs font-medium truncate" title={t(op.displayName)}>
+                              {t(op.displayName)}
                             </span>
                             <Plus className="h-3 w-3 shrink-0 text-muted-foreground" />
                           </div>
@@ -1466,12 +1471,12 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         {/* Schema Inspector */}
         <Card className="lg:col-span-3">
           <CardHeader className="py-3 px-4 flex flex-row items-center justify-between space-y-0">
-            <CardTitle className="text-sm">节点属性</CardTitle>
+            <CardTitle className="text-sm">{t('Node Properties')}</CardTitle>
             {selectedNode && (
               <div className="flex items-center gap-1">
                 {selectedNode.data.typeId.startsWith('group.') && (
                   <Button variant="outline" size="sm" className="h-7 px-2 text-[11px]" onClick={ungroupSelected}>
-                    展开节点组
+                    {t('Expand Node Group')}
                   </Button>
                 )}
                 <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={deleteSelectedNode}>
@@ -1483,17 +1488,17 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           <CardContent className="px-4 pb-4">
             <ScrollArea className="h-[500px] pr-2">
               {!selectedNode ? (
-                <p className="text-xs text-muted-foreground py-6">点击画布中的算子节点以编辑参数</p>
+                <p className="text-xs text-muted-foreground py-6">{t('Click an operator node on the canvas to edit parameters')}</p>
               ) : (
                 <div className="space-y-4">
                   <div className="rounded-md bg-muted/60 p-2.5">
-                    <div className="text-xs font-semibold">{selectedNode.data.label}</div>
+                    <div className="text-xs font-semibold">{t(selectedNode.data.label)}</div>
                     <div className="text-[11px] font-mono text-muted-foreground mt-0.5">
                       {selectedNode.id} · {selectedNode.data.typeId}
                     </div>
                     {selectedNode.data.description && (
                       <div className="mt-1 text-[10px] text-muted-foreground">
-                        {selectedNode.data.description}
+                        {t(selectedNode.data.description)}
                       </div>
                     )}
                   </div>
@@ -1507,13 +1512,13 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                         <div key={p.name} className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <Label className="text-xs">
-                              {p.label ?? p.name}
+                              {t(p.label ?? p.name)}
                               <span className="ml-1 font-mono text-[10px] text-muted-foreground">
                                 {p.type}
                               </span>
                             </Label>
                             {connected && (
-                              <span className="text-[10px] text-sky-600 dark:text-sky-400">由连线驱动</span>
+                              <span className="text-[10px] text-sky-600 dark:text-sky-400">{t('Driven by connection')}</span>
                             )}
                           </div>
                           <LiteralControl
@@ -1529,10 +1534,10 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                   <div className="space-y-1.5 pt-2 border-t">
                     <div className="flex items-center justify-between">
                       <Label className="text-xs text-muted-foreground">
-                        原始输入 JSON
+                        {t('Raw Input JSON')}
                       </Label>
                       <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={applyJsonDraft}>
-                        应用 JSON
+                        {t('Apply JSON')}
                       </Button>
                     </div>
                     <Textarea
@@ -1554,7 +1559,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           <CardHeader className="py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle className="text-sm">
-                单帧步进调试结果 · 总耗时{' '}
+                {t('Single-Frame Step Debug Result · Total')}{' '}
                 <span className="font-mono tabular-nums">
                   {(debugRes.totalDurationUs / 1000).toFixed(2)} ms
                 </span>{' '}
@@ -1604,7 +1609,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                       className="max-h-[280px] w-auto object-contain"
                     />
                   ) : (
-                    <span className="text-xs text-zinc-400 py-12">标量/无预览图像</span>
+                    <span className="text-xs text-zinc-400 py-12">{t('Scalar / no preview image')}</span>
                   )}
                 </div>
                 <ScrollArea className="h-[280px] rounded-lg border bg-muted/40 p-3">
@@ -1622,23 +1627,23 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       <Dialog open={customOpen} onOpenChange={setCustomOpen}>
         <DialogContent className="max-w-4xl">
           <DialogHeader>
-            <DialogTitle>自定义 Python 算法节点</DialogTitle>
+            <DialogTitle>{t('Custom Python Operator')}</DialogTitle>
             <DialogDescription>
-              定义算子代码并保存到控制面；调试或部署包含 python.custom_op 的图时，控制面会自动把对应代码下发给 Worker。
+              {t('Define operator code and save it to the control plane. When debugging or deploying a graph containing python.custom_op, the control plane automatically sends the code to the Worker.')}
             </DialogDescription>
           </DialogHeader>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-[220px_1fr]">
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label className="text-xs">已保存算子</Label>
+                <Label className="text-xs">{t('Saved Operators')}</Label>
                 <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={startNewCustomOperator}>
-                  新建
+                  {t('New')}
                 </Button>
               </div>
               <ScrollArea className="h-[330px] rounded-md border p-2">
                 <div className="space-y-1.5">
                   {customOperators.length === 0 ? (
-                    <p className="text-[11px] text-muted-foreground">尚无自定义算子</p>
+                    <p className="text-[11px] text-muted-foreground">{t('No custom operators yet')}</p>
                   ) : (
                     customOperators.map((op) => (
                       <button
@@ -1660,7 +1665,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             <div className="space-y-3">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label className="text-xs">算子标识（@operator 名称）</Label>
+                  <Label className="text-xs">{t('Operator ID (@operator name)')}</Label>
                   <Input
                     value={customId}
                     onChange={(e) => setCustomId(e.target.value)}
@@ -1669,7 +1674,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">显示名称</Label>
+                  <Label className="text-xs">{t('Display Name')}</Label>
                   <Input
                     value={customName}
                     onChange={(e) => setCustomName(e.target.value)}
@@ -1678,7 +1683,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 </div>
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">描述</Label>
+                <Label className="text-xs">{t('Description')}</Label>
                 <Input
                   value={customDescription}
                   onChange={(e) => setCustomDescription(e.target.value)}
@@ -1686,7 +1691,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">Python 源码</Label>
+                <Label className="text-xs">{t('Python Source')}</Label>
                 <Textarea
                   value={customSource}
                   onChange={(e) => setCustomSource(e.target.value)}
@@ -1698,19 +1703,19 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           </div>
           <DialogFooter className="flex-wrap gap-2">
             <Button variant="outline" onClick={() => setCustomOpen(false)}>
-              关闭
+              {t('Close')}
             </Button>
             <Button
               variant="destructive"
               onClick={() => void handleDeleteCustomOperator()}
               disabled={!customOperators.some((o) => o.id === customId)}
             >
-              删除
+              {t('Delete')}
             </Button>
             <Button variant="outline" onClick={() => void handleSaveCustomOperator()}>
-              保存算子
+              {t('Save Operator')}
             </Button>
-            <Button onClick={insertCustomOperatorNode}>插入到画布</Button>
+            <Button onClick={insertCustomOperatorNode}>{t('Insert into Canvas')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1719,34 +1724,34 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       <Dialog open={groupOpen} onOpenChange={setGroupOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>创建节点组</DialogTitle>
+            <DialogTitle>{t('Create Node Group')}</DialogTitle>
             <DialogDescription>
-              将当前选中的 {selectedNodeIds.length} 个节点封装为可复用复合节点；跨边界的输入/输出会自动暴露为节点组端口。
+              {t('Wrap the {count} selected nodes into a reusable composite node; boundary inputs/outputs are exposed as node group ports.', { count: selectedNodeIds.length })}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
             <div className="space-y-1.5">
-              <Label className="text-xs">节点组标识（用于节点类型 group.&lt;key&gt;）</Label>
+              <Label className="text-xs">{t('Node Group Key (used in node type group.<key>)')}</Label>
               <Input
                 value={groupKey}
                 onChange={(e) => setGroupKey(e.target.value)}
-                placeholder="例如：crop_gray"
+                placeholder={t('e.g. crop_gray')}
               />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">显示名称</Label>
+              <Label className="text-xs">{t('Display Name')}</Label>
               <Input
                 value={groupName}
                 onChange={(e) => setGroupName(e.target.value)}
-                placeholder="例如：裁剪灰度预处理"
+                placeholder={t('e.g. Crop Grayscale Preprocess')}
               />
             </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setGroupOpen(false)}>
-              取消
+              {t('Cancel')}
             </Button>
-            <Button onClick={createNodeGroup}>创建</Button>
+            <Button onClick={createNodeGroup}>{t('Create')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1755,28 +1760,28 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       <Dialog open={deployOpen} onOpenChange={setDeployOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>部署流水线实例</DialogTitle>
+            <DialogTitle>{t('Deploy Pipeline Instance')}</DialogTitle>
             <DialogDescription>
-              为 <code className="font-mono text-xs">{currentPipe?.id}</code> 绑定视频流源与生效策略后启动推理
+              {t('Bind a video stream source and activation policy for')} <code className="font-mono text-xs">{currentPipe?.id}</code> {t('then start inference')}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
             <div className="space-y-1.5">
-              <Label className="text-xs">部署实例名称</Label>
+              <Label className="text-xs">{t('Deployment Instance Name')}</Label>
               <Input
                 value={deployName}
                 onChange={(e) => setDeployName(e.target.value)}
-                placeholder="例如：1号传送带质检"
+                placeholder={t('e.g. Conveyor 1 QC')}
               />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">绑定视频流 (StreamHub)</Label>
+              <Label className="text-xs">{t('Bind Video Stream (StreamHub)')}</Label>
               <Select value={deployStreamId} onValueChange={setDeployStreamId}>
                 <SelectTrigger>
-                  <SelectValue placeholder="选择视频流" />
+                  <SelectValue placeholder={t('Select a video stream')} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="__builtin__">使用流水线内置源节点</SelectItem>
+                  <SelectItem value="__builtin__">{t('Use pipeline built-in source node')}</SelectItem>
                   {streams.map((s) => (
                     <SelectItem key={s.id} value={s.id}>
                       {s.name} ({s.protocol})
@@ -1786,13 +1791,13 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">绑定生效策略 (Activation Policy)</Label>
+              <Label className="text-xs">{t('Bind Activation Policy')}</Label>
               <Select value={deployPolicyId} onValueChange={setDeployPolicyId}>
                 <SelectTrigger>
-                  <SelectValue placeholder="选择生效策略" />
+                  <SelectValue placeholder={t('Select an activation policy')} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="__none__">无策略（持续运行）</SelectItem>
+                  <SelectItem value="__none__">{t('No policy (always on)')}</SelectItem>
                   {policies.map((p) => (
                     <SelectItem key={p.id} value={p.id}>
                       {p.name} ({p.action_mode})
@@ -1804,11 +1809,11 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeployOpen(false)}>
-              取消
+              {t('Cancel')}
             </Button>
             <Button onClick={() => void handleDeploy()} disabled={busy}>
               <Play className="h-3.5 w-3.5 mr-1.5" />
-              {busy ? '部署中...' : '确认部署并运行'}
+              {busy ? t('Deploying...') : t('Confirm Deploy and Run')}
             </Button>
           </DialogFooter>
         </DialogContent>

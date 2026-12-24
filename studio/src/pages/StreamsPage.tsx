@@ -59,6 +59,7 @@ import {
   stopStream,
   updateStream,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type {
   ActivationPolicyInfo,
   DeviceInfo,
@@ -95,80 +96,80 @@ const PROTOCOL_META: Record<
   rtsp: {
     label: 'RTSP',
     placeholder: 'rtsp://192.168.1.100:554/stream1',
-    hint: '标准安防摄像机 / NVR 拉流（FFmpeg libavformat + 超时重连）',
+    hint: 'Standard security camera / NVR pull (FFmpeg libavformat + reconnect on timeout)',
     ingestMode: 'pull',
   },
   whep: {
     label: 'WebRTC WHEP',
     placeholder: 'https://media.example.com/whep/cam01',
-    hint: '原生 C++20 WHEP 客户端（libnice + OpenSSL DTLS + libsrtp2）',
+    hint: 'Native C++20 WHEP client (libnice + OpenSSL DTLS + libsrtp2)',
     ingestMode: 'webrtc',
   },
   rtmp: {
     label: 'RTMP',
     placeholder: 'rtmp://127.0.0.1:1935/live/cam01',
-    hint: '直播服务器或推流网关 RTMP 拉流',
+    hint: 'RTMP pull from live servers or streaming gateways',
     ingestMode: 'pull',
   },
   http_flv: {
     label: 'HTTP-FLV',
     placeholder: 'http://127.0.0.1:8080/live/cam01.flv',
-    hint: '低延迟 HTTP-FLV 实时拉流',
+    hint: 'Low-latency HTTP-FLV live pull',
     ingestMode: 'pull',
   },
   hls: {
     label: 'HLS',
     placeholder: 'https://example.com/live/cam01/index.m3u8',
-    hint: 'HLS (m3u8) 切片流接入',
+    hint: 'HLS (m3u8) segmented stream ingest',
     ingestMode: 'pull',
   },
   srt: {
     label: 'SRT',
     placeholder: 'srt://127.0.0.1:9000?mode=caller',
-    hint: 'SRT 弱网可靠传输流',
+    hint: 'SRT reliable transport for lossy networks',
     ingestMode: 'pull',
   },
   mjpeg: {
     label: 'HTTP MJPEG',
     placeholder: 'http://192.168.1.101/video.mjpg',
-    hint: 'IP 摄像机或嵌入式设备 MJPEG 流',
+    hint: 'MJPEG stream from IP cameras or embedded devices',
     ingestMode: 'pull',
   },
   v4l2: {
     label: 'USB / V4L2',
     placeholder: '/dev/video0',
-    hint: '本地 Linux USB 摄像头或采集卡设备',
+    hint: 'Local Linux USB camera or capture card device',
     ingestMode: 'pull',
   },
   file: {
-    label: '本地视频文件',
+    label: 'Local Video File',
     placeholder: '/data/videos/sample.mp4',
-    hint: '离线回归测试视频文件，可开启循环播放',
+    hint: 'Offline regression test video file with optional looping',
     ingestMode: 'pull',
   },
   test_pattern: {
-    label: '合成测试流',
+    label: 'Synthetic Test Stream',
     placeholder: 'test_pattern://conveyor',
-    hint: '内置零依赖合成传送带测试画面，适合联调与演示',
+    hint: 'Built-in zero-dependency synthetic conveyor test pattern for integration and demos',
     ingestMode: 'pull',
   },
 }
 
-function statusBadge(status: string) {
+function statusBadge(status: string, translate: (key: string) => string) {
   switch (status) {
     case 'online':
-      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">在线</Badge>
+      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{translate('Online')}</Badge>
     case 'idle':
-      return <Badge variant="secondary">待机</Badge>
+      return <Badge variant="secondary">{translate('Standby')}</Badge>
     case 'reconnecting':
     case 'connecting':
-      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">重连中</Badge>
+      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Reconnecting')}</Badge>
     case 'error':
     case 'offline':
-      return <Badge variant="destructive">异常</Badge>
+      return <Badge variant="destructive">{translate('Error')}</Badge>
     case 'stopped':
     default:
-      return <Badge variant="outline">已停止</Badge>
+      return <Badge variant="outline">{translate('Stopped')}</Badge>
   }
 }
 
@@ -212,6 +213,7 @@ const EMPTY_FORM: FormState = {
 }
 
 export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
+  const { t } = useI18n()
   const [streams, setStreams] = useState<StreamInfo[]>([])
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [pipelines, setPipelines] = useState<PipelineInfo[]>([])
@@ -266,11 +268,11 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
       if (polList.length > 0 && !mountPolicyId) setMountPolicyId(polList[0].id)
       setDetailStream((prev) => (prev ? (sList.find((x) => x.id === prev.id) ?? prev) : null))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载视频流列表失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load streams'))
     } finally {
       setLoading(false)
     }
-  }, [mountPipeId, mountPolicyId])
+  }, [mountPipeId, mountPolicyId, t])
 
   useEffect(() => {
     void load()
@@ -346,12 +348,12 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
       (s) => s.status === 'reconnecting' || s.status === 'connecting' || s.status === 'error' || s.status === 'offline',
     ).length
     return [
-      { label: '视频流总数', value: total, icon: Camera, hint: '已注册多协议流资产' },
-      { label: '在线拉流', value: online, icon: Radio, hint: '正在实时解包与分发' },
-      { label: '按需待机', value: idle, icon: Activity, hint: '空闲自动释放解码资源' },
-      { label: '重连 / 异常', value: fault, icon: WifiOff, hint: '需检查网络或鉴权凭据' },
+      { label: t('Total Streams'), value: total, icon: Camera, hint: t('Registered multi-protocol stream assets') },
+      { label: t('Online Pulls'), value: online, icon: Radio, hint: t('Live demuxing and fan-out in progress') },
+      { label: t('On-Demand Standby'), value: idle, icon: Activity, hint: t('Decoding resources released when idle') },
+      { label: t('Reconnecting / Error'), value: fault, icon: WifiOff, hint: t('Check network or authentication credentials') },
     ]
-  }, [streams])
+  }, [streams, t])
 
   const openCreate = () => {
     setEditingStream(null)
@@ -386,7 +388,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
   const handleSave = async () => {
     if (!form.name.trim() || !form.uri.trim()) {
-      toast.error('请填写名称和流地址')
+      toast.error(t('Please enter a name and stream URL'))
       return
     }
     setSaving(true)
@@ -432,15 +434,15 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
       if (editingStream) {
         await updateStream(editingStream.id, payload)
-        toast.success(`已更新视频流 ${form.name}`)
+        toast.success(t('Updated stream {name}', { name: form.name }))
       } else {
         await createStream(payload)
-        toast.success(`已创建视频流 ${form.name}`)
+        toast.success(t('Created stream {name}', { name: form.name }))
       }
       setEditOpen(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存视频流失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to save stream'))
     } finally {
       setSaving(false)
     }
@@ -452,17 +454,17 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
       const res = await probeStream(s.id)
       setProbeResult(res)
       setDetailStream(res.stream)
-      setMountName(`${res.stream.name} 检测`)
+      setMountName(t('{name} Inspection', { name: res.stream.name }))
       if (res.ok) {
         toast.success(
-          `探测成功: ${res.info.width}×${res.info.height} @ ${res.info.fps.toFixed(1)} FPS (${res.info.codec})`,
+          t('Probe succeeded: {width}×{height} @ {fps} FPS ({codec})', { width: res.info.width, height: res.info.height, fps: res.info.fps.toFixed(1), codec: res.info.codec }),
         )
       } else {
-        toast.error('探测失败')
+        toast.error(t('Probe failed'))
       }
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '探测失败')
+      toast.error(err instanceof Error ? err.message : t('Probe failed'))
     } finally {
       setProbingId(null)
     }
@@ -472,26 +474,26 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
     try {
       if (s.status === 'online' || s.status === 'connecting' || s.status === 'reconnecting') {
         await stopStream(s.id)
-        toast.success(`已停止 ${s.name}`)
+        toast.success(t('Stopped {name}', { name: s.name }))
       } else {
         await startStream(s.id)
-        toast.success(`已启动 ${s.name}`)
+        toast.success(t('Started {name}', { name: s.name }))
       }
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '启停视频流失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to start/stop stream'))
     }
   }
 
   const handleDelete = async (s: StreamInfo) => {
-    if (!window.confirm(`确定删除视频流「${s.name}」吗？`)) return
+    if (!window.confirm(t('Delete stream "{name}"?', { name: s.name }))) return
     try {
       await deleteStream(s.id)
-      toast.success(`已删除 ${s.name}`)
+      toast.success(t('Deleted {name}', { name: s.name }))
       if (detailStream?.id === s.id) setDetailStream(null)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('Delete failed'))
     }
   }
 
@@ -499,7 +501,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
     setProbeResult(null)
     setPreviewFrame(null)
     setDetailStream(s)
-    setMountName(`${s.name} 检测`)
+    setMountName(t('{name} Inspection', { name: s.name }))
   }
 
   const handleQuickMount = async () => {
@@ -508,16 +510,16 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
     try {
       const dep = await createDeployment({
         pipelineId: mountPipeId,
-        name: mountName.trim() || `${detailStream.name} 检测`,
+        name: mountName.trim() || t('{name} Inspection', { name: detailStream.name }),
         streamId: detailStream.id,
         policyId: mountPolicyId || undefined,
         autoStart: true,
       })
-      toast.success(`已挂载并启动: ${dep.name}`)
+      toast.success(t('Mounted and started: {name}', { name: dep.name }))
       setDetailStream(null)
       onOpenMonitor?.(dep.id)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '挂载流水线失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to mount pipeline'))
     } finally {
       setMounting(false)
     }
@@ -529,19 +531,19 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">视频流管理</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('Stream Management')}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            多协议统一接入（RTSP / 原生 C++20 WHEP / RTMP / HTTP-FLV / HLS / SRT / MJPEG）与 1-to-N 零拷贝分发
+            {t('Unified multi-protocol ingest (RTSP / native C++20 WHEP / RTMP / HTTP-FLV / HLS / SRT / MJPEG) with 1-to-N zero-copy fan-out')}
           </p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            刷新
+            {t('Refresh')}
           </Button>
           <Button size="sm" onClick={openCreate}>
             <Plus className="h-3.5 w-3.5 mr-1.5" />
-            新增视频流
+            {t('Add Stream')}
           </Button>
         </div>
       </div>
@@ -570,7 +572,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
         <div className="flex flex-wrap gap-1.5">
           {PROTOCOLS.map((p) => {
             const active = protoFilter === p
-            const label = p === 'all' ? '全部协议' : (PROTOCOL_META[p]?.label ?? p.toUpperCase())
+            const label = p === 'all' ? t('All Protocols') : t(PROTOCOL_META[p]?.label ?? p.toUpperCase())
             return (
               <Button
                 key={p}
@@ -587,10 +589,10 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
         <div className="flex flex-wrap items-center gap-2">
           <Select value={deviceFilter} onValueChange={setDeviceFilter}>
             <SelectTrigger className="h-8 w-44 text-xs">
-              <SelectValue placeholder="全部设备" />
+              <SelectValue placeholder={t('All Devices')} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">全部设备</SelectItem>
+              <SelectItem value="all">{t('All Devices')}</SelectItem>
               {devices.map((d) => (
                 <SelectItem key={d.id} value={d.id}>
                   {d.name}
@@ -603,7 +605,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索名称、ID、设备或标签"
+              placeholder={t('Search name, ID, device or tag')}
               className="h-8 pl-8 text-xs"
             />
           </div>
@@ -616,22 +618,22 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>视频流名称</TableHead>
-                <TableHead>所属设备 / 通道</TableHead>
-                <TableHead>协议</TableHead>
-                <TableHead>流地址（已脱敏）</TableHead>
-                <TableHead>生命周期</TableHead>
-                <TableHead>状态</TableHead>
-                <TableHead>媒体参数</TableHead>
-                <TableHead>绑定任务</TableHead>
-                <TableHead className="text-right">操作</TableHead>
+                <TableHead>{t('Stream Name')}</TableHead>
+                <TableHead>{t('Device / Channel')}</TableHead>
+                <TableHead>{t('Protocol')}</TableHead>
+                <TableHead>{t('Stream URL (masked)')}</TableHead>
+                <TableHead>{t('Lifecycle')}</TableHead>
+                <TableHead>{t('Status')}</TableHead>
+                <TableHead>{t('Media Parameters')}</TableHead>
+                <TableHead>{t('Bound Tasks')}</TableHead>
+                <TableHead className="text-right">{t('Actions')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {filtered.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={9} className="text-center text-muted-foreground py-10">
-                    暂无匹配的视频流，点击「新增视频流」接入摄像机或合成测试源。
+                    {t('No matching streams. Click Add Stream to connect a camera or synthetic test source.')}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -674,7 +676,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                           </div>
                         ) : (
                           <Badge variant="outline" className="text-[10px] text-muted-foreground">
-                            独立流
+                            {t('Standalone Stream')}
                           </Badge>
                         )}
                       </TableCell>
@@ -686,7 +688,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                       <TableCell className="max-w-[260px]">
                         <div className="flex items-center gap-1.5">
                           {s.hasAuth && (
-                            <span title="已加密存储鉴权凭据">
+                            <span title={t('Authentication credentials stored encrypted')}>
                               <Lock className="h-3 w-3 shrink-0 text-amber-500" />
                             </span>
                           )}
@@ -701,12 +703,12 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                         )}
                       </TableCell>
                       <TableCell className="text-xs tabular-nums">
-                        <div>{s.lifecycleMode === 'always_on' ? '常驻保活' : '按需拉流'}</div>
+                        <div>{s.lifecycleMode === 'always_on' ? t('Always On') : t('On Demand')}</div>
                         <div className="text-[11px] text-muted-foreground">
-                          预录 {s.preRollSec}s
+                          {t('Pre-roll')} {s.preRollSec}s
                         </div>
                       </TableCell>
-                      <TableCell>{statusBadge(s.status)}</TableCell>
+                      <TableCell>{statusBadge(s.status, t)}</TableCell>
                       <TableCell className="text-xs font-mono tabular-nums text-muted-foreground">
                         {w > 0 && h > 0 ? `${w}×${h}` : '—'}
                         {fps > 0 ? ` @ ${fps.toFixed(1)}` : ''}
@@ -714,7 +716,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                       </TableCell>
                       <TableCell className="text-xs tabular-nums">
                         <Badge variant={s.boundDeployments > 0 ? 'secondary' : 'outline'}>
-                          {s.boundDeployments} 个任务
+                          {t('{count} tasks', { count: s.boundDeployments })}
                         </Badge>
                       </TableCell>
                       <TableCell className="text-right">
@@ -727,7 +729,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                             onClick={() => void handleProbe(s)}
                           >
                             <Activity className="h-3 w-3 mr-1" />
-                            {probingId === s.id ? '探测中' : '探测'}
+                            {probingId === s.id ? t('Probing') : t('Probe')}
                           </Button>
                           <Button
                             variant="secondary"
@@ -736,13 +738,13 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                             onClick={() => handleOpenPreview(s)}
                           >
                             <Eye className="h-3 w-3 mr-1" />
-                            预览
+                            {t('Preview')}
                           </Button>
                           <Button
                             variant="outline"
                             size="icon"
                             className="h-7 w-7"
-                            title={isActive ? '停止拉流' : '启动拉流'}
+                            title={isActive ? t('Stop Pull') : t('Start Pull')}
                             onClick={() => void handleToggle(s)}
                           >
                             {isActive ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
@@ -751,7 +753,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7"
-                            title="编辑"
+                            title={t('Edit')}
                             onClick={() => openEdit(s)}
                           >
                             <Pencil className="h-3 w-3" />
@@ -760,7 +762,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-destructive"
-                            title="删除"
+                            title={t('Delete')}
                             onClick={() => void handleDelete(s)}
                           >
                             <Trash2 className="h-3 w-3" />
@@ -780,24 +782,24 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
       <Dialog open={editOpen} onOpenChange={setEditOpen}>
         <DialogContent className="max-w-xl max-h-[88vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>{editingStream ? '编辑视频流' : '新增视频流'}</DialogTitle>
+            <DialogTitle>{editingStream ? t('Edit Stream') : t('Add Stream')}</DialogTitle>
             <DialogDescription>
-              所有密码与 Token 在列表与日志中均会自动脱敏为 <code className="font-mono">***</code>
+              {t('All passwords and tokens are automatically masked as')} <code className="font-mono">***</code> {t('in lists and logs.')}
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-1">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">名称 *</Label>
+                <Label className="text-xs">{t('Name *')}</Label>
                 <Input
                   value={form.name}
                   onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                  placeholder="例如：1号产线传送带相机"
+                  placeholder={t('e.g. Line 1 Conveyor Camera')}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">接入协议</Label>
+                <Label className="text-xs">{t('Ingest Protocol')}</Label>
                 <Select
                   value={form.protocol}
                   onValueChange={(v) =>
@@ -819,7 +821,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                   <SelectContent>
                     {Object.entries(PROTOCOL_META).map(([k, m]) => (
                       <SelectItem key={k} value={k}>
-                        {m.label} ({k})
+                        {t(m.label)} ({k})
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -828,34 +830,34 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             </div>
 
             <div className="space-y-1.5">
-              <Label className="text-xs">流地址 (URI) *</Label>
+              <Label className="text-xs">{t('Stream URL (URI) *')}</Label>
               <Input
                 value={form.uri}
                 onChange={(e) => setForm((f) => ({ ...f, uri: e.target.value }))}
                 placeholder={currentMeta.placeholder}
                 className="font-mono text-xs"
               />
-              <p className="text-[11px] text-muted-foreground">{currentMeta.hint}</p>
+              <p className="text-[11px] text-muted-foreground">{t(currentMeta.hint)}</p>
             </div>
 
             {/* Dynamic Auth Fields */}
             {(form.protocol === 'rtsp' || form.protocol === 'http_flv' || form.protocol === 'mjpeg') && (
               <div className="grid grid-cols-2 gap-3 rounded-md border p-3 bg-muted/30">
                 <div className="space-y-1.5">
-                  <Label className="text-xs">用户名（可选）</Label>
+                  <Label className="text-xs">{t('Username (optional)')}</Label>
                   <Input
                     value={form.authUsername}
                     onChange={(e) => setForm((f) => ({ ...f, authUsername: e.target.value }))}
-                    placeholder={editingStream?.hasAuth ? '留空保持不变' : 'admin'}
+                    placeholder={editingStream?.hasAuth ? t('Leave blank to keep unchanged') : 'admin'}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">密码（可选）</Label>
+                  <Label className="text-xs">{t('Password (optional)')}</Label>
                   <Input
                     type="password"
                     value={form.authPassword}
                     onChange={(e) => setForm((f) => ({ ...f, authPassword: e.target.value }))}
-                    placeholder={editingStream?.hasAuth ? '留空保持不变' : '••••••'}
+                    placeholder={editingStream?.hasAuth ? t('Leave blank to keep unchanged') : '••••••'}
                   />
                 </div>
               </div>
@@ -863,12 +865,12 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
             {form.protocol === 'whep' && (
               <div className="space-y-1.5 rounded-md border p-3 bg-muted/30">
-                <Label className="text-xs">Bearer Token（可选）</Label>
+                <Label className="text-xs">{t('Bearer Token (optional)')}</Label>
                 <Input
                   type="password"
                   value={form.authBearerToken}
                   onChange={(e) => setForm((f) => ({ ...f, authBearerToken: e.target.value }))}
-                  placeholder={editingStream?.hasAuth ? '留空保持不变' : 'eyJ...'}
+                  placeholder={editingStream?.hasAuth ? t('Leave blank to keep unchanged') : 'eyJ...'}
                   className="font-mono text-xs"
                 />
               </div>
@@ -878,7 +880,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             {form.protocol === 'rtsp' && (
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label className="text-xs">RTSP 传输层</Label>
+                  <Label className="text-xs">{t('RTSP Transport')}</Label>
                   <Select
                     value={form.rtspTransport}
                     onValueChange={(v) =>
@@ -889,8 +891,8 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="tcp">TCP（推荐，抗丢包）</SelectItem>
-                      <SelectItem value="udp">UDP（超低延迟）</SelectItem>
+                      <SelectItem value="tcp">{t('TCP (recommended, loss resilient)')}</SelectItem>
+                      <SelectItem value="udp">{t('UDP (ultra low latency)')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -900,7 +902,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             {form.protocol === 'test_pattern' && (
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <Label className="text-xs">宽度 (px)</Label>
+                  <Label className="text-xs">{t('Width (px)')}</Label>
                   <Input
                     type="number"
                     value={form.patternWidth}
@@ -908,7 +910,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">高度 (px)</Label>
+                  <Label className="text-xs">{t('Height (px)')}</Label>
                   <Input
                     type="number"
                     value={form.patternHeight}
@@ -916,7 +918,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">帧率 (FPS)</Label>
+                  <Label className="text-xs">{t('Frame Rate (FPS)')}</Label>
                   <Input
                     type="number"
                     value={form.patternFps}
@@ -929,8 +931,8 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             {form.protocol === 'file' && (
               <div className="flex items-center justify-between rounded-md border p-3">
                 <div>
-                  <Label className="text-xs">循环播放</Label>
-                  <p className="text-[11px] text-muted-foreground">文件到达末尾后自动从头继续</p>
+                  <Label className="text-xs">{t('Loop Playback')}</Label>
+                  <p className="text-[11px] text-muted-foreground">{t('Restart from the beginning after reaching the end')}</p>
                 </div>
                 <Switch
                   checked={form.fileLoop}
@@ -942,7 +944,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             {/* Lifecycle */}
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">生命周期策略</Label>
+                <Label className="text-xs">{t('Lifecycle Policy')}</Label>
                 <Select
                   value={form.lifecycleMode}
                   onValueChange={(v) =>
@@ -956,13 +958,13 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="on_demand">按需拉流</SelectItem>
-                    <SelectItem value="always_on">常驻保活</SelectItem>
+                    <SelectItem value="on_demand">{t('On Demand')}</SelectItem>
+                    <SelectItem value="always_on">{t('Always On')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">空闲释放 (秒)</Label>
+                <Label className="text-xs">{t('Idle Timeout (s)')}</Label>
                 <Input
                   type="number"
                   min={5}
@@ -971,7 +973,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">预录缓冲 (秒)</Label>
+                <Label className="text-xs">{t('Pre-roll Buffer (s)')}</Label>
                 <Input
                   type="number"
                   min={0}
@@ -984,19 +986,19 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">分组标签（逗号分隔）</Label>
+                <Label className="text-xs">{t('Group Tags (comma-separated)')}</Label>
                 <Input
                   value={form.tags}
                   onChange={(e) => setForm((f) => ({ ...f, tags: e.target.value }))}
-                  placeholder="产线A, 入口, 质检"
+                  placeholder={t('line-a, entrance, qc')}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">描述</Label>
+                <Label className="text-xs">{t('Description')}</Label>
                 <Input
                   value={form.description}
                   onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
-                  placeholder="可选说明"
+                  placeholder={t('Optional description')}
                 />
               </div>
             </div>
@@ -1004,10 +1006,10 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditOpen(false)}>
-              取消
+              {t('Cancel')}
             </Button>
             <Button onClick={() => void handleSave()} disabled={saving}>
-              {saving ? '保存中...' : editingStream ? '保存修改' : '创建视频流'}
+              {saving ? t('Saving...') : editingStream ? t('Save Changes') : t('Create Stream')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1023,7 +1025,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                   <div>
                     <DialogTitle className="flex items-center gap-2">
                       {detailStream.name}
-                      {statusBadge(detailStream.status)}
+                      {statusBadge(detailStream.status, t)}
                     </DialogTitle>
                     <DialogDescription className="font-mono text-xs mt-1">
                       {detailStream.id} · {detailStream.uri}
@@ -1034,7 +1036,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                     className={previewConnected ? 'bg-emerald-600 text-white' : ''}
                   >
                     {previewConnected ? <Wifi className="h-3 w-3 mr-1" /> : <WifiOff className="h-3 w-3 mr-1" />}
-                    {previewConnected ? '裸流 WS 已连接' : '预览未连接'}
+                    {previewConnected ? t('Raw Stream WS Connected') : t('Preview Disconnected')}
                   </Badge>
                 </div>
               </DialogHeader>
@@ -1050,12 +1052,12 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                   ) : probeResult?.firstFrameJpegBase64 ? (
                     <img
                       src={`data:image/jpeg;base64,${probeResult.firstFrameJpegBase64}`}
-                      alt="探测首帧"
+                      alt={t('Probe first frame')}
                       className="max-h-[360px] w-full object-contain"
                     />
                   ) : (
                     <p className="text-xs text-zinc-400">
-                      正在通过 StreamHub 拉取裸流预览帧...
+                      {t('Pulling raw stream preview frames via StreamHub...')}
                     </p>
                   )}
                   {previewFrame && (
@@ -1069,13 +1071,13 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                 {/* Probe Metadata */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                   <div className="rounded-md border p-2.5">
-                    <div className="text-muted-foreground">编码</div>
+                    <div className="text-muted-foreground">{t('Codec')}</div>
                     <div className="font-mono font-medium mt-0.5">
                       {probeResult?.info.codec || detailStream.codec || detailStream.probeInfo?.codec || '—'}
                     </div>
                   </div>
                   <div className="rounded-md border p-2.5">
-                    <div className="text-muted-foreground">分辨率</div>
+                    <div className="text-muted-foreground">{t('Resolution')}</div>
                     <div className="font-mono font-medium mt-0.5 tabular-nums">
                       {(probeResult?.info.width || detailStream.width || detailStream.probeInfo?.width || 0) > 0
                         ? `${probeResult?.info.width || detailStream.width || detailStream.probeInfo?.width}×${probeResult?.info.height || detailStream.height || detailStream.probeInfo?.height}`
@@ -1083,13 +1085,13 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                     </div>
                   </div>
                   <div className="rounded-md border p-2.5">
-                    <div className="text-muted-foreground">帧率</div>
+                    <div className="text-muted-foreground">{t('Frame Rate')}</div>
                     <div className="font-mono font-medium mt-0.5 tabular-nums">
                       {(probeResult?.info.fps || detailStream.fps || detailStream.probeInfo?.fps || 0).toFixed(1)} FPS
                     </div>
                   </div>
                   <div className="rounded-md border p-2.5">
-                    <div className="text-muted-foreground">预录缓冲</div>
+                    <div className="text-muted-foreground">{t('Pre-roll Buffer')}</div>
                     <div className="font-mono font-medium mt-0.5 tabular-nums">
                       {detailStream.preRollSec} s
                     </div>
@@ -1104,7 +1106,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                     onClick={() => void handleProbe(detailStream)}
                   >
                     <Activity className="h-3.5 w-3.5 mr-1.5" />
-                    {probingId === detailStream.id ? '探测中...' : '重新探测'}
+                    {probingId === detailStream.id ? t('Probing...') : t('Probe Again')}
                   </Button>
                   <Button
                     variant="outline"
@@ -1114,12 +1116,12 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                     {detailStream.status === 'online' ? (
                       <>
                         <Square className="h-3.5 w-3.5 mr-1.5" />
-                        停止拉流
+                        {t('Stop Pull')}
                       </>
                     ) : (
                       <>
                         <Play className="h-3.5 w-3.5 mr-1.5" />
-                        启动拉流
+                        {t('Start Pull')}
                       </>
                     )}
                   </Button>
@@ -1127,22 +1129,22 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
                 {/* Quick Mount Pipeline + Policy */}
                 <div className="rounded-lg border p-4 space-y-3 bg-muted/20">
-                  <div className="text-sm font-medium">快速挂载流水线 + 生效策略</div>
+                  <div className="text-sm font-medium">{t('Quick Mount Pipeline + Activation Policy')}</div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div className="space-y-1">
-                      <Label className="text-xs">部署名称</Label>
+                      <Label className="text-xs">{t('Deployment Name')}</Label>
                       <Input
                         value={mountName}
                         onChange={(e) => setMountName(e.target.value)}
                         className="h-8 text-xs"
-                        placeholder="任务实例名"
+                        placeholder={t('Task instance name')}
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">算法流水线</Label>
+                      <Label className="text-xs">{t('Algorithm Pipeline')}</Label>
                       <Select value={mountPipeId} onValueChange={setMountPipeId}>
                         <SelectTrigger className="h-8 text-xs">
-                          <SelectValue placeholder="选择流水线" />
+                          <SelectValue placeholder={t('Select a pipeline')} />
                         </SelectTrigger>
                         <SelectContent>
                           {pipelines.map((p) => (
@@ -1154,10 +1156,10 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                       </Select>
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">生效策略</Label>
+                      <Label className="text-xs">{t('Activation Policy')}</Label>
                       <Select value={mountPolicyId} onValueChange={setMountPolicyId}>
                         <SelectTrigger className="h-8 text-xs">
-                          <SelectValue placeholder="选择策略" />
+                          <SelectValue placeholder={t('Select a policy')} />
                         </SelectTrigger>
                         <SelectContent>
                           {policies.map((p) => (
@@ -1176,7 +1178,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                       onClick={() => void handleQuickMount()}
                     >
                       <Play className="h-3.5 w-3.5 mr-1.5" />
-                      {mounting ? '挂载中...' : '挂载并启动监控'}
+                      {mounting ? t('Mounting...') : t('Mount and Start Monitoring')}
                     </Button>
                   </div>
                 </div>

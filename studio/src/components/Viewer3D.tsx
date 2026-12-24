@@ -10,6 +10,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { useI18n } from '@/i18n/I18nContext'
 import { cn } from '@/lib/utils'
 import {
   cameraCenterFromExtrinsic,
@@ -188,6 +189,7 @@ export const Viewer3D = forwardRef<Viewer3DHandle, Viewer3DProps>(function Viewe
   },
   ref,
 ) {
+  const { t } = useI18n()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const refs = useRef<SceneRefs | null>(null)
   const pointMaterialsRef = useRef<THREE.PointsMaterial[]>([])
@@ -411,7 +413,7 @@ export const Viewer3D = forwardRef<Viewer3DHandle, Viewer3DProps>(function Viewe
       try {
         if (sourceFormat === 'ply') {
           const res = await fetch(sourceUrl)
-          if (!res.ok) throw new Error(`PLY 加载失败: HTTP ${res.status}`)
+          if (!res.ok) throw new Error(t('Failed to load PLY: HTTP {status}', { status: res.status }))
           const buffer = await res.arrayBuffer()
           if (cancelled) return
           const geometry = new PLYLoader().parse(buffer)
@@ -644,7 +646,7 @@ export const Viewer3D = forwardRef<Viewer3DHandle, Viewer3DProps>(function Viewe
     >
       {busy && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-zinc-950/60 text-xs text-zinc-300">
-          正在加载三维场景…
+          {t('Loading 3D scene...')}
         </div>
       )}
       {shownError && (

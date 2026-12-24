@@ -42,6 +42,7 @@ import {
   startDeployment,
   stopDeployment,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type { DeploymentInfo, OverlayFrameMessage, StreamInfo } from '@/lib/types'
 
 interface Props {
@@ -49,6 +50,7 @@ interface Props {
 }
 
 export function LiveMonitorPage({ initialDeploymentId }: Props) {
+  const { t } = useI18n()
   const [deployments, setDeployments] = useState<DeploymentInfo[]>([])
   const [streams, setStreams] = useState<StreamInfo[]>([])
   const [selectedId, setSelectedId] = useState<string>(initialDeploymentId ?? '')
@@ -73,9 +75,9 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         setSelectedId(initialDeploymentId || list[0].id)
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载部署列表失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load deployments'))
     }
-  }, [initialDeploymentId, selectedId])
+  }, [initialDeploymentId, selectedId, t])
 
   useEffect(() => {
     void loadDeps()
@@ -97,9 +99,9 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     setPtzBusy(true)
     try {
       const res = await controlDevicePtz(boundStream.deviceId, { action, speed: 4 })
-      if (!res.ok) toast.error(res.message || 'PTZ 指令失败')
+      if (!res.ok) toast.error(res.message || t('PTZ command failed'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'PTZ 控制失败')
+      toast.error(err instanceof Error ? err.message : t('PTZ control failed'))
     } finally {
       setPtzBusy(false)
     }
@@ -233,7 +235,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
 
   const handleApplyRoi = async () => {
     if (!selectedId || roiPoints.length < 3) {
-      toast.error('请至少在画面上点击 3 个顶点')
+      toast.error(t('Click at least 3 vertices on the image'))
       return
     }
     try {
@@ -241,13 +243,13 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         selectedDep?.dag.nodes.find((n) => n.type === 'rule.polygon_zone')?.id ?? 'zone'
       const res = await patchDeploymentNode(selectedId, zoneNodeId, {
         debounce_ms: 1000,
-        zones: [{ name: '自定义ROI', points: roiPoints }],
+        zones: [{ name: t('Custom ROI'), points: roiPoints }],
       })
-      toast.success(res.liveUpdated ? 'ROI 已热更新生效（不断流）' : 'ROI 已保存至部署配置')
+      toast.success(res.liveUpdated ? t('ROI hot-updated without interrupting the stream') : t('ROI saved to deployment configuration'))
       setRoiPoints([])
       setDrawMode(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'ROI 热更新失败')
+      toast.error(err instanceof Error ? err.message : t('ROI hot update failed'))
     }
   }
 
@@ -256,14 +258,14 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     try {
       if (selectedDep.status === 'running') {
         await stopDeployment(selectedDep.id)
-        toast.success('已停止任务')
+        toast.success(t('Task stopped'))
       } else {
         await startDeployment(selectedDep.id)
-        toast.success('已启动任务')
+        toast.success(t('Task started'))
       }
       await loadDeps()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '切换运行状态失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to toggle run state'))
     }
   }
 
@@ -272,14 +274,14 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     try {
       await setDeploymentOverride(selectedDep.id, mode, 1800)
       const labels = {
-        force_on: '已强制开启 30 分钟',
-        suppress: '已进入维护静默 30 分钟',
-        clear: '已清除人工覆写，恢复策略自动调度',
+        force_on: t('Forced on for 30 minutes'),
+        suppress: t('Maintenance suppression enabled for 30 minutes'),
+        clear: t('Manual override cleared; policy auto-scheduling restored'),
       }
       toast.success(labels[mode])
       await loadDeps()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '设置覆写失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to set override'))
     }
   }
 
@@ -293,10 +295,10 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         deploymentId: selectedDep.id,
         payload: { test: true },
       })
-      toast.success(`已发送测试触发事件 (命中 ${res.matchedDeployments.length} 个部署)`)
+      toast.success(t('Test trigger event sent ({count} deployments matched)', { count: res.matchedDeployments.length }))
       await loadDeps()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '发送测试触发失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to send test trigger'))
     }
   }
 
@@ -308,17 +310,17 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     switch (activationState.toUpperCase()) {
       case 'MANUAL_FORCE_ON':
       case 'FORCED_ON':
-        return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">强制开启</Badge>
+        return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">{t('Forced On')}</Badge>
       case 'STANDBY':
-        return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">待机</Badge>
+        return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{t('Standby')}</Badge>
       case 'MANUAL_SUPPRESSED':
       case 'SUPPRESSED':
-        return <Badge variant="secondary">维护静默</Badge>
+        return <Badge variant="secondary">{t('Maintenance Muted')}</Badge>
       case 'SUSPENDED_OFFLINE':
-        return <Badge variant="destructive">流离线挂起</Badge>
+        return <Badge variant="destructive">{t('Suspended (Stream Offline)')}</Badge>
       case 'ACTIVE':
       default:
-        return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">生效中</Badge>
+        return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{t('Active')}</Badge>
     }
   })()
 
@@ -337,22 +339,22 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-xl font-semibold tracking-tight">实时监控与叠加</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{t('Live Monitor & Overlays')}</h1>
           <Select value={selectedId} onValueChange={setSelectedId}>
             <SelectTrigger className="w-[280px]">
-              <SelectValue placeholder="选择部署实例" />
+              <SelectValue placeholder={t('Select a deployment')} />
             </SelectTrigger>
             <SelectContent>
               {deployments.map((d) => (
                 <SelectItem key={d.id} value={d.id}>
-                  {d.name} ({d.status === 'running' ? '运行中' : '已停止'})
+                  {d.name} ({d.status === 'running' ? t('Running') : t('Stopped')})
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <Badge variant={connected ? 'default' : 'outline'} className={connected ? 'bg-emerald-600 text-white' : ''}>
             {connected ? <Wifi className="h-3 w-3 mr-1" /> : <WifiOff className="h-3 w-3 mr-1" />}
-            {connected ? 'WS 已连接' : '未连接'}
+            {connected ? t('WS Connected') : t('Disconnected')}
           </Badge>
           {selectedDep && (
             <div className="flex items-center gap-1.5" title={activationReason || undefined}>
@@ -365,18 +367,18 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
           <div className="flex items-center gap-2 rounded-md border px-2.5 py-1.5">
             <Switch id="roi-draw" checked={drawMode} onCheckedChange={setDrawMode} />
             <Label htmlFor="roi-draw" className="text-xs cursor-pointer">
-              绘制 ROI 多边形
+              {t('Draw ROI Polygon')}
             </Label>
           </div>
           {roiPoints.length > 0 && (
             <>
               <Button variant="outline" size="sm" onClick={() => setRoiPoints([])}>
                 <Eraser className="h-3.5 w-3.5 mr-1" />
-                清除 ({roiPoints.length})
+                {t('Clear')} ({roiPoints.length})
               </Button>
               <Button size="sm" onClick={() => void handleApplyRoi()}>
                 <Save className="h-3.5 w-3.5 mr-1" />
-                热更新 ROI
+                {t('Hot Update ROI')}
               </Button>
             </>
           )}
@@ -385,12 +387,12 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
               {selectedDep.status === 'running' ? (
                 <>
                   <Square className="h-3.5 w-3.5 mr-1" />
-                  停止
+                  {t('Stop')}
                 </>
               ) : (
                 <>
                   <Play className="h-3.5 w-3.5 mr-1" />
-                  启动
+                  {t('Start')}
                 </>
               )}
             </Button>
@@ -410,8 +412,8 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
             ) : (
               <p className="text-sm text-zinc-400">
                 {selectedDep?.status === 'running'
-                  ? '正在等待引擎首帧...'
-                  : '请先启动或选择一个运行中的部署实例'}
+                  ? t('Waiting for the first engine frame...')
+                  : t('Start or select a running deployment first')}
               </p>
             )}
           </CardContent>
@@ -424,27 +426,27 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                 <CardTitle className="text-sm flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5">
                     <ShieldCheck className="h-4 w-4" />
-                    生效策略控制
+                    {t('Activation Policy Control')}
                   </span>
                   {activationBadgeEl}
                 </CardTitle>
                 <CardDescription className="text-[11px] font-mono truncate" title={activationReason}>
-                  {activationReason || '默认持续运行'}
+                  {activationReason || t('Always on by default')}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2.5 text-xs">
                 <div className="space-y-1 text-[11px]">
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">绑定视频流</span>
-                    <span className="font-mono truncate">{selectedDep.streamId || '内置源'}</span>
+                    <span className="text-muted-foreground">{t('Bound Stream')}</span>
+                    <span className="font-mono truncate">{selectedDep.streamId || t('Built-in source')}</span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">绑定策略</span>
-                    <span className="font-mono truncate">{selectedDep.policyId || '无'}</span>
+                    <span className="text-muted-foreground">{t('Bound Policy')}</span>
+                    <span className="font-mono truncate">{selectedDep.policyId || t('None')}</span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">告警通道</span>
-                    <span className="font-mono">{alertEnabled ? 'ENABLED' : 'MUTED'}</span>
+                    <span className="text-muted-foreground">{t('Alert Channel')}</span>
+                    <span className="font-mono">{alertEnabled ? t('ENABLED') : t('MUTED')}</span>
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5 pt-1">
@@ -455,7 +457,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                     onClick={() => void handleOverride('force_on')}
                   >
                     <Zap className="h-3 w-3 mr-1 shrink-0" />
-                    强制开启
+                    {t('Force On')}
                   </Button>
                   <Button
                     variant="outline"
@@ -464,7 +466,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                     onClick={() => void handleOverride('suppress')}
                   >
                     <Ban className="h-3 w-3 mr-1 shrink-0" />
-                    维护静默
+                    {t('Mute for Maintenance')}
                   </Button>
                   <Button
                     variant="ghost"
@@ -472,7 +474,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                     className="h-7 px-2 text-[11px]"
                     onClick={() => void handleOverride('clear')}
                   >
-                    清除覆写
+                    {t('Clear Override')}
                   </Button>
                 </div>
                 <Button
@@ -482,7 +484,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                   onClick={() => void handleTestTrigger()}
                 >
                   <Send className="h-3 w-3 mr-1" />
-                  发送测试触发 (plc_trigger)
+                  {t('Send Test Trigger (plc_trigger)')}
                 </Button>
               </CardContent>
             </Card>
@@ -494,7 +496,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                 <div className="flex items-center justify-between gap-2">
                   <CardTitle className="text-sm flex items-center gap-1.5">
                     <Move className="h-4 w-4" />
-                    云台 PTZ 快捷控制
+                    {t('PTZ Quick Controls')}
                   </CardTitle>
                   <Button
                     variant="ghost"
@@ -502,7 +504,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                     className="h-6 px-2 text-[11px]"
                     onClick={() => setPtzOpen((v) => !v)}
                   >
-                    {ptzOpen ? '收起' : '展开'}
+                    {ptzOpen ? t('Collapse') : t('Expand')}
                   </Button>
                 </div>
                 <CardDescription className="text-[11px] font-mono truncate">
@@ -513,21 +515,21 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                 <CardContent className="space-y-2.5">
                   <div className="grid grid-cols-3 gap-1.5 w-32 mx-auto">
                     <div />
-                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('up')} title="上">
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('up')} title={t('Up')}>
                       <ArrowUp className="h-3.5 w-3.5" />
                     </Button>
                     <div />
-                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('left')} title="左">
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('left')} title={t('Left')}>
                       <ArrowLeft className="h-3.5 w-3.5" />
                     </Button>
-                    <Button variant="secondary" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('stop')} title="停止">
+                    <Button variant="secondary" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('stop')} title={t('Stop')}>
                       <Square className="h-3 w-3" />
                     </Button>
-                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('right')} title="右">
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('right')} title={t('Right')}>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </Button>
                     <div />
-                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('down')} title="下">
+                    <Button variant="outline" size="icon" className="h-8 w-8" disabled={ptzBusy} onClick={() => void handlePtz('down')} title={t('Down')}>
                       <ArrowDown className="h-3.5 w-3.5" />
                     </Button>
                     <div />
@@ -535,11 +537,11 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                   <div className="flex gap-1.5">
                     <Button variant="outline" size="sm" className="h-7 text-[11px] flex-1" disabled={ptzBusy} onClick={() => void handlePtz('zoom_in')}>
                       <ZoomIn className="h-3 w-3 mr-1" />
-                      放大
+                      {t('Zoom In')}
                     </Button>
                     <Button variant="outline" size="sm" className="h-7 text-[11px] flex-1" disabled={ptzBusy} onClick={() => void handlePtz('zoom_out')}>
                       <ZoomOut className="h-3 w-3 mr-1" />
-                      缩小
+                      {t('Zoom Out')}
                     </Button>
                   </div>
                 </CardContent>
@@ -549,26 +551,26 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm">实时指标</CardTitle>
+              <CardTitle className="text-sm">{t('Live Metrics')}</CardTitle>
               <CardDescription className="text-xs font-mono">
                 Frame #{frame?.frameId ?? 0}
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-2 text-sm tabular-nums">
               <div className="flex justify-between">
-                <span className="text-muted-foreground">处理帧率</span>
+                <span className="text-muted-foreground">{t('Processing FPS')}</span>
                 <span className="font-semibold">{frame ? frame.fps.toFixed(1) : '0.0'} FPS</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-muted-foreground">丢帧计数</span>
+                <span className="text-muted-foreground">{t('Dropped Frames')}</span>
                 <span className="font-mono">{frame?.droppedFrames ?? 0}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-muted-foreground">检出目标</span>
+                <span className="text-muted-foreground">{t('Detected Objects')}</span>
                 <span className="font-mono">{frame?.annotations?.detections?.length ?? 0}</span>
               </div>
               <div className="flex justify-between items-center">
-                <span className="text-muted-foreground">质检判定</span>
+                <span className="text-muted-foreground">{t('Quality Verdict')}</span>
                 {isOk !== null ? (
                   <Badge
                     className={
@@ -588,11 +590,11 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm">逐节点耗时</CardTitle>
+              <CardTitle className="text-sm">{t('Per-Node Latency')}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-1.5">
               {nodeTimingEntries.length === 0 ? (
-                <p className="text-xs text-muted-foreground">等待数据...</p>
+                <p className="text-xs text-muted-foreground">{t('Waiting for data...')}</p>
               ) : (
                 nodeTimingEntries.map((t) => (
                   <div key={t.node_id} className="flex justify-between text-xs font-mono tabular-nums">
@@ -607,7 +609,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
           {(frame?.annotations?.measurements?.length ?? 0) > 0 && (
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm">几何测量</CardTitle>
+                <CardTitle className="text-sm">{t('Geometric Measurements')}</CardTitle>
               </CardHeader>
               <CardContent className="space-y-1.5">
                 {frame?.annotations?.measurements?.slice(0, 5).map((m, idx) => (

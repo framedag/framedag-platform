@@ -294,7 +294,7 @@ DeviceProbeResult IsapiClient::probeDevice(const std::string& host,
                 ch.channelNo = chNo;
                 ch.externalId = std::to_string(chNo);
                 ch.name = proxyNames.count(chNo) ? proxyNames[chNo]
-                                                 : ("通道 " + std::to_string(chNo));
+                                                 : ("Channel " + std::to_string(chNo));
                 ch.status = "online";
                 ch.ptzSupported = true;
             }
@@ -316,7 +316,7 @@ DeviceProbeResult IsapiClient::probeDevice(const std::string& host,
         DeviceChannelInfo ch;
         ch.channelNo = 1;
         ch.externalId = "1";
-        ch.name = "通道 1";
+        ch.name = "Channel 1";
         ch.status = "online";
         ch.ptzSupported = true;
         ch.profiles.push_back({

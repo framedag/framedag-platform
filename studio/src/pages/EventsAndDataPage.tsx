@@ -28,6 +28,7 @@ import {
   testEventSubscription,
   updateEventSubscription,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type {
   EventDeliveryInfo,
   EventFilters,
@@ -69,6 +70,7 @@ function StatBars({
   labelKey: string
   valueKey?: string
 }) {
+  const { t } = useI18n()
   const rec = (row: EventStatsGroupRow) => row as unknown as Record<string, unknown>
   const max = Math.max(1, ...rows.map((r) => Number(rec(r)[valueKey] ?? 0)))
   return (
@@ -77,7 +79,7 @@ function StatBars({
         <CardTitle className="text-sm">{title}</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
-        {rows.length === 0 && <div className="text-xs text-muted-foreground">暂无数据</div>}
+        {rows.length === 0 && <div className="text-xs text-muted-foreground">{t('No data')}</div>}
         {rows.slice(0, 10).map((row, idx) => {
           const rr = rec(row)
           const label = String(rr[labelKey] ?? row.eventType ?? row.label ?? row.nodeId ?? '—')
@@ -107,6 +109,7 @@ interface EventsAndDataPageProps {
 }
 
 export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
+  const { t, formatTime } = useI18n()
   const [events, setEvents] = useState<FrameDAGEventInfo[]>([])
   const [totalEvents, setTotalEvents] = useState(0)
   const [hardExamples, setHardExamples] = useState<HardExampleInfo[]>([])
@@ -137,9 +140,9 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
       setSubscriptions(subs)
       setDeliveries(dels)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载事件/难例失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load events / hard examples'))
     }
-  }, [filters])
+  }, [filters, t])
 
   useEffect(() => {
     void load()
@@ -151,10 +154,10 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
   ) => {
     try {
       await submitEventFeedback(eventId, fb)
-      toast.success(fb === 'add_hard_example' ? '已加入难例数据集' : '反馈已记录')
+      toast.success(fb === 'add_hard_example' ? t('Added to hard-example dataset') : t('Feedback recorded'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '提交反馈失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to submit feedback'))
     }
   }
 
@@ -168,9 +171,9 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
       a.download = `framedag_${fmt}.zip`
       a.click()
       URL.revokeObjectURL(url)
-      toast.success(`已导出 ${fmt.toUpperCase()} 数据集 ZIP`)
+      toast.success(t('Exported {format} dataset ZIP', { format: fmt.toUpperCase() }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导出失败')
+      toast.error(err instanceof Error ? err.message : t('Export failed'))
     } finally {
       setExporting(false)
     }
@@ -178,7 +181,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
 
   const handleCreateSubscription = async () => {
     if (!subName.trim() || !subUrl.trim()) {
-      toast.error('请填写 Webhook 名称和 URL')
+      toast.error(t('Enter a Webhook name and URL'))
       return
     }
     try {
@@ -198,21 +201,21 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
       setSubName('')
       setSubUrl('')
       setSubSecret('')
-      toast.success('Webhook 订阅已创建')
+      toast.success(t('Webhook subscription created'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建订阅失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to create subscription'))
     }
   }
 
   const handleTestSubscription = async (id: string) => {
     try {
       const res = await testEventSubscription(id)
-      if (res.ok) toast.success(`测试事件已投递 (HTTP ${res.httpStatus})`)
-      else toast.error(`投递失败: ${res.error || res.httpStatus}`)
+      if (res.ok) toast.success(t('Test event delivered (HTTP {status})', { status: res.httpStatus }))
+      else toast.error(t('Delivery failed: {error}', { error: res.error || res.httpStatus }))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '测试投递失败')
+      toast.error(err instanceof Error ? err.message : t('Test delivery failed'))
     }
   }
 
@@ -221,17 +224,17 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
       await updateEventSubscription(sub.id, { enabled: !sub.enabled })
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '更新订阅失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to update subscription'))
     }
   }
 
   const handleDeleteSubscription = async (id: string) => {
     try {
       await deleteEventSubscription(id)
-      toast.success('Webhook 订阅已删除')
+      toast.success(t('Webhook subscription deleted'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除订阅失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to delete subscription'))
     }
   }
 
@@ -244,15 +247,15 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">事件中心与难例闭环</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('Event Center & Hard-Example Loop')}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            统一 Event v1 事件检索、统计分析、WebSocket/Webhook 通知与 YOLO / COCO 难例导出
+            {t('Unified Event v1 search, analytics, WebSocket/Webhook notifications and YOLO / COCO hard-example export')}
           </p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={() => void load()}>
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            刷新
+            {t('Refresh')}
           </Button>
           <Button
             variant="outline"
@@ -261,28 +264,28 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
             onClick={() => void handleExport('yolo')}
           >
             <Download className="h-3.5 w-3.5 mr-1.5" />
-            导出 YOLO ZIP
+            {t('Export YOLO ZIP')}
           </Button>
           <Button size="sm" disabled={exporting} onClick={() => void handleExport('coco')}>
             <Download className="h-3.5 w-3.5 mr-1.5" />
-            导出 COCO ZIP
+            {t('Export COCO ZIP')}
           </Button>
         </div>
       </div>
 
       <Tabs defaultValue="events">
         <TabsList>
-          <TabsTrigger value="events">事件流 ({totalEvents})</TabsTrigger>
-          <TabsTrigger value="analytics">统计分析</TabsTrigger>
-          <TabsTrigger value="notifications">Webhook 通知 ({subscriptions.length})</TabsTrigger>
-          <TabsTrigger value="hard">难例库 ({hardExamples.length})</TabsTrigger>
+          <TabsTrigger value="events">{t('Event Stream')} ({totalEvents})</TabsTrigger>
+          <TabsTrigger value="analytics">{t('Analytics')}</TabsTrigger>
+          <TabsTrigger value="notifications">{t('Webhook Notifications')} ({subscriptions.length})</TabsTrigger>
+          <TabsTrigger value="hard">{t('Hard-Example Library')} ({hardExamples.length})</TabsTrigger>
         </TabsList>
 
         <TabsContent value="events" className="mt-4 space-y-4">
           <div className="flex flex-wrap gap-2 items-center">
             <Input
               className="w-60 h-8 text-xs"
-              placeholder="搜索 label / payload / node..."
+              placeholder={t('Search label / payload / node...')}
               value={filters.search ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, search: e.target.value || undefined, offset: 0 }))}
             />
@@ -291,7 +294,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
               value={filters.severity ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, severity: e.target.value || undefined, offset: 0 }))}
             >
-              <option value="">全部级别</option>
+              <option value="">{t('All severities')}</option>
               <option value="info">info</option>
               <option value="warning">warning</option>
               <option value="critical">critical</option>
@@ -301,7 +304,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
               value={filters.category ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, category: e.target.value || undefined, offset: 0 }))}
             >
-              <option value="">全部分类</option>
+              <option value="">{t('All categories')}</option>
               <option value="inference">inference</option>
               <option value="algorithm">algorithm</option>
               <option value="quality">quality</option>
@@ -313,7 +316,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
               value={filters.eventType ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, eventType: e.target.value || undefined, offset: 0 }))}
             >
-              <option value="">全部事件类型</option>
+              <option value="">{t('All event types')}</option>
               <option value="inference.detection">inference.detection</option>
               <option value="inference.classification">inference.classification</option>
               <option value="inference.segmentation">inference.segmentation</option>
@@ -324,13 +327,13 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
               <option value="rule.zone_intrusion">rule.zone_intrusion</option>
               <option value="system.hard_example">system.hard_example</option>
             </select>
-            <span className="text-xs text-muted-foreground">共 {totalEvents} 条</span>
+            <span className="text-xs text-muted-foreground">{t('{count} events', { count: totalEvents })}</span>
           </div>
 
           {events.length === 0 ? (
             <Card>
               <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                暂无匹配事件，启动流水线后推理/检测结果将自动生成 Event v1 事件。
+                {t('No matching events. Inference/detection results will automatically generate Event v1 events after a pipeline starts.')}
               </CardContent>
             </Card>
           ) : (
@@ -364,8 +367,8 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                     </div>
                     <CardDescription className="text-[11px] font-mono tabular-nums space-y-0.5">
                       <div>
-                        置信度 {(ev.confidence * 100).toFixed(1)}% ·{' '}
-                        {new Date(ev.timestampMs).toLocaleTimeString()}
+                        {t('Confidence')} {(ev.confidence * 100).toFixed(1)}% ·{' '}
+                        {formatTime(ev.timestampMs)}
                       </div>
                       <div className="truncate">
                         {ev.sourceRuntime || ev.source?.runtime || '—'}/
@@ -392,7 +395,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                           onClick={() => onOpen3D(ev.id)}
                         >
                           <Cuboid className="h-3 w-3 mr-1" />
-                          3D 查看
+                          {t('View in 3D')}
                         </Button>
                       )}
                     <Button
@@ -402,7 +405,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                       onClick={() => void handleFeedback(ev.id, 'confirm')}
                     >
                       <Check className="h-3 w-3 mr-1" />
-                      确认
+                      {t('Confirm')}
                     </Button>
                     <Button
                       size="sm"
@@ -411,7 +414,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                       onClick={() => void handleFeedback(ev.id, 'false_positive')}
                     >
                       <X className="h-3 w-3 mr-1" />
-                      误报
+                      {t('False Positive')}
                     </Button>
                     <Button
                       size="sm"
@@ -420,7 +423,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                       onClick={() => void handleFeedback(ev.id, 'add_hard_example')}
                     >
                       <PlusCircle className="h-3 w-3 mr-1" />
-                      加难例
+                      {t('Add Hard Example')}
                     </Button>
                   </CardContent>
                 </Card>
@@ -433,7 +436,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
           <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
             <Card>
               <CardHeader className="pb-1">
-                <CardDescription className="text-xs">事件总数</CardDescription>
+                <CardDescription className="text-xs">{t('Total Events')}</CardDescription>
                 <CardTitle className="text-2xl flex items-center gap-2">
                   <Gauge className="h-5 w-5 text-primary" />
                   {stats?.total ?? 0}
@@ -442,7 +445,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
             </Card>
             <Card>
               <CardHeader className="pb-1">
-                <CardDescription className="text-xs">平均置信度</CardDescription>
+                <CardDescription className="text-xs">{t('Average Confidence')}</CardDescription>
                 <CardTitle className="text-2xl tabular-nums">
                   {((stats?.confidence.avg ?? 0) * 100).toFixed(1)}%
                 </CardTitle>
@@ -450,7 +453,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
             </Card>
             <Card>
               <CardHeader className="pb-1">
-                <CardDescription className="text-xs">最低置信度</CardDescription>
+                <CardDescription className="text-xs">{t('Min Confidence')}</CardDescription>
                 <CardTitle className="text-2xl tabular-nums">
                   {((stats?.confidence.min ?? 0) * 100).toFixed(1)}%
                 </CardTitle>
@@ -458,7 +461,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
             </Card>
             <Card>
               <CardHeader className="pb-1">
-                <CardDescription className="text-xs">最高置信度</CardDescription>
+                <CardDescription className="text-xs">{t('Max Confidence')}</CardDescription>
                 <CardTitle className="text-2xl tabular-nums">
                   {((stats?.confidence.max ?? 0) * 100).toFixed(1)}%
                 </CardTitle>
@@ -466,20 +469,20 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
             </Card>
           </div>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            <StatBars title="按事件类型" rows={(stats?.byEventType ?? [])} labelKey="eventType" />
-            <StatBars title="按分类" rows={(stats?.byCategory ?? [])} labelKey="category" />
-            <StatBars title="按严重级别" rows={(stats?.bySeverity ?? [])} labelKey="severity" />
-            <StatBars title="按来源 Node" rows={(stats?.byNode ?? [])} labelKey="nodeId" />
-            <StatBars title="按标签" rows={(stats?.byLabel ?? [])} labelKey="label" />
-            <StatBars title="按推理运行时" rows={(stats?.bySource ?? [])} labelKey="runtime" />
+            <StatBars title={t('By Event Type')} rows={(stats?.byEventType ?? [])} labelKey="eventType" />
+            <StatBars title={t('By Category')} rows={(stats?.byCategory ?? [])} labelKey="category" />
+            <StatBars title={t('By Severity')} rows={(stats?.bySeverity ?? [])} labelKey="severity" />
+            <StatBars title={t('By Source Node')} rows={(stats?.byNode ?? [])} labelKey="nodeId" />
+            <StatBars title={t('By Label')} rows={(stats?.byLabel ?? [])} labelKey="label" />
+            <StatBars title={t('By Inference Runtime')} rows={(stats?.bySource ?? [])} labelKey="runtime" />
           </div>
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm">时间趋势 ({Math.round((stats?.bucketMs ?? 60000) / 1000)}s 分桶)</CardTitle>
+              <CardTitle className="text-sm">{t('Time Trend ({seconds}s buckets)', { seconds: Math.round((stats?.bucketMs ?? 60000) / 1000) })}</CardTitle>
             </CardHeader>
             <CardContent>
               {(stats?.timeline ?? []).length === 0 ? (
-                <div className="text-xs text-muted-foreground">暂无时间序列数据</div>
+                <div className="text-xs text-muted-foreground">{t('No time-series data')}</div>
               ) : (
                 <div className="flex items-end gap-2 h-32">
                   {(stats?.timeline ?? []).slice(-40).map((t) => (
@@ -487,7 +490,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                       <div
                         className="w-full rounded-t bg-primary/80"
                         style={{ height: `${Math.max(4, (t.count / timelineMax) * 100)}px` }}
-                        title={`${new Date(t.bucketMs).toLocaleTimeString()} · ${t.count}`}
+                        title={`${formatTime(t.bucketMs)} · ${t.count}`}
                       />
                     </div>
                   ))}
@@ -502,28 +505,28 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm flex items-center gap-1.5">
                 <Webhook className="h-4 w-4" />
-                新建 Webhook 订阅
+                {t('New Webhook Subscription')}
               </CardTitle>
               <CardDescription className="text-xs">
-                事件入库后异步投递 JSON Envelope，使用 HMAC-SHA256 签名头 X-FrameDAG-Signature
+                {t('Events are delivered asynchronously as a JSON Envelope after ingestion, signed with HMAC-SHA256 header X-FrameDAG-Signature')}
               </CardDescription>
             </CardHeader>
             <CardContent className="grid grid-cols-1 gap-2 md:grid-cols-5">
-              <Input placeholder="名称" value={subName} onChange={(e) => setSubName(e.target.value)} />
+              <Input placeholder={t('Name')} value={subName} onChange={(e) => setSubName(e.target.value)} />
               <Input
                 className="md:col-span-2"
                 placeholder="https://example.com/webhook"
                 value={subUrl}
                 onChange={(e) => setSubUrl(e.target.value)}
               />
-              <Input placeholder="签名密钥(可选)" value={subSecret} onChange={(e) => setSubSecret(e.target.value)} />
+              <Input placeholder={t('Signing secret (optional)')} value={subSecret} onChange={(e) => setSubSecret(e.target.value)} />
               <Button onClick={() => void handleCreateSubscription()}>
                 <PlusCircle className="h-3.5 w-3.5 mr-1" />
-                创建订阅
+                {t('Create Subscription')}
               </Button>
               <Input
                 className="md:col-span-5"
-                placeholder="事件类型（逗号分隔，支持通配符如 inference.*,algorithm.*）"
+                placeholder={t('Event types (comma-separated, wildcards like inference.*,algorithm.* supported)')}
                 value={subTypes}
                 onChange={(e) => setSubTypes(e.target.value)}
               />
@@ -533,18 +536,18 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm">订阅列表</CardTitle>
+                <CardTitle className="text-sm">{t('Subscriptions')}</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2">
                 {subscriptions.length === 0 && (
-                  <div className="text-xs text-muted-foreground">暂无 Webhook 订阅</div>
+                  <div className="text-xs text-muted-foreground">{t('No Webhook subscriptions')}</div>
                 )}
                 {subscriptions.map((sub) => (
                   <div key={sub.id} className="rounded-md border p-3 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="text-sm font-medium truncate">{sub.name}</div>
                       <Badge variant={sub.enabled ? 'default' : 'outline'} className="text-[10px]">
-                        {sub.enabled ? 'enabled' : 'disabled'}
+                        {sub.enabled ? t('enabled') : t('disabled')}
                       </Badge>
                     </div>
                     <div className="text-[11px] font-mono text-muted-foreground break-all">{sub.url}</div>
@@ -555,14 +558,14 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
                     <div className="flex gap-1.5 pt-1">
                       <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void handleTestSubscription(sub.id)}>
                         <Send className="h-3 w-3 mr-1" />
-                        测试
+                        {t('Test')}
                       </Button>
                       <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void handleToggleSubscription(sub)}>
-                        {sub.enabled ? '停用' : '启用'}
+                        {sub.enabled ? t('Disable') : t('Enable')}
                       </Button>
                       <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void handleDeleteSubscription(sub.id)}>
                         <Trash2 className="h-3 w-3 mr-1" />
-                        删除
+                        {t('Delete')}
                       </Button>
                     </div>
                   </div>
@@ -572,23 +575,23 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
 
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm">最近投递记录</CardTitle>
+                <CardTitle className="text-sm">{t('Recent Deliveries')}</CardTitle>
               </CardHeader>
               <CardContent className="p-0">
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead className="text-xs">事件</TableHead>
-                      <TableHead className="text-xs">状态</TableHead>
+                      <TableHead className="text-xs">{t('Event')}</TableHead>
+                      <TableHead className="text-xs">{t('Status')}</TableHead>
                       <TableHead className="text-xs">HTTP</TableHead>
-                      <TableHead className="text-xs">尝试</TableHead>
+                      <TableHead className="text-xs">{t('Attempts')}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {deliveries.length === 0 && (
                       <TableRow>
                         <TableCell colSpan={4} className="text-xs text-muted-foreground">
-                          暂无投递记录
+                          {t('No deliveries')}
                         </TableCell>
                       </TableRow>
                     )}
@@ -615,7 +618,7 @@ export function EventsAndDataPage({ onOpen3D }: EventsAndDataPageProps) {
           {hardExamples.length === 0 ? (
             <Card>
               <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                暂无难例样本，可从「难例事件」点击「加难例」或通过 `sink.hard_example` 自动回流。
+                {t('No hard examples yet. Use Add Hard Example on an event or enable automatic collection via sink.hard_example.')}
               </CardContent>
             </Card>
           ) : (

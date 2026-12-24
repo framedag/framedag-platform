@@ -1035,7 +1035,7 @@ grpc::Status WorkerService::ProbeDevice(
         framedag_device::DeviceChannelInfo ch;
         ch.channelNo = 1;
         ch.externalId = "1";
-        ch.name = "通道 1";
+        ch.name = "Channel 1";
         ch.status = "online";
         const int rtspPort = request->rtsp_port() > 0 ? request->rtsp_port() : 554;
         ch.profiles = json::array({
@@ -1069,7 +1069,7 @@ grpc::Status WorkerService::ProbeDevice(
         framedag_device::DeviceChannelInfo ch;
         ch.channelNo = 1;
         ch.externalId = "1";
-        ch.name = "通道 1";
+        ch.name = "Channel 1";
         ch.status = "online";
         const int rtspPort = request->rtsp_port() > 0 ? request->rtsp_port() : 554;
         ch.profiles = json::array({

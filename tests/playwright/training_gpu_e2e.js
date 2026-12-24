@@ -59,19 +59,19 @@ async function main() {
     await page.waitForSelector('#password');
     await shot('01-login.png');
     await page.fill('#password', PASSWORD);
-    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await page.waitForSelector('aside', { timeout: 15000 });
     await page.waitForTimeout(500);
     log('UI login ok');
 
     // 2. Training workflow page
-    await page.locator('aside button', { hasText: '训练工作流' }).click();
-    await page.getByRole('heading', { name: /训练工作流/ }).waitFor({ timeout: 10000 });
+    await page.locator('aside button', { hasText: 'Training' }).click();
+    await page.getByRole('heading', { name: /Training Workflows/ }).waitFor({ timeout: 10000 });
     await page.waitForTimeout(400);
     await shot('02-training-page.png');
 
     // 3. Create dataset via dialog
-    await page.getByRole('button', { name: /新建数据集/ }).click();
+    await page.getByRole('button', { name: /New Dataset/ }).click();
     const dialog = page.getByRole('dialog');
     await dialog.waitFor();
     await dialog.locator('input').nth(0).fill('Playwright Colors');
@@ -93,7 +93,7 @@ async function main() {
     }
     await page.waitForTimeout(300);
     await shot('03-dataset-dialog.png', false);
-    await dialog.getByRole('button', { name: '创建数据集', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Create Dataset', exact: true }).click();
     await dialog.waitFor({ state: 'hidden', timeout: 15000 });
     await page.getByText('Playwright Colors').first().waitFor({ timeout: 10000 });
     await page.waitForTimeout(500);
@@ -105,18 +105,18 @@ async function main() {
     log('dataset created', ds.id, ds.sampleCount);
 
     // 4. Submit training job via UI (CUDA)
-    await fieldSelect('数据集').selectOption(ds.id);
-    await fieldInput('模型名称').fill('pw-torch-cls');
+    await fieldSelect('Dataset').selectOption(ds.id);
+    await fieldInput('Model Name').fill('pw-torch-cls');
     await fieldInput('Epochs').fill('8');
     await fieldInput('Batch Size').fill('8');
-    await fieldInput('输入尺寸').fill('16');
-    await fieldInput('学习率').fill('0.005');
-    await fieldInput('验证集比例').fill('0.25');
-    await fieldSelect('训练设备').selectOption('cuda');
-    await page.getByRole('button', { name: /提交训练任务/ }).click();
+    await fieldInput('Input Size').fill('16');
+    await fieldInput('Learning Rate').fill('0.005');
+    await fieldInput('Validation Split').fill('0.25');
+    await fieldSelect('Training Device').selectOption('cuda');
+    await page.getByRole('button', { name: /Submit Training Job/ }).click();
     await page.waitForTimeout(120);
     await shot('05-training-submitted.png');
-    await page.locator('tr', { hasText: 'pw-torch-cls 训练' }).getByText('succeeded', { exact: true }).waitFor({ timeout: 60000 });
+    await page.locator('tr', { hasText: 'pw-torch-cls training' }).getByText('succeeded', { exact: true }).waitFor({ timeout: 60000 });
     await page.waitForTimeout(500);
     await shot('06-training-succeeded.png');
     const jobs = await api('GET', '/v1/training-jobs', null, token);
@@ -129,7 +129,7 @@ async function main() {
     if (job.metrics?.device !== 'cuda') throw new Error('training did not use CUDA: ' + JSON.stringify(job.metrics));
 
     // Open job detail dialog
-    await page.locator('tr', { hasText: 'pw-torch-cls 训练' }).click();
+    await page.locator('tr', { hasText: 'pw-torch-cls training' }).click();
     const detail = page.getByRole('dialog');
     await detail.waitFor();
     await page.waitForTimeout(400);
@@ -139,7 +139,7 @@ async function main() {
     log('training detail screenshot ok');
 
     // 5. Models page
-    await page.locator('aside button', { hasText: '模型库' }).click();
+    await page.locator('aside button', { hasText: 'Models' }).click();
     await page.getByText('pw-torch-cls').first().waitFor({ timeout: 10000 });
     await page.waitForTimeout(500);
     await shot('08-models.png');
@@ -171,20 +171,20 @@ async function main() {
     if (pr.status !== 201 && pr.status !== 200) throw new Error('create pipeline failed ' + JSON.stringify(pr));
     log('pipeline created', pipelineId);
 
-    await page.locator('aside button', { hasText: '流程编排' }).click();
+    await page.locator('aside button', { hasText: 'Pipeline Studio' }).click();
     await page.waitForTimeout(1200);
-    if (!(await page.getByText('LibTorch 图像分类').count())) {
+    if (!(await page.getByText('LibTorch Image Classification').count())) {
       const combo = page.getByRole('combobox').first();
       await combo.click();
       await page.getByRole('option', { name: /PW Torch Infer/ }).click();
       await page.waitForTimeout(800);
     }
-    await page.getByText('LibTorch 图像分类').first().waitFor({ timeout: 10000 });
+    await page.getByText('LibTorch Image Classification').first().waitFor({ timeout: 10000 });
     await shot('09-pipeline-studio.png');
 
     // Debug single frame
-    await page.getByRole('button', { name: /单帧步进调试/ }).click();
-    await page.getByText(/单帧步进调试结果/).waitFor({ timeout: 30000 });
+    await page.getByRole('button', { name: /Step Debug Single Frame/ }).click();
+    await page.getByText(/Single-Frame Step Debug Result/).waitFor({ timeout: 30000 });
     await page.waitForTimeout(700);
     const clsBtn = page.locator('button', { hasText: /^cls \(/ }).last();
     if (await clsBtn.count()) {
@@ -199,17 +199,17 @@ async function main() {
     log('debug classification verified');
 
     // 7. Deploy via UI and check monitor
-    await page.getByRole('button', { name: /部署并运行/ }).click();
+    await page.getByRole('button', { name: /Deploy and Run/ }).click();
     const deployDlg = page.getByRole('dialog');
     await deployDlg.waitFor();
     const combos = deployDlg.getByRole('combobox');
     await combos.nth(0).click();
-    await page.getByRole('option', { name: /使用流水线内置源节点/ }).click();
+    await page.getByRole('option', { name: /Use pipeline built-in source node/ }).click();
     await combos.nth(1).click();
-    await page.getByRole('option', { name: /无策略（持续运行）/ }).click();
+    await page.getByRole('option', { name: /No policy \(always on\)/ }).click();
     await page.waitForTimeout(300);
     await shot('11-deploy-dialog.png', false);
-    await deployDlg.getByRole('button', { name: /确认部署并运行/ }).click();
+    await deployDlg.getByRole('button', { name: /Confirm Deploy and Run/ }).click();
     await page.waitForTimeout(2500);
     await shot('12-live-monitor.png');
 
@@ -232,10 +232,33 @@ async function main() {
     }
     log('deployment classification event ok', dep.id, JSON.stringify(classificationEvent.source));
 
-    await page.locator('aside button', { hasText: '告警与难例' }).click();
+    await page.locator('aside button', { hasText: 'Events & Hard Examples' }).click();
     await page.waitForTimeout(1000);
     await shot('13-events.png');
     log('events page screenshot ok');
+
+    // 8. i18n: default English, switch to Chinese and back, persisted locale
+    const htmlLang = await page.evaluate(() => document.documentElement.lang);
+    if (htmlLang !== 'en') throw new Error('default locale is not English: ' + htmlLang);
+    await page.getByRole('button', { name: '简体中文' }).click();
+    await page.waitForTimeout(300);
+    if (!(await page.locator('aside').innerText()).includes('训练工作流')) {
+      throw new Error('Chinese locale did not apply to sidebar');
+    }
+    if (!(await page.locator('main').innerText()).includes('事件中心与难例闭环')) {
+      throw new Error('Chinese locale did not apply to page content');
+    }
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('aside', { timeout: 15000 });
+    if ((await page.evaluate(() => localStorage.getItem('framedag_locale'))) !== 'zh') {
+      throw new Error('locale preference was not persisted');
+    }
+    await page.getByRole('button', { name: 'English' }).click();
+    await page.waitForTimeout(300);
+    if (!(await page.locator('aside').innerText()).includes('Training')) {
+      throw new Error('English locale did not restore');
+    }
+    log('i18n default=en, zh switch and persistence verified');
 
     fs.writeFileSync(path.join(OUT, 'run-log.txt'), logLines.join('\n') + '\n');
     fs.writeFileSync(path.join(OUT, 'result.json'), JSON.stringify({
@@ -246,6 +269,7 @@ async function main() {
       pipelineId,
       deploymentId: dep.id,
       event: { eventType: classificationEvent.eventType, source: classificationEvent.source, payload: classificationEvent.payload },
+      i18n: { defaultLocale: 'en', verifiedLocales: ['en', 'zh'], persistedKey: 'framedag_locale' },
       consoleErrors,
       screenshots: fs.readdirSync(OUT).filter((f) => f.endsWith('.png')).sort(),
     }, null, 2));

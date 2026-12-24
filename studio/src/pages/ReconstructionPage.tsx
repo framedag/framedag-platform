@@ -37,6 +37,7 @@ import {
   normalizeCameraPoses,
   normalizeReconstructionPayload,
 } from '@/lib/reconstruction3d'
+import { useI18n } from '@/i18n/I18nContext'
 import type {
   CameraPosesArtifact,
   EventArtifactInfo,
@@ -76,6 +77,8 @@ function artifactIsPly(a: EventArtifactInfo): boolean {
 }
 
 export function ReconstructionPage({ initialEventId }: Props) {
+  const { t, formatDateTime } = useI18n()
+  const fmtTime = (ts: number) => formatDateTime(ts)
   const [events, setEvents] = useState<FrameDAGEventInfo[]>([])
   const [loadingEvents, setLoadingEvents] = useState(false)
   const [selectedId, setSelectedId] = useState(initialEventId ?? '')
@@ -138,11 +141,11 @@ export function ReconstructionPage({ initialEventId }: Props) {
         return loadedEvents[0]?.id ?? ''
       })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载重建事件失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load reconstruction events'))
     } finally {
       setLoadingEvents(false)
     }
-  }, [initialEventId])
+  }, [initialEventId, t])
 
   useEffect(() => {
     if (initialEventId) {
@@ -226,7 +229,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
         setSourceName(`${selectedEvent.id} · ${artifact.kind}`)
       } catch (err) {
         if (cancelled) return
-        setViewerError(err instanceof Error ? err.message : '加载 3D Artifact 失败')
+        setViewerError(err instanceof Error ? err.message : t('Failed to load 3D artifact'))
         replaceOwnedUrl('')
       } finally {
         if (!cancelled) setArtifactLoading(false)
@@ -244,7 +247,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
     setViewerError('')
     if (selectedRec.extrinsics && selectedRec.extrinsics.length > 0) {
       setCameras(selectedRec)
-      setCameraSource('event payload')
+      setCameraSource(t('event payload'))
       return
     }
     if (!cameraArtifact) {
@@ -259,12 +262,12 @@ export function ReconstructionPage({ initialEventId }: Props) {
         )
         if (cancelled) return
         setCameras(data)
-        setCameraSource(`${cameraArtifact.kind} artifact`)
+        setCameraSource(t('{kind} artifact', { kind: cameraArtifact.kind }))
       } catch (err) {
         if (cancelled) return
         setCameras(null)
         setCameraSource('')
-        setViewerError(err instanceof Error ? err.message : '加载镜头位姿失败')
+        setViewerError(err instanceof Error ? err.message : t('Failed to load camera poses'))
       }
     })()
     return () => {
@@ -297,15 +300,15 @@ export function ReconstructionPage({ initialEventId }: Props) {
             const data = JSON.parse(await file.text()) as Record<string, unknown>
             const rec = normalizeReconstructionPayload(data)
             const normalized = normalizeCameraPoses(rec) ?? normalizeCameraPoses(data)
-            if (!normalized) throw new Error('JSON 中未找到 extrinsics 镜头位姿数组')
+            if (!normalized) throw new Error(t('No extrinsics camera pose array found in JSON'))
             setCameras(rec.extrinsics ? rec : (data as CameraPosesArtifact))
             setCameraSource(file.name)
-            toast.success(`已加载镜头位姿: ${file.name} (${normalized.extrinsics.length} 帧)`)
+            toast.success(t('Camera poses loaded: {name} ({frames} frames)', { name: file.name, frames: normalized.extrinsics.length }))
           } catch (err) {
-            toast.error(err instanceof Error ? err.message : '镜头位姿 JSON 解析失败')
+            toast.error(err instanceof Error ? err.message : t('Failed to parse camera pose JSON'))
           }
         } else {
-          toast.error(`不支持的 3D 文件: ${file.name}（支持 .ply / .glb / .gltf / .json）`)
+          toast.error(t('Unsupported 3D file: {name} (supports .ply / .glb / .gltf / .json)', { name: file.name }))
         }
       }
     },
@@ -322,14 +325,14 @@ export function ReconstructionPage({ initialEventId }: Props) {
         `${selectedEvent.id}_${artifact.kind}${ext}`,
       )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '下载失败')
+      toast.error(err instanceof Error ? err.message : t('Download failed'))
     }
   }
 
   const handleSnapshot = () => {
     const dataUrl = viewerRef.current?.capturePng()
     if (!dataUrl) {
-      toast.error('3D 画布尚未就绪')
+      toast.error(t('3D canvas is not ready yet'))
       return
     }
     const a = document.createElement('a')
@@ -349,9 +352,9 @@ export function ReconstructionPage({ initialEventId }: Props) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">三维重建查看器</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('3D Reconstruction Viewer')}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            在浏览器中直接查看 PLY / GLB 点云与网格、镜头位姿、深度统计；支持重建事件加载与本地文件拖入
+            {t('View PLY / GLB point clouds and meshes, camera poses and depth statistics in the browser; load reconstruction events or drag in local files')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -364,21 +367,21 @@ export function ReconstructionPage({ initialEventId }: Props) {
               setSelectedId(v)
             }}
           >
-            {localMode && <option value="">本地文件: {sourceName}</option>}
-            {!localMode && events.length === 0 && <option value="">暂无重建事件</option>}
+            {localMode && <option value="">{t('Local file')}: {sourceName}</option>}
+            {!localMode && events.length === 0 && <option value="">{t('No reconstruction events')}</option>}
             {events.map((ev) => {
               const p = normalizeReconstructionPayload(ev.payload)
               const pts = p.point_cloud?.sampled_points ?? 0
               return (
                 <option key={ev.id} value={ev.id}>
-                  {new Date(ev.timestampMs).toLocaleString()} · {pts} pts · {ev.id}
+                  {fmtTime(ev.timestampMs)} · {pts} pts · {ev.id}
                 </option>
               )
             })}
           </select>
           <Button variant="outline" size="sm" onClick={() => void loadEvents()} disabled={busy}>
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            刷新
+            {t('Refresh')}
           </Button>
           <Button
             variant="outline"
@@ -386,7 +389,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload className="h-3.5 w-3.5 mr-1.5" />
-            打开本地 PLY / GLB / JSON
+            {t('Open Local PLY / GLB / JSON')}
           </Button>
           <input
             ref={fileInputRef}
@@ -414,7 +417,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                   disabled={!glbArtifact}
                   onClick={() => setArtifactKind('glb')}
                 >
-                  GLB 模型
+                  {t('GLB Model')}
                 </Button>
                 <Button
                   size="sm"
@@ -423,7 +426,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                   disabled={!plyArtifact}
                   onClick={() => setArtifactKind('point_cloud')}
                 >
-                  PLY 点云
+                  {t('PLY Point Cloud')}
                 </Button>
               </div>
             )}
@@ -435,7 +438,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                   onChange={(e) => setShowCameras(e.target.checked)}
                 />
                 <Eye className="h-3 w-3" />
-                镜头位姿
+                {t('Camera Poses')}
               </label>
               <label className="flex items-center gap-1 cursor-pointer">
                 <input
@@ -444,7 +447,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                   onChange={(e) => setShowGrid(e.target.checked)}
                 />
                 <Grid3x3 className="h-3 w-3" />
-                网格
+                {t('Grid')}
               </label>
               <label className="flex items-center gap-1 cursor-pointer">
                 <input
@@ -453,10 +456,10 @@ export function ReconstructionPage({ initialEventId }: Props) {
                   onChange={(e) => setShowAxes(e.target.checked)}
                 />
                 <Axis3d className="h-3 w-3" />
-                坐标轴
+                {t('Axes')}
               </label>
               <label className="flex items-center gap-1">
-                点大小
+                {t('Point Size')}
                 <input
                   type="range"
                   min={1}
@@ -485,7 +488,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                 onClick={() => viewerRef.current?.resetView()}
               >
                 <RotateCcw className="h-3 w-3 mr-1" />
-                重置视角
+                {t('Reset View')}
               </Button>
               <Button
                 size="sm"
@@ -494,7 +497,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                 onClick={handleSnapshot}
               >
                 <Camera className="h-3 w-3 mr-1" />
-                截图
+                {t('Snapshot')}
               </Button>
             </div>
           </div>
@@ -535,25 +538,25 @@ export function ReconstructionPage({ initialEventId }: Props) {
             />
             {dragActive && (
               <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-dashed border-primary bg-primary/10 text-sm font-medium">
-                松开以加载 PLY / GLB / 镜头位姿 JSON
+                {t('Drop to load PLY / GLB / camera pose JSON')}
               </div>
             )}
             {emptyScene && (
               <div className="pointer-events-none absolute inset-0 z-[5] flex flex-col items-center justify-center gap-2 text-sm text-zinc-400">
                 <Box className="h-10 w-10 opacity-60" />
-                <div>暂无三维重建结果</div>
+                <div>{t('No 3D reconstruction results')}</div>
                 <div className="text-xs text-zinc-500">
-                  运行包含 `vggt_reconstruct_py` 的流水线，或拖入本地 .ply / .glb / .json 文件
+                  {t('Run a pipeline containing vggt_reconstruct_py, or drop in a local .ply / .glb / .json file')}
                 </div>
               </div>
             )}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-[11px] text-muted-foreground">
             <span className="font-mono truncate">
-              {sourceName ? `当前场景: ${sourceName}` : '未加载场景'}
-              {cameraSource ? ` · 镜头位姿: ${cameraSource}` : ''}
+              {sourceName ? t('Current scene: {name}', { name: sourceName }) : t('No scene loaded')}
+              {cameraSource ? ` · ${t('Camera poses')}: ${cameraSource}` : ''}
             </span>
-            <span>左键旋转 · 右键平移 · 滚轮缩放 · 拖拽文件到画布</span>
+            <span>{t('Left-drag rotate · Right-drag pan · Wheel zoom · Drop files onto the canvas')}</span>
           </div>
         </Card>
 
@@ -562,57 +565,57 @@ export function ReconstructionPage({ initialEventId }: Props) {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm flex items-center gap-1.5">
                 <Box className="h-4 w-4" />
-                重建信息
+                {t('Reconstruction Info')}
               </CardTitle>
               <CardDescription className="text-[11px] font-mono truncate">
-                {selectedEvent ? selectedEvent.id : sourceName || '本地场景'}
+                {selectedEvent ? selectedEvent.id : sourceName || t('Local scene')}
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-2 text-xs">
               {selectedEvent ? (
                 <>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">模型</span>
+                    <span className="text-muted-foreground">{t('Model')}</span>
                     <span className="font-mono truncate">{rec.model || '—'}</span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">设备 / 精度</span>
+                    <span className="text-muted-foreground">{t('Device / Precision')}</span>
                     <span className="font-mono">
                       {rec.device || '—'} / {rec.dtype || '—'}
                     </span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">视图/帧数</span>
+                    <span className="text-muted-foreground">{t('Views / Frames')}</span>
                     <span className="font-mono">
                       {rec.frame_count ?? rec.frame_ids?.length ?? 0}
                       {rec.frame_ids?.length ? ` (${rec.frame_ids.join(', ')})` : ''}
                     </span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">采样点数</span>
+                    <span className="text-muted-foreground">{t('Sampled Points')}</span>
                     <span className="font-mono tabular-nums">{pc.sampled_points ?? 0}</span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">有效总点数</span>
+                    <span className="text-muted-foreground">{t('Total Valid Points')}</span>
                     <span className="font-mono tabular-nums">{pc.total_valid_points ?? 0}</span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">输入尺寸</span>
+                    <span className="text-muted-foreground">{t('Input Size')}</span>
                     <span className="font-mono">
                       {rec.input_size ? `${rec.input_size[1]}×${rec.input_size[0]}` : '—'}
                     </span>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <span className="text-muted-foreground">推理耗时</span>
+                    <span className="text-muted-foreground">{t('Inference Time')}</span>
                     <span className="font-mono tabular-nums">{rec.elapsed_ms ?? 0} ms</span>
                   </div>
                 </>
               ) : (
-                <div className="text-muted-foreground">当前为本地文件预览。</div>
+                <div className="text-muted-foreground">{t('Currently previewing a local file.')}</div>
               )}
               {depthStats.length > 0 && (
                 <div className="pt-2 border-t">
-                  <div className="text-[11px] font-medium mb-1">深度统计</div>
+                  <div className="text-[11px] font-medium mb-1">{t('Depth Statistics')}</div>
                   <div className="space-y-1">
                     {depthStats.slice(0, 8).map((d) => (
                       <div key={d.frame} className="flex justify-between font-mono text-[11px] tabular-nums">
@@ -633,26 +636,26 @@ export function ReconstructionPage({ initialEventId }: Props) {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm flex items-center gap-1.5">
                 <Axis3d className="h-4 w-4" />
-                镜头位姿
+                {t('Camera Poses')}
               </CardTitle>
               <CardDescription className="text-[11px]">
-                OpenCV world-to-camera 约定 · 黄/蓝/红彩色视锥与相机中心轨迹
+                {t('OpenCV world-to-camera convention · yellow/blue/red frustums and camera center trajectory')}
               </CardDescription>
             </CardHeader>
             <CardContent className="p-0">
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead className="text-[11px] h-7">帧</TableHead>
-                    <TableHead className="text-[11px] h-7">位置 (X,Y,Z)</TableHead>
-                    <TableHead className="text-[11px] h-7">内参 fx / cx</TableHead>
+                    <TableHead className="text-[11px] h-7">{t('Frame')}</TableHead>
+                    <TableHead className="text-[11px] h-7">{t('Position (X,Y,Z)')}</TableHead>
+                    <TableHead className="text-[11px] h-7">{t('Intrinsics fx / cx')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {cameraRows.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={3} className="text-[11px] text-muted-foreground">
-                        暂无镜头位姿数据
+                        {t('No camera pose data')}
                       </TableCell>
                     </TableRow>
                   )}
@@ -675,7 +678,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
               </Table>
               {cameraRows.length > 12 && (
                 <div className="border-t px-3 py-1.5 text-[11px] text-muted-foreground">
-                  共 {cameraRows.length} 个镜头，仅显示前 12 个
+                  {t('{count} cameras total, showing the first 12', { count: cameraRows.length })}
                 </div>
               )}
             </CardContent>
@@ -685,12 +688,12 @@ export function ReconstructionPage({ initialEventId }: Props) {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm flex items-center gap-1.5">
                 <Download className="h-4 w-4" />
-                三维 Artifacts
+                {t('3D Artifacts')}
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-1.5">
               {artifacts.length === 0 && (
-                <div className="text-xs text-muted-foreground">暂无关联 Artifact</div>
+                <div className="text-xs text-muted-foreground">{t('No related artifacts')}</div>
               )}
               {artifacts.map((a) => (
                 <div key={`${a.kind}-${a.path}`} className="flex items-center justify-between gap-2">
@@ -700,7 +703,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                         {a.kind}
                       </Badge>
                       {VIEWER_ARTIFACT_KINDS.has(a.kind) && (
-                        <span className="text-[10px] text-muted-foreground">可预览</span>
+                        <span className="text-[10px] text-muted-foreground">{t('Previewable')}</span>
                       )}
                     </div>
                     <div className="text-[10px] font-mono text-muted-foreground truncate">
@@ -715,7 +718,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                       className="h-6 px-2 text-[11px] shrink-0"
                       onClick={() => void handleDownload(a)}
                     >
-                      下载
+                      {t('Download')}
                     </Button>
                   )}
                 </div>
@@ -728,19 +731,19 @@ export function ReconstructionPage({ initialEventId }: Props) {
       {events.length > 0 && (
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm">历史三维重建事件 ({events.length})</CardTitle>
+            <CardTitle className="text-sm">{t('Reconstruction Event History')} ({events.length})</CardTitle>
           </CardHeader>
           <CardContent className="p-0">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="text-xs">时间</TableHead>
-                  <TableHead className="text-xs">事件 ID</TableHead>
-                  <TableHead className="text-xs">模型</TableHead>
-                  <TableHead className="text-xs">帧数</TableHead>
-                  <TableHead className="text-xs">点数</TableHead>
-                  <TableHead className="text-xs">设备</TableHead>
-                  <TableHead className="text-xs text-right">操作</TableHead>
+                  <TableHead className="text-xs">{t('Time')}</TableHead>
+                  <TableHead className="text-xs">{t('Event ID')}</TableHead>
+                  <TableHead className="text-xs">{t('Model')}</TableHead>
+                  <TableHead className="text-xs">{t('Frames')}</TableHead>
+                  <TableHead className="text-xs">{t('Points')}</TableHead>
+                  <TableHead className="text-xs">{t('Device')}</TableHead>
+                  <TableHead className="text-xs text-right">{t('Actions')}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -752,7 +755,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                       className={selectedId === ev.id && !localMode ? 'bg-muted/40' : ''}
                     >
                       <TableCell className="text-xs tabular-nums">
-                        {new Date(ev.timestampMs).toLocaleString()}
+                        {fmtTime(ev.timestampMs)}
                       </TableCell>
                       <TableCell className="text-xs font-mono">{ev.id}</TableCell>
                       <TableCell className="text-xs font-mono">{p.model || '—'}</TableCell>
@@ -773,7 +776,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                             setSelectedId(ev.id)
                           }}
                         >
-                          查看 3D
+                          {t('View 3D')}
                         </Button>
                       </TableCell>
                     </TableRow>

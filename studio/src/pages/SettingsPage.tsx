@@ -33,6 +33,7 @@ import {
   revokeApiKey,
 } from '@/lib/api'
 import { useAuth } from '@/lib/auth-context'
+import { useI18n } from '@/i18n/I18nContext'
 import type { ApiKeyInfo, AuditLogEntry, WorkerInfo } from '@/lib/types'
 
 const ALL_SCOPES = [
@@ -51,6 +52,7 @@ const ALL_SCOPES = [
 ]
 
 export function SettingsPage() {
+  const { t, formatDateTime } = useI18n()
   const { hasScope } = useAuth()
   const [workers, setWorkers] = useState<WorkerInfo[]>([])
   const [keys, setKeys] = useState<ApiKeyInfo[]>([])
@@ -91,29 +93,29 @@ export function SettingsPage() {
         expiresInDays: 90,
       })
       setCreatedKey(res.key ?? null)
-      toast.success(`已创建 API Key: ${res.prefix}`)
+      toast.success(t('Created API Key: {prefix}', { prefix: res.prefix }))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败')
+      toast.error(err instanceof Error ? err.message : t('Create failed'))
     }
   }
 
   const handleRevoke = async (id: string) => {
     try {
       await revokeApiKey(id)
-      toast.success('API Key 已吊销')
+      toast.success(t('API Key revoked'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '吊销失败')
+      toast.error(err instanceof Error ? err.message : t('Revoke failed'))
     }
   }
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">系统设置与节点</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">{t('Settings & Nodes')}</h1>
         <p className="text-sm text-muted-foreground mt-0.5">
-          Worker 集群状态、前缀化 API Key (`framedag_sk_...`)、审计日志与 Prometheus 指标
+          {t('Worker cluster status, prefixed API Keys (framedag_sk_...), audit logs and Prometheus metrics')}
         </p>
       </div>
 
@@ -121,8 +123,8 @@ export function SettingsPage() {
         <TabsList>
           <TabsTrigger value="workers">Workers ({workers.length})</TabsTrigger>
           <TabsTrigger value="keys">API Keys ({keys.length})</TabsTrigger>
-          <TabsTrigger value="audit">审计日志 ({logs.length})</TabsTrigger>
-          <TabsTrigger value="metrics">Prometheus 指标</TabsTrigger>
+          <TabsTrigger value="audit">{t('Audit Logs')} ({logs.length})</TabsTrigger>
+          <TabsTrigger value="metrics">{t('Prometheus Metrics')}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="workers" className="mt-4">
@@ -132,18 +134,18 @@ export function SettingsPage() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Worker ID</TableHead>
-                    <TableHead>gRPC 地址</TableHead>
-                    <TableHead>后端能力</TableHead>
-                    <TableHead>算子数</TableHead>
-                    <TableHead>FPS / 任务</TableHead>
-                    <TableHead>状态</TableHead>
+                    <TableHead>{t('gRPC Address')}</TableHead>
+                    <TableHead>{t('Backend Capabilities')}</TableHead>
+                    <TableHead>{t('Operators')}</TableHead>
+                    <TableHead>{t('FPS / Tasks')}</TableHead>
+                    <TableHead>{t('Status')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {workers.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
-                        暂无注册 Worker
+                        {t('No registered Workers')}
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -164,11 +166,11 @@ export function SettingsPage() {
                         </TableCell>
                         <TableCell className="tabular-nums">{w.operatorCount}</TableCell>
                         <TableCell className="tabular-nums text-xs">
-                          {w.totalFps.toFixed(1)} FPS / {w.activeDeployments} 部署
+                          {w.totalFps.toFixed(1)} FPS / {w.activeDeployments} {t('deployments')}
                         </TableCell>
                         <TableCell>
                           <Badge className={w.status === 'online' ? 'bg-emerald-600 text-white' : ''}>
-                            {w.status === 'online' ? '在线' : '离线'}
+                            {w.status === 'online' ? t('Online') : t('Offline')}
                           </Badge>
                         </TableCell>
                       </TableRow>
@@ -184,8 +186,8 @@ export function SettingsPage() {
           <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-3 space-y-0">
               <div>
-                <CardTitle className="text-base">前缀化 API Keys</CardTitle>
-                <CardDescription>服务端仅保存 SHA-256 哈希，明文仅创建时展示一次</CardDescription>
+                <CardTitle className="text-base">{t('Prefixed API Keys')}</CardTitle>
+                <CardDescription>{t('Only SHA-256 hashes are stored server-side; plaintext is shown once on creation')}</CardDescription>
               </div>
               {hasScope('keys:manage') && (
                 <Button
@@ -197,7 +199,7 @@ export function SettingsPage() {
                   }}
                 >
                   <Plus className="h-3.5 w-3.5 mr-1.5" />
-                  新建 Key
+                  {t('New Key')}
                 </Button>
               )}
             </CardHeader>
@@ -205,18 +207,18 @@ export function SettingsPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>名称</TableHead>
-                    <TableHead>前缀</TableHead>
+                    <TableHead>{t('Name')}</TableHead>
+                    <TableHead>{t('Prefix')}</TableHead>
                     <TableHead>Scopes</TableHead>
-                    <TableHead>状态</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
+                    <TableHead>{t('Status')}</TableHead>
+                    <TableHead className="text-right">{t('Actions')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {keys.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
-                        暂无 API Key
+                        {t('No API Keys')}
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -235,7 +237,7 @@ export function SettingsPage() {
                         </TableCell>
                         <TableCell>
                           <Badge variant={k.revoked ? 'destructive' : 'secondary'}>
-                            {k.revoked ? '已吊销' : '有效'}
+                            {k.revoked ? t('Revoked') : t('Active')}
                           </Badge>
                         </TableCell>
                         <TableCell className="text-right">
@@ -265,18 +267,18 @@ export function SettingsPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>时间</TableHead>
-                    <TableHead>操作者</TableHead>
-                    <TableHead>动作</TableHead>
-                    <TableHead>资源</TableHead>
-                    <TableHead>结果</TableHead>
+                    <TableHead>{t('Time')}</TableHead>
+                    <TableHead>{t('Actor')}</TableHead>
+                    <TableHead>{t('Action')}</TableHead>
+                    <TableHead>{t('Resource')}</TableHead>
+                    <TableHead>{t('Result')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {logs.map((l) => (
                     <TableRow key={l.id}>
                       <TableCell className="text-xs font-mono tabular-nums">
-                        {new Date(l.createdAt).toLocaleString()}
+                        {formatDateTime(l.createdAt)}
                       </TableCell>
                       <TableCell className="text-xs">
                         {l.actor} <span className="text-muted-foreground">({l.actorType})</span>
@@ -305,7 +307,7 @@ export function SettingsPage() {
             </CardHeader>
             <CardContent>
               <pre className="rounded-lg bg-muted/50 p-4 text-xs font-mono whitespace-pre-wrap overflow-x-auto">
-                {metricsRaw || '暂无指标'}
+                {metricsRaw || t('No metrics')}
               </pre>
             </CardContent>
           </Card>
@@ -317,9 +319,9 @@ export function SettingsPage() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <KeyRound className="h-4 w-4" />
-              新建 Scoped API Key
+              {t('New Scoped API Key')}
             </DialogTitle>
-            <DialogDescription>创建后明文密钥仅显示一次，请妥善保存。</DialogDescription>
+            <DialogDescription>{t('The plaintext key is shown only once after creation; store it securely.')}</DialogDescription>
           </DialogHeader>
 
           {createdKey ? (
@@ -329,21 +331,21 @@ export function SettingsPage() {
                 <CopyButton value={createdKey} />
               </div>
               <DialogFooter>
-                <Button onClick={() => setCreateOpen(false)}>完成</Button>
+                <Button onClick={() => setCreateOpen(false)}>{t('Done')}</Button>
               </DialogFooter>
             </div>
           ) : (
             <div className="space-y-4">
               <div className="space-y-1.5">
-                <Label>名称</Label>
+                <Label>{t('Name')}</Label>
                 <Input
-                  placeholder="例如: edge-camera-sync"
+                  placeholder={t('e.g. edge-camera-sync')}
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                 />
               </div>
               <div className="space-y-2">
-                <Label>授权 Scopes</Label>
+                <Label>{t('Granted Scopes')}</Label>
                 <div className="grid grid-cols-2 gap-2 max-h-[240px] overflow-y-auto rounded-md border p-2.5">
                   {ALL_SCOPES.map((s) => (
                     <label key={s} className="flex items-center gap-2 text-xs font-mono cursor-pointer">
@@ -359,9 +361,9 @@ export function SettingsPage() {
               </div>
               <DialogFooter>
                 <Button variant="outline" onClick={() => setCreateOpen(false)}>
-                  取消
+                  {t('Cancel')}
                 </Button>
-                <Button onClick={() => void handleCreateKey()}>创建密钥</Button>
+                <Button onClick={() => void handleCreateKey()}>{t('Create Key')}</Button>
               </DialogFooter>
             </div>
           )}

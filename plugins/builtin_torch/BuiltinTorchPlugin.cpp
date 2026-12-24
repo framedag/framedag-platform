@@ -206,21 +206,21 @@ int torchProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 FRAMEDAG_TYPED_WRAPPER(torch_cls, torchCreate, torchConfigure, torchProcess, torchDestroy)
 
 static const FrameDAGNodePort kTorchClsIn[] = {
-    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
-    FRAMEDAG_PORT_PARAM("model_id", "String", "模型 ID", "\"\"", "{}", "{}"),
-    FRAMEDAG_PORT_PARAM("model_path", "String", "LibTorch 模型路径", "\"\"", "{}", "{}"),
-    FRAMEDAG_PORT_PARAM("architecture", "String", "模型架构", "\"small_cnn_classifier\"", "{}", "{}"),
-    FRAMEDAG_PORT_PARAM("input_size", "Int", "输入尺寸", "32", R"({"minimum":8,"maximum":1024})", "{}"),
-    FRAMEDAG_PORT_PARAM("num_classes", "Int", "类别数", "2", R"({"minimum":2,"maximum":10000})", "{}"),
-    FRAMEDAG_PORT_PARAM("labels", "Json", "类别标签", "[]", "{}", R"({"widget":"textarea"})"),
-    FRAMEDAG_PORT_PARAM("device", "Enum", "推理设备", "\"auto\"", R"({"enum":["auto","cpu","cuda"]})", R"({"widget":"select"})"),
+    FRAMEDAG_PORT_FRAME_IN("frame", "Frame"),
+    FRAMEDAG_PORT_PARAM("model_id", "String", "Model ID", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("model_path", "String", "LibTorch Model Path", "\"\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("architecture", "String", "Model Architecture", "\"small_cnn_classifier\"", "{}", "{}"),
+    FRAMEDAG_PORT_PARAM("input_size", "Int", "Input Size", "32", R"({"minimum":8,"maximum":1024})", "{}"),
+    FRAMEDAG_PORT_PARAM("num_classes", "Int", "Num Classes", "2", R"({"minimum":2,"maximum":10000})", "{}"),
+    FRAMEDAG_PORT_PARAM("labels", "Json", "Class Labels", "[]", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_PARAM("device", "Enum", "Inference Device", "\"auto\"", R"({"enum":["auto","cpu","cuda"]})", R"({"widget":"select"})"),
 };
-static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "Frame")};
 
 static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        "torch.classifier", "LibTorch 图像分类", "ai_infer", "cpp",
-        "LibTorch C++ 原生分类模型 / TorchScript 分类推理", "none",
+        "torch.classifier", "LibTorch Image Classification", "ai_infer", "cpp",
+        "Native LibTorch C++ classifier / TorchScript classification inference", "none",
         kTorchClsIn, std::size(kTorchClsIn), kFrameOut, std::size(kFrameOut),
         torch_clsTypedCreate, torch_clsTypedConfigure, torch_clsTypedConfigure,
         torch_clsTypedProcess, torch_clsTypedDestroy, torch_clsTypedRelease,

@@ -31,12 +31,8 @@ import {
   fetchDatasets,
   fetchTrainingJobs,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type { DatasetInfo, TrainingJobInfo } from '@/lib/types'
-
-function fmtTime(ms?: number) {
-  if (!ms) return '-'
-  return new Date(ms).toLocaleString()
-}
 
 function jobBadgeVariant(status: string): 'default' | 'secondary' | 'destructive' | 'outline' {
   if (status === 'succeeded') return 'default'
@@ -46,6 +42,8 @@ function jobBadgeVariant(status: string): 'default' | 'secondary' | 'destructive
 }
 
 export function TrainingPage() {
+  const { t, formatDateTime } = useI18n()
+  const fmtTime = (ms?: number) => (ms ? formatDateTime(ms) : '-')
   const [datasets, setDatasets] = useState<DatasetInfo[]>([])
   const [jobs, setJobs] = useState<TrainingJobInfo[]>([])
   const [loading, setLoading] = useState(false)
@@ -81,11 +79,11 @@ export function TrainingPage() {
         setSelectedDatasetId(ds[0].id)
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载训练数据失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load training data'))
     } finally {
       setLoading(false)
     }
-  }, [selectedDatasetId])
+  }, [selectedDatasetId, t])
 
   useEffect(() => {
     void load()
@@ -113,15 +111,15 @@ export function TrainingPage() {
 
   const handleDatasetSubmit = async () => {
     if (!dsName.trim()) {
-      toast.error('请输入数据集名称')
+      toast.error(t('Please enter a dataset name'))
       return
     }
     if (labels.length < 2) {
-      toast.error('至少需要两个标签')
+      toast.error(t('At least two labels are required'))
       return
     }
     if (files.length < 2) {
-      toast.error('请至少选择 2 张图片')
+      toast.error(t('Select at least 2 images'))
       return
     }
     setSubmitting(true)
@@ -138,7 +136,7 @@ export function TrainingPage() {
                   imageBase64: raw.includes(',') ? raw.split(',')[1] : raw,
                 })
               }
-              reader.onerror = () => reject(new Error('读取图片失败'))
+              reader.onerror = () => reject(new Error(t('Failed to read image')))
               reader.readAsDataURL(item.file)
             }),
         ),
@@ -149,11 +147,11 @@ export function TrainingPage() {
         labels,
         samples,
       })
-      toast.success(`数据集已创建（${samples.length} 个样本）`)
+      toast.success(t('Dataset created ({count} samples)', { count: samples.length }))
       setDatasetOpen(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建数据集失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to create dataset'))
     } finally {
       setSubmitting(false)
     }
@@ -162,22 +160,22 @@ export function TrainingPage() {
   const handleDatasetDelete = async (ds: DatasetInfo) => {
     try {
       await deleteDataset(ds.id)
-      toast.success(`已删除数据集 ${ds.name}`)
+      toast.success(t('Deleted dataset {name}', { name: ds.name }))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('Delete failed'))
     }
   }
 
   const handleCreateJob = async () => {
     if (!selectedDatasetId) {
-      toast.error('请先选择数据集')
+      toast.error(t('Select a dataset first'))
       return
     }
     setSubmitting(true)
     try {
       const job = await createTrainingJob({
-        name: `${modelName || 'classifier'} 训练`,
+        name: t('{name} training', { name: modelName || 'classifier' }),
         datasetId: selectedDatasetId,
         modelName: modelName.trim() || 'trained-classifier',
         config: {
@@ -192,10 +190,10 @@ export function TrainingPage() {
           modelName: modelName.trim() || 'trained-classifier',
         },
       })
-      toast.success(`训练任务已提交: ${job.id}`)
+      toast.success(t('Training job submitted: {id}', { id: job.id }))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '提交训练任务失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to submit training job'))
     } finally {
       setSubmitting(false)
     }
@@ -204,10 +202,10 @@ export function TrainingPage() {
   const handleCancelJob = async (job: TrainingJobInfo) => {
     try {
       await cancelTrainingJob(job.id)
-      toast.success('已请求取消训练任务')
+      toast.success(t('Training job cancellation requested'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '取消失败')
+      toast.error(err instanceof Error ? err.message : t('Cancel failed'))
     }
   }
 
@@ -216,18 +214,18 @@ export function TrainingPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
-            <GraduationCap className="h-6 w-6" /> 训练工作流
+            <GraduationCap className="h-6 w-6" /> {t('Training Workflows')}
           </h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            数据集 → LibTorch 分类模型训练 → 指标/模型注册 → 部署为 torch.classifier 推理工作流
+            {t('Dataset → LibTorch classification training → metrics/model registration → deploy as torch.classifier inference workflow')}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> 刷新
+            <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> {t('Refresh')}
           </Button>
           <Button size="sm" onClick={openDatasetDialog}>
-            <Plus className="h-3.5 w-3.5 mr-1.5" /> 新建数据集
+            <Plus className="h-3.5 w-3.5 mr-1.5" /> {t('New Dataset')}
           </Button>
         </div>
       </div>
@@ -236,17 +234,17 @@ export function TrainingPage() {
         <Card className="xl:col-span-5">
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
-              <Database className="h-4 w-4" /> 数据集 ({datasets.length})
+              <Database className="h-4 w-4" /> {t('Datasets')} ({datasets.length})
             </CardTitle>
-            <CardDescription>当前实现支持图像分类数据集（图像 + 标签）</CardDescription>
+            <CardDescription>{t('Image classification datasets (image + label) are supported')}</CardDescription>
           </CardHeader>
           <CardContent className="p-0">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>名称</TableHead>
-                  <TableHead>标签</TableHead>
-                  <TableHead className="text-right">样本</TableHead>
+                  <TableHead>{t('Name')}</TableHead>
+                  <TableHead>{t('Labels')}</TableHead>
+                  <TableHead className="text-right">{t('Samples')}</TableHead>
                   <TableHead className="w-[60px]" />
                 </TableRow>
               </TableHeader>
@@ -281,7 +279,7 @@ export function TrainingPage() {
                 {datasets.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-8">
-                      暂无数据集，请先新建数据集
+                      {t('No datasets yet. Create one first.')}
                     </TableCell>
                   </TableRow>
                 )}
@@ -293,22 +291,22 @@ export function TrainingPage() {
         <Card className="xl:col-span-7">
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
-              <Play className="h-4 w-4" /> 新建 LibTorch 训练任务
+              <Play className="h-4 w-4" /> {t('New LibTorch Training Job')}
             </CardTitle>
             <CardDescription>
-              训练完成后模型自动注册到模型库，可在流程编排中使用 torch.classifier 节点
+              {t('The trained model is automatically registered in the model library and can be used with the torch.classifier node in Pipeline Studio')}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
               <div className="col-span-2 space-y-1.5">
-                <Label className="text-xs">数据集</Label>
+                <Label className="text-xs">{t('Dataset')}</Label>
                 <select
                   className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
                   value={selectedDatasetId}
                   onChange={(e) => setSelectedDatasetId(e.target.value)}
                 >
-                  <option value="">选择数据集...</option>
+                  <option value="">{t('Select a dataset...')}</option>
                   {datasets.map((ds) => (
                     <option key={ds.id} value={ds.id}>
                       {ds.name} ({ds.sampleCount ?? 0})
@@ -317,7 +315,7 @@ export function TrainingPage() {
                 </select>
               </div>
               <div className="col-span-2 space-y-1.5">
-                <Label className="text-xs">模型名称</Label>
+                <Label className="text-xs">{t('Model Name')}</Label>
                 <Input value={modelName} onChange={(e) => setModelName(e.target.value)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
@@ -329,29 +327,29 @@ export function TrainingPage() {
                 <Input type="number" value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value) || 1)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">输入尺寸</Label>
+                <Label className="text-xs">{t('Input Size')}</Label>
                 <Input type="number" value={inputSize} onChange={(e) => setInputSize(Number(e.target.value) || 8)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">学习率</Label>
+                <Label className="text-xs">{t('Learning Rate')}</Label>
                 <Input type="number" step="any" value={learningRate} onChange={(e) => setLearningRate(Number(e.target.value) || 0.001)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">验证集比例</Label>
+                <Label className="text-xs">{t('Validation Split')}</Label>
                 <Input type="number" step="0.05" min="0" max="0.8" value={valRatio} onChange={(e) => setValRatio(Number(e.target.value))} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">随机种子</Label>
+                <Label className="text-xs">{t('Random Seed')}</Label>
                 <Input type="number" value={seed} onChange={(e) => setSeed(Number(e.target.value) || 0)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">训练设备</Label>
+                <Label className="text-xs">{t('Training Device')}</Label>
                 <select
                   className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
                   value={device}
                   onChange={(e) => setDevice(e.target.value)}
                 >
-                  <option value="auto">auto (优先 GPU)</option>
+                  <option value="auto">{t('auto (prefer GPU)')}</option>
                   <option value="cuda">CUDA GPU</option>
                   <option value="cpu">CPU</option>
                 </select>
@@ -359,12 +357,11 @@ export function TrainingPage() {
             </div>
             <div className="flex justify-end">
               <Button size="sm" onClick={() => void handleCreateJob()} disabled={submitting || !selectedDatasetId}>
-                <Play className="h-3.5 w-3.5 mr-1.5" /> 提交训练任务
+                <Play className="h-3.5 w-3.5 mr-1.5" /> {t('Submit Training Job')}
               </Button>
             </div>
             <div className="rounded-md border bg-muted/30 p-3 text-[11px] text-muted-foreground">
-              默认训练工作流：dataset.version → dataset.split → torch.classifier / torch.cross_entropy /
-              torch.adamw → train.fit → torch.evaluate → model.register
+              {t('Default training workflow: dataset.version → dataset.split → torch.classifier / torch.cross_entropy / torch.adamw → train.fit → torch.evaluate → model.register')}
             </div>
           </CardContent>
         </Card>
@@ -372,18 +369,18 @@ export function TrainingPage() {
 
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">训练任务 ({jobs.length})</CardTitle>
-          <CardDescription>由独立 framedag_trainer 进程使用 LibTorch 执行，自动刷新进度</CardDescription>
+          <CardTitle className="text-base">{t('Training Jobs')} ({jobs.length})</CardTitle>
+          <CardDescription>{t('Executed by the standalone framedag_trainer process using LibTorch with auto-refreshed progress')}</CardDescription>
         </CardHeader>
         <CardContent className="p-0">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>任务</TableHead>
-                <TableHead>状态</TableHead>
-                <TableHead>进度</TableHead>
-                <TableHead>指标</TableHead>
-                <TableHead>模型</TableHead>
+                <TableHead>{t('Job')}</TableHead>
+                <TableHead>{t('Status')}</TableHead>
+                <TableHead>{t('Progress')}</TableHead>
+                <TableHead>{t('Metrics')}</TableHead>
+                <TableHead>{t('Model')}</TableHead>
                 <TableHead className="w-[100px]" />
               </TableRow>
             </TableHeader>
@@ -430,7 +427,7 @@ export function TrainingPage() {
                             void handleCancelJob(job)
                           }}
                         >
-                          <Ban className="h-3 w-3 mr-1" /> 取消
+                          <Ban className="h-3 w-3 mr-1" /> {t('Cancel')}
                         </Button>
                       )}
                     </TableCell>
@@ -440,7 +437,7 @@ export function TrainingPage() {
               {jobs.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={6} className="text-center text-xs text-muted-foreground py-8">
-                    暂无训练任务
+                    {t('No training jobs')}
                   </TableCell>
                 </TableRow>
               )}
@@ -452,26 +449,26 @@ export function TrainingPage() {
       <Dialog open={datasetOpen} onOpenChange={setDatasetOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>新建分类数据集</DialogTitle>
-            <DialogDescription>上传图像并为每张图像指定标签</DialogDescription>
+            <DialogTitle>{t('New Classification Dataset')}</DialogTitle>
+            <DialogDescription>{t('Upload images and assign a label to each image')}</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">数据集名称</Label>
+                <Label className="text-xs">{t('Dataset Name')}</Label>
                 <Input value={dsName} onChange={(e) => setDsName(e.target.value)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">标签（逗号分隔）</Label>
+                <Label className="text-xs">{t('Labels (comma-separated)')}</Label>
                 <Input value={dsLabels} onChange={(e) => setDsLabels(e.target.value)} className="h-8 text-xs" />
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">描述</Label>
+              <Label className="text-xs">{t('Description')}</Label>
               <Input value={dsDescription} onChange={(e) => setDsDescription(e.target.value)} className="h-8 text-xs" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">选择图像文件</Label>
+              <Label className="text-xs">{t('Select Image Files')}</Label>
               <input
                 type="file"
                 accept="image/*"
@@ -506,17 +503,17 @@ export function TrainingPage() {
                   </div>
                 ))}
                 {files.length === 0 && (
-                  <div className="text-[11px] text-muted-foreground py-8 text-center">尚未选择图片</div>
+                  <div className="text-[11px] text-muted-foreground py-8 text-center">{t('No images selected')}</div>
                 )}
               </div>
             </ScrollArea>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDatasetOpen(false)}>
-              取消
+              {t('Cancel')}
             </Button>
             <Button onClick={() => void handleDatasetSubmit()} disabled={submitting}>
-              {submitting ? '创建中...' : '创建数据集'}
+              {submitting ? t('Creating...') : t('Create Dataset')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -525,10 +522,10 @@ export function TrainingPage() {
       <Dialog open={detailJob !== null} onOpenChange={(open) => !open && setDetailJob(null)}>
         <DialogContent className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle>训练任务详情 · {detailJob?.name}</DialogTitle>
+            <DialogTitle>{t('Training Job Details')} · {detailJob?.name}</DialogTitle>
             <DialogDescription>
               {detailJob?.id} · {detailJob?.status}
-              {detailJob?.modelId ? ` · 模型 ${detailJob.modelId}` : ''}
+              {detailJob?.modelId ? ` · ${t('Model')} ${detailJob.modelId}` : ''}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -536,20 +533,20 @@ export function TrainingPage() {
               {JSON.stringify(detailJob?.metrics ?? {}, null, 2)}
             </div>
             <div className="space-y-1">
-              <Label className="text-xs">日志</Label>
+              <Label className="text-xs">{t('Logs')}</Label>
               <ScrollArea className="h-[220px] rounded-md border bg-zinc-950 p-3">
                 <pre className="text-[11px] font-mono text-zinc-200 whitespace-pre-wrap">
-                  {detailJob?.logs || '暂无日志'}
+                  {detailJob?.logs || t('No logs')}
                 </pre>
               </ScrollArea>
             </div>
             <div className="space-y-1">
-              <Label className="text-xs">输出目录</Label>
+              <Label className="text-xs">{t('Output Directory')}</Label>
               <div className="font-mono text-[11px] text-muted-foreground break-all">
                 {detailJob?.outputDir || '-'}
               </div>
               <div className="text-[11px] text-muted-foreground">
-                创建 {fmtTime(detailJob?.createdAt)} · 开始 {fmtTime(detailJob?.startedAt)} · 结束{' '}
+                {t('Created')} {fmtTime(detailJob?.createdAt)} · {t('Started')} {fmtTime(detailJob?.startedAt)} · {t('Finished')}{' '}
                 {fmtTime(detailJob?.finishedAt)}
               </div>
             </div>

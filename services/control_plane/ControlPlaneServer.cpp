@@ -696,7 +696,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
                 const std::string devId = "dev_gb_" + framedag_auth::randomHex(4);
                 if (!m_store.insertDevice({
                         {"id", devId},
-                        {"name", "国标设备 " + sess.gbDeviceId},
+                        {"name", "GB Device " + sess.gbDeviceId},
                         {"protocol", "gb28181"},
                         {"vendor", "GB28181"},
                         {"model", "GB/T 28181"},
@@ -3535,7 +3535,7 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
                                       : buildDefaultTrainingWorkflow(config);
         const std::string modelName =
             body.value("modelName", config.value("modelName", std::string("trained-classifier")));
-        const std::string name = body.value("name", "训练任务 " + id);
+        const std::string name = body.value("name", "Training Job " + id);
         const auto outDir = std::filesystem::absolute(
             std::filesystem::path(m_cfg.dataDir) / "training_jobs" / id);
         std::error_code ec;
@@ -5082,7 +5082,7 @@ bool ControlPlaneServer::handleDeviceRoutes(RequestContext& rc) {
         if (!m_store.replaceDeviceChannels(id, nlohmann::json::array({{
             {"channelNo", 1},
             {"externalId", proto == "gb28181" ? body.value("gbDeviceId", "1") : "1"},
-            {"name", body.value("name", id) + " 通道 1"},
+            {"name", body.value("name", id) + " Channel 1"},
             {"status", "online"},
             {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
             {"profiles", profs},
@@ -5160,7 +5160,7 @@ bool ControlPlaneServer::handleDeviceRoutes(RequestContext& rc) {
                     if (!m_store.replaceDeviceChannels(devId, nlohmann::json::array({{
                         {"channelNo", 1},
                         {"externalId", proto == "gb28181" ? gbId : "1"},
-                        {"name", doc.value("name", devId) + " 通道 1"},
+                        {"name", doc.value("name", devId) + " Channel 1"},
                         {"status", "online"},
                         {"ptzSupported", proto == "hik_sadp" || proto == "onvif" || proto == "gb28181"},
                         {"profiles", nlohmann::json::array({{
@@ -5185,7 +5185,7 @@ bool ControlPlaneServer::handleDeviceRoutes(RequestContext& rc) {
                                                                               : "rtsp";
                             if (!m_store.insertStream({
                                 {"id", sid},
-                                {"name", ch.value("name", sid) + " (主码流)"},
+                                {"name", ch.value("name", sid) + " (Main Stream)"},
                                 {"protocol", sProto},
                                 {"uri", prof.value("uri", "")},
                                 {"ingestMode", sProto == "gb28181" ? "push" : "pull"},
@@ -5414,7 +5414,7 @@ bool ControlPlaneServer::handleDeviceRoutes(RequestContext& rc) {
                                                               : "rtsp";
             const std::string sid = body.value("id", "str_" + framedag_auth::randomHex(5));
             const std::string sName = body.value(
-                "name", ch->value("name", sid) + (wantProfile == "sub" ? " (子码流)" : " (主码流)"));
+                "name", ch->value("name", sid) + (wantProfile == "sub" ? " (Sub Stream)" : " (Main Stream)"));
             if (!m_store.insertStream({
                 {"id", sid},
                 {"name", sName},

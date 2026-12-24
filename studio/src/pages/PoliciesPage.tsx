@@ -44,6 +44,7 @@ import {
   simulatePolicy,
   updatePolicy,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type {
   ActivationPolicyInfo,
   DeploymentInfo,
@@ -54,7 +55,6 @@ import type {
   TriggerLogEntry,
 } from '@/lib/types'
 
-const DAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const HOURS = Array.from({ length: 24 }, (_, i) => i)
 
 function createEmptyGrid(): boolean[][] {
@@ -119,26 +119,28 @@ function toDatetimeLocalValue(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-function activationBadge(state: string) {
+function activationBadge(state: string, translate: (key: string) => string) {
   switch (state.toUpperCase()) {
     case 'ACTIVE':
-      return <Badge className="bg-emerald-600 text-white">ACTIVE · 生效中</Badge>
+      return <Badge className="bg-emerald-600 text-white">ACTIVE · {translate('Active')}</Badge>
     case 'MANUAL_FORCE_ON':
     case 'FORCED_ON':
-      return <Badge className="bg-sky-600 text-white">MANUAL_FORCE_ON · 强制开启</Badge>
+      return <Badge className="bg-sky-600 text-white">MANUAL_FORCE_ON · {translate('Forced On')}</Badge>
     case 'STANDBY':
-      return <Badge className="bg-amber-500 text-white">STANDBY · 待机</Badge>
+      return <Badge className="bg-amber-500 text-white">STANDBY · {translate('Standby')}</Badge>
     case 'MANUAL_SUPPRESSED':
     case 'SUPPRESSED':
-      return <Badge variant="secondary">MANUAL_SUPPRESSED · 维护静默</Badge>
+      return <Badge variant="secondary">MANUAL_SUPPRESSED · {translate('Maintenance Muted')}</Badge>
     case 'SUSPENDED_OFFLINE':
-      return <Badge variant="destructive">SUSPENDED_OFFLINE · 离线挂起</Badge>
+      return <Badge variant="destructive">SUSPENDED_OFFLINE · {translate('Suspended Offline')}</Badge>
     default:
       return <Badge variant="outline">{state}</Badge>
   }
 }
 
 export function PoliciesPage() {
+  const { t, formatTime } = useI18n()
+  const dayLabels = [t('Mon'), t('Tue'), t('Wed'), t('Thu'), t('Fri'), t('Sat'), t('Sun')]
   const [policies, setPolicies] = useState<ActivationPolicyInfo[]>([])
   const [streams, setStreams] = useState<StreamInfo[]>([])
   const [deployments, setDeployments] = useState<DeploymentInfo[]>([])
@@ -225,10 +227,10 @@ export function PoliciesPage() {
           }
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '加载生效策略失败')
+        toast.error(err instanceof Error ? err.message : t('Failed to load activation policies'))
       }
     },
-    [isNew, loadIntoDraft, selectedId],
+    [isNew, loadIntoDraft, selectedId, t],
   )
 
   useEffect(() => {
@@ -247,7 +249,7 @@ export function PoliciesPage() {
     setIsNew(true)
     setSelectedId('')
     setDraftId(nid)
-    setName('新建生效策略')
+    setName(t('New Activation Policy'))
     setDescription('')
     setTimezone('UTC+8')
     setActionMode('compute_gate')
@@ -277,7 +279,7 @@ export function PoliciesPage() {
     for (const r of extraRules) rules.push(r)
     return {
       id: draftId.trim() || `pol-${Date.now()}`,
-      name: name.trim() || '未命名策略',
+      name: name.trim() || t('Unnamed Policy'),
       description: description.trim(),
       timezone: timezone.trim() || 'UTC+8',
       action_mode: actionMode,
@@ -295,11 +297,11 @@ export function PoliciesPage() {
       const saved = isNew
         ? await createPolicy(payload)
         : await updatePolicy(payload.id, payload)
-      toast.success(isNew ? `已创建策略 ${saved.name}` : `已保存策略 ${saved.name}`)
+      toast.success(isNew ? t('Created policy {name}', { name: saved.name }) : t('Saved policy {name}', { name: saved.name }))
       await loadAll(true)
       loadIntoDraft(saved)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存策略失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to save policy'))
     } finally {
       setSaving(false)
     }
@@ -307,15 +309,15 @@ export function PoliciesPage() {
 
   const handleDelete = async () => {
     if (isNew || !selectedId) return
-    if (!window.confirm(`确定删除策略「${name}」吗？`)) return
+    if (!window.confirm(t('Delete policy "{name}"?', { name }))) return
     try {
       await deletePolicy(selectedId)
-      toast.success(`已删除策略 ${name}`)
+      toast.success(t('Deleted policy {name}', { name }))
       setSelectedId('')
       setIsNew(false)
       await loadAll(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除策略失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to delete policy'))
     }
   }
 
@@ -385,7 +387,7 @@ export function PoliciesPage() {
       })
       setSimResult(res)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '模拟评估失败')
+      toast.error(err instanceof Error ? err.message : t('Simulation evaluation failed'))
     } finally {
       setSimulating(false)
     }
@@ -393,7 +395,7 @@ export function PoliciesPage() {
 
   const handleFireTrigger = async () => {
     if (!trigType.trim()) {
-      toast.error('请填写触发事件类型')
+      toast.error(t('Please enter a trigger event type'))
       return
     }
     setFiring(true)
@@ -406,12 +408,15 @@ export function PoliciesPage() {
         payload: { test: true, sentFrom: 'PoliciesPage' },
       })
       toast.success(
-        `已触发 ${res.eventType}（命中 ${res.matchedDeployments.length} 个部署实例）`,
+        t('Triggered {eventType} ({count} deployments matched)', {
+          eventType: res.eventType,
+          count: res.matchedDeployments.length,
+        }),
       )
       const history = await fetchTriggerHistory(30)
       setTriggers(history)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '触发失败')
+      toast.error(err instanceof Error ? err.message : t('Trigger failed'))
     } finally {
       setFiring(false)
     }
@@ -427,9 +432,9 @@ export function PoliciesPage() {
       await navigator.clipboard.writeText(curlSnippet)
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
-      toast.success('已复制 Webhook curl 命令')
+      toast.success(t('Webhook curl command copied'))
     } catch {
-      toast.error('复制失败')
+      toast.error(t('Copy failed'))
     }
   }
 
@@ -442,19 +447,19 @@ export function PoliciesPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">算法生效策略</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('Activation Policies')}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            配置 7×24 时间窗、Webhook/PLC 外部事件、运动侦测预触发、上游级联与 Dry-Run 仿真
+            {t('Configure 7×24 schedules, Webhook/PLC external events, motion pre-triggers, upstream cascading and Dry-Run simulation')}
           </p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={() => void loadAll(true)}>
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            刷新
+            {t('Refresh')}
           </Button>
           <Button size="sm" onClick={startNewPolicy}>
             <Plus className="h-3.5 w-3.5 mr-1.5" />
-            新建策略
+            {t('New Policy')}
           </Button>
         </div>
       </div>
@@ -463,7 +468,7 @@ export function PoliciesPage() {
         {/* Left Policy List */}
         <Card className="lg:col-span-3">
           <CardHeader className="py-3 px-4">
-            <CardTitle className="text-sm">策略列表 ({policies.length})</CardTitle>
+            <CardTitle className="text-sm">{t('Policies')} ({policies.length})</CardTitle>
           </CardHeader>
           <CardContent className="p-2">
             <div className="space-y-1.5 max-h-[520px] overflow-y-auto pr-1">
@@ -488,15 +493,15 @@ export function PoliciesPage() {
                     </div>
                     <div className="mt-1 flex min-w-0 items-center justify-between gap-2 text-[11px] text-muted-foreground">
                       <span className="min-w-0 flex-1 font-mono truncate">{p.id}</span>
-                      <span className="shrink-0">{p.rules.length} 条规则</span>
+                      <span className="shrink-0">{t('{count} rules', { count: p.rules.length })}</span>
                     </div>
                   </button>
                 )
               })}
               {isNew && (
                 <div className="rounded-md border border-dashed p-2.5 bg-accent/40 text-xs">
-                  <div className="font-medium">● {name || '新建生效策略'}</div>
-                  <div className="font-mono text-muted-foreground mt-0.5">{draftId}（未保存）</div>
+                  <div className="font-medium">● {name || t('New Activation Policy')}</div>
+                  <div className="font-mono text-muted-foreground mt-0.5">{t('{id} (unsaved)', { id: draftId })}</div>
                 </div>
               )}
             </div>
@@ -511,7 +516,7 @@ export function PoliciesPage() {
               <div>
                 <CardTitle className="text-base flex items-center gap-2">
                   <CalendarClock className="h-4 w-4" />
-                  基础配置
+                  {t('Basic Configuration')}
                 </CardTitle>
                 <CardDescription className="text-xs font-mono mt-0.5">{draftId}</CardDescription>
               </div>
@@ -519,23 +524,23 @@ export function PoliciesPage() {
                 {!isNew && selectedId && (
                   <Button variant="ghost" size="sm" className="text-destructive" onClick={() => void handleDelete()}>
                     <Trash2 className="h-3.5 w-3.5 mr-1" />
-                    删除
+                    {t('Delete')}
                   </Button>
                 )}
                 <Button size="sm" onClick={() => void handleSave()} disabled={saving}>
                   <Save className="h-3.5 w-3.5 mr-1.5" />
-                  {saving ? '保存中...' : '保存策略'}
+                  {saving ? t('Saving...') : t('Save Policy')}
                 </Button>
               </div>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <Label className="text-xs">策略名称</Label>
+                  <Label className="text-xs">{t('Policy Name')}</Label>
                   <Input value={name} onChange={(e) => setName(e.target.value)} className="h-8 text-xs" />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">时区</Label>
+                  <Label className="text-xs">{t('Timezone')}</Label>
                   <Select value={timezone} onValueChange={setTimezone}>
                     <SelectTrigger className="h-8 text-xs">
                       <SelectValue />
@@ -552,7 +557,7 @@ export function PoliciesPage() {
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">规则组合逻辑</Label>
+                  <Label className="text-xs">{t('Rule Combinator')}</Label>
                   <Select
                     value={logic}
                     onValueChange={(v) => setLogic(v === 'ALL' ? 'ALL' : v === 'NOT' ? 'NOT' : 'ANY')}
@@ -561,9 +566,9 @@ export function PoliciesPage() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="ANY">ANY（任一命中即生效）</SelectItem>
-                      <SelectItem value="ALL">ALL（全部命中才生效）</SelectItem>
-                      <SelectItem value="NOT">NOT（反选 / 排除时段）</SelectItem>
+                      <SelectItem value="ANY">{t('ANY (active if any rule matches)')}</SelectItem>
+                      <SelectItem value="ALL">{t('ALL (active only if all rules match)')}</SelectItem>
+                      <SelectItem value="NOT">{t('NOT (negate / exclude windows)')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -571,7 +576,7 @@ export function PoliciesPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div className="space-y-1.5 sm:col-span-2">
-                  <Label className="text-xs">生效模式 (Action Mode)</Label>
+                  <Label className="text-xs">{t('Action Mode')}</Label>
                   <Select
                     value={actionMode}
                     onValueChange={(v) =>
@@ -584,14 +589,14 @@ export function PoliciesPage() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="compute_gate">compute_gate · 算力门控（非生效期跳过推理）</SelectItem>
-                      <SelectItem value="fps_profile">fps_profile · 动态帧率（待机降频）</SelectItem>
-                      <SelectItem value="alert_gate">alert_gate · 告警门控（照常推理静默告警）</SelectItem>
+                      <SelectItem value="compute_gate">{t('compute_gate · Compute gate (skip inference outside active windows)')}</SelectItem>
+                      <SelectItem value="fps_profile">{t('fps_profile · Dynamic FPS (lower FPS on standby)')}</SelectItem>
+                      <SelectItem value="alert_gate">{t('alert_gate · Alert gate (keep inferring but mute alerts)')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">生效帧率 (FPS)</Label>
+                  <Label className="text-xs">{t('Active FPS')}</Label>
                   <Input
                     type="number"
                     min={1}
@@ -602,7 +607,7 @@ export function PoliciesPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">待机帧率 (FPS)</Label>
+                  <Label className="text-xs">{t('Standby FPS')}</Label>
                   <Input
                     type="number"
                     min={0}
@@ -615,12 +620,12 @@ export function PoliciesPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs">策略说明</Label>
+                <Label className="text-xs">{t('Policy Description')}</Label>
                 <Input
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   className="h-8 text-xs"
-                  placeholder="可选说明"
+                  placeholder={t('Optional description')}
                 />
               </div>
             </CardContent>
@@ -633,25 +638,25 @@ export function PoliciesPage() {
                 <Switch checked={scheduleEnabled} onCheckedChange={setScheduleEnabled} id="sched-toggle" />
                 <div>
                   <Label htmlFor="sched-toggle" className="text-sm font-semibold cursor-pointer">
-                    7×24 时间窗调度
+                    {t('7×24 Schedule')}
                   </Label>
                   <p className="text-[11px] text-muted-foreground tabular-nums">
-                    点击或拖拽格子切换生效小时（已选 {activeHoursCount} / 168 小时）
+                    {t('Click or drag cells to toggle active hours ({selected} / 168 hours selected)', { selected: activeHoursCount })}
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => applyPreset('workday')}>
-                  工作日白班 (08-18)
+                  {t('Workday Day Shift (08-18)')}
                 </Button>
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => applyPreset('night')}>
-                  夜间布防 (22-06)
+                  {t('Night Watch (22-06)')}
                 </Button>
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => applyPreset('all')}>
-                  7×24 全天
+                  {t('24/7 All Day')}
                 </Button>
                 <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => applyPreset('clear')}>
-                  清空
+                  {t('Clear')}
                 </Button>
               </div>
             </CardHeader>
@@ -668,7 +673,7 @@ export function PoliciesPage() {
                       ))}
                     </div>
                     <div className="space-y-0.5">
-                      {DAY_LABELS.map((day, r) => (
+                      {dayLabels.map((day, r) => (
                         <div key={day} className="grid grid-cols-[52px_repeat(24,minmax(0,1fr))] gap-0.5 items-center">
                           <div className="text-[11px] font-medium text-muted-foreground">{day}</div>
                           {HOURS.map((h) => {
@@ -701,7 +706,7 @@ export function PoliciesPage() {
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">排除日期（逗号分隔 YYYY-MM-DD，节假日停产等）</Label>
+                  <Label className="text-xs">{t('Exclude Dates (comma-separated YYYY-MM-DD, e.g. holidays)')}</Label>
                   <Input
                     value={excludeDates}
                     onChange={(e) => setExcludeDates(e.target.value)}
@@ -717,27 +722,27 @@ export function PoliciesPage() {
           <Card>
             <CardHeader className="py-3 px-4 flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
               <div>
-                <CardTitle className="text-sm">事件与级联触发规则 ({extraRules.length})</CardTitle>
+                <CardTitle className="text-sm">{t('Event & Cascade Trigger Rules')} ({extraRules.length})</CardTitle>
                 <CardDescription className="text-xs">
-                  支持 Webhook/PLC 信号、Worker 轻量运动侦测预触发、上游算法告警级联
+                  {t('Supports Webhook/PLC signals, lightweight Worker motion pre-triggers and upstream algorithm alert cascades')}
                 </CardDescription>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => addRule('external_event')}>
-                  + 外部事件
+                  + {t('External Event')}
                 </Button>
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => addRule('motion_detect')}>
-                  + 运动侦测
+                  + {t('Motion Detection')}
                 </Button>
                 <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => addRule('upstream_framedag_event')}>
-                  + 上游级联
+                  + {t('Upstream Cascade')}
                 </Button>
               </div>
             </CardHeader>
             <CardContent className="space-y-3">
               {extraRules.length === 0 ? (
                 <p className="text-xs text-muted-foreground py-2">
-                  暂未添加事件触发规则（若未启用时间窗且无规则，策略将保持常驻生效）。
+                  {t('No event trigger rules added (if no schedule is enabled and there are no rules, the policy stays permanently active).')}
                 </p>
               ) : (
                 extraRules.map((r, idx) => (
@@ -757,7 +762,7 @@ export function PoliciesPage() {
                     {r.type === 'external_event' && (
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                         <div className="space-y-1 sm:col-span-2">
-                          <Label className="text-[11px]">事件类型（逗号分隔）</Label>
+                          <Label className="text-[11px]">{t('Event Types (comma-separated)')}</Label>
                           <Input
                             className="h-7 text-xs font-mono"
                             value={(r.event_types ?? []).join(', ')}
@@ -769,7 +774,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">保持 (s)</Label>
+                          <Label className="text-[11px]">{t('Hold (s)')}</Label>
                           <Input
                             type="number"
                             className="h-7 text-xs tabular-nums"
@@ -778,7 +783,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">冷却 (s)</Label>
+                          <Label className="text-[11px]">{t('Cooldown (s)')}</Label>
                           <Input
                             type="number"
                             className="h-7 text-xs tabular-nums"
@@ -787,7 +792,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">预录 (s)</Label>
+                          <Label className="text-[11px]">{t('Pre-roll (s)')}</Label>
                           <Input
                             type="number"
                             className="h-7 text-xs tabular-nums"
@@ -801,7 +806,7 @@ export function PoliciesPage() {
                     {r.type === 'motion_detect' && (
                       <div className="grid grid-cols-3 gap-2">
                         <div className="space-y-1">
-                          <Label className="text-[11px]">灵敏度 (0.05-1)</Label>
+                          <Label className="text-[11px]">{t('Sensitivity (0.05-1)')}</Label>
                           <Input
                             type="number"
                             step="0.05"
@@ -811,7 +816,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">最小面积占比</Label>
+                          <Label className="text-[11px]">{t('Min Area Ratio')}</Label>
                           <Input
                             type="number"
                             step="0.01"
@@ -821,7 +826,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">保持 (s)</Label>
+                          <Label className="text-[11px]">{t('Hold (s)')}</Label>
                           <Input
                             type="number"
                             className="h-7 text-xs tabular-nums"
@@ -835,7 +840,7 @@ export function PoliciesPage() {
                     {r.type === 'upstream_framedag_event' && (
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <div className="space-y-1">
-                          <Label className="text-[11px]">上游部署 ID</Label>
+                          <Label className="text-[11px]">{t('Upstream Deployment ID')}</Label>
                           <Input
                             className="h-7 text-xs font-mono"
                             value={r.source_deployment_id ?? ''}
@@ -843,7 +848,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">事件类别</Label>
+                          <Label className="text-[11px]">{t('Event Kinds')}</Label>
                           <Input
                             className="h-7 text-xs font-mono"
                             value={(r.event_kinds ?? []).join(', ')}
@@ -855,7 +860,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">最低置信度</Label>
+                          <Label className="text-[11px]">{t('Min Confidence')}</Label>
                           <Input
                             type="number"
                             step="0.05"
@@ -865,7 +870,7 @@ export function PoliciesPage() {
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label className="text-[11px]">保持 (s)</Label>
+                          <Label className="text-[11px]">{t('Hold (s)')}</Label>
                           <Input
                             type="number"
                             className="h-7 text-xs tabular-nums"
@@ -886,7 +891,7 @@ export function PoliciesPage() {
                 </code>
                 <Button variant="outline" size="sm" className="h-7 px-2 shrink-0 text-xs" onClick={() => void copyCurl()}>
                   {copied ? <Check className="h-3 w-3 mr-1" /> : <Copy className="h-3 w-3 mr-1" />}
-                  {copied ? '已复制' : '复制 curl'}
+                  {copied ? t('Copied') : t('Copy curl')}
                 </Button>
               </div>
             </CardContent>
@@ -898,15 +903,15 @@ export function PoliciesPage() {
               <CardHeader className="py-3 px-4">
                 <CardTitle className="text-sm flex items-center gap-1.5">
                   <Sparkles className="h-4 w-4" />
-                  Dry-Run 仿真评估器
+                  {t('Dry-Run Simulator')}
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  基于当前编辑草稿实时模拟指定时刻与信号输入
+                  {t('Simulate a specific time and signal inputs against the current draft in real time')}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
                 <div className="space-y-1.5">
-                  <Label className="text-xs">模拟时刻</Label>
+                  <Label className="text-xs">{t('Simulated Time')}</Label>
                   <Input
                     type="datetime-local"
                     value={simTime}
@@ -915,7 +920,7 @@ export function PoliciesPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs">模拟触发事件（逗号分隔）</Label>
+                  <Label className="text-xs">{t('Simulated Trigger Events (comma-separated)')}</Label>
                   <Input
                     value={simEvents}
                     onChange={(e) => setSimEvents(e.target.value)}
@@ -925,31 +930,31 @@ export function PoliciesPage() {
                 </div>
                 <div className="flex items-center justify-between">
                   <Label htmlFor="sim-motion" className="text-xs cursor-pointer">
-                    模拟画面运动 (motion_detect)
+                    {t('Simulate motion (motion_detect)')}
                   </Label>
                   <Switch id="sim-motion" checked={simMotion} onCheckedChange={setSimMotion} />
                 </div>
                 <Button size="sm" className="w-full" onClick={() => void handleSimulate()} disabled={simulating}>
                   <Play className="h-3.5 w-3.5 mr-1.5" />
-                  {simulating ? '评估中...' : '模拟评估 (Dry-Run)'}
+                  {simulating ? t('Evaluating...') : t('Evaluate (Dry-Run)')}
                 </Button>
 
                 {simResult && (
                   <div className="rounded-lg border p-3 space-y-2 bg-muted/30 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="text-muted-foreground">评估结果</span>
-                      {activationBadge(simResult.activationState)}
+                      <span className="text-muted-foreground">{t('Evaluation Result')}</span>
+                      {activationBadge(simResult.activationState, t)}
                     </div>
                     <div className="flex justify-between tabular-nums">
-                      <span className="text-muted-foreground">目标帧率</span>
+                      <span className="text-muted-foreground">{t('Target FPS')}</span>
                       <span className="font-mono font-medium">{simResult.targetFps} FPS</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-muted-foreground">告警开关</span>
-                      <span className="font-mono">{simResult.alertEnabled ? 'ENABLED' : 'MUTED'}</span>
+                      <span className="text-muted-foreground">{t('Alert Switch')}</span>
+                      <span className="font-mono">{simResult.alertEnabled ? t('ENABLED') : t('MUTED')}</span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="text-muted-foreground shrink-0">命中原因</span>
+                      <span className="text-muted-foreground shrink-0">{t('Match Reason')}</span>
                       <span className="font-mono text-right truncate" title={simResult.reason}>
                         {simResult.reason}
                       </span>
@@ -972,16 +977,16 @@ export function PoliciesPage() {
               <CardHeader className="py-3 px-4">
                 <CardTitle className="text-sm flex items-center gap-1.5">
                   <Send className="h-4 w-4" />
-                  发送测试触发事件
+                  {t('Send Test Trigger Event')}
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  调用 <code className="font-mono">POST /v1/triggers/fire</code> 验证联动唤醒
+                  {t('Calls')} <code className="font-mono">POST /v1/triggers/fire</code> {t('to verify linked wake-up')}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <Label className="text-xs">事件类型</Label>
+                    <Label className="text-xs">{t('Event Type')}</Label>
                     <Input
                       value={trigType}
                       onChange={(e) => setTrigType(e.target.value)}
@@ -989,7 +994,7 @@ export function PoliciesPage() {
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">来源标识</Label>
+                    <Label className="text-xs">{t('Source Identifier')}</Label>
                     <Input
                       value={trigSource}
                       onChange={(e) => setTrigSource(e.target.value)}
@@ -999,13 +1004,13 @@ export function PoliciesPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <Label className="text-xs">限定视频流（可选）</Label>
+                    <Label className="text-xs">{t('Limit to Stream (optional)')}</Label>
                     <Select value={trigStreamId} onValueChange={setTrigStreamId}>
                       <SelectTrigger className="h-8 text-xs">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="__none__">全部视频流</SelectItem>
+                        <SelectItem value="__none__">{t('All Streams')}</SelectItem>
                         {streams.map((s) => (
                           <SelectItem key={s.id} value={s.id}>
                             {s.name}
@@ -1015,13 +1020,13 @@ export function PoliciesPage() {
                     </Select>
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">限定部署（可选）</Label>
+                    <Label className="text-xs">{t('Limit to Deployment (optional)')}</Label>
                     <Select value={trigDepId} onValueChange={setTrigDepId}>
                       <SelectTrigger className="h-8 text-xs">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="__none__">全部部署</SelectItem>
+                        <SelectItem value="__none__">{t('All Deployments')}</SelectItem>
                         {deployments.map((d) => (
                           <SelectItem key={d.id} value={d.id}>
                             {d.name}
@@ -1033,7 +1038,7 @@ export function PoliciesPage() {
                 </div>
                 <Button size="sm" variant="secondary" className="w-full" onClick={() => void handleFireTrigger()} disabled={firing}>
                   <Send className="h-3.5 w-3.5 mr-1.5" />
-                  {firing ? '发送中...' : '发送测试触发事件'}
+                  {firing ? t('Sending...') : t('Send Test Trigger Event')}
                 </Button>
               </CardContent>
             </Card>
@@ -1042,43 +1047,43 @@ export function PoliciesPage() {
           {/* Trigger History Table */}
           <Card>
             <CardHeader className="py-3 px-4">
-              <CardTitle className="text-sm">最近触发历史 ({triggers.length})</CardTitle>
+              <CardTitle className="text-sm">{t('Recent Trigger History')} ({triggers.length})</CardTitle>
             </CardHeader>
             <CardContent className="p-0">
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>时间</TableHead>
-                    <TableHead>事件类型</TableHead>
-                    <TableHead>来源</TableHead>
-                    <TableHead>限定流 / 部署</TableHead>
-                    <TableHead>命中部署数</TableHead>
+                    <TableHead>{t('Time')}</TableHead>
+                    <TableHead>{t('Event Type')}</TableHead>
+                    <TableHead>{t('Source')}</TableHead>
+                    <TableHead>{t('Stream / Deployment Filter')}</TableHead>
+                    <TableHead>{t('Matched Deployments')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {triggers.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={5} className="text-center text-muted-foreground py-6 text-xs">
-                        暂无外部触发记录
+                        {t('No external trigger history')}
                       </TableCell>
                     </TableRow>
                   ) : (
-                    triggers.slice(0, 15).map((t) => (
-                      <TableRow key={t.id}>
+                    triggers.slice(0, 15).map((tr) => (
+                      <TableRow key={tr.id}>
                         <TableCell className="text-xs font-mono tabular-nums text-muted-foreground">
-                          {new Date(t.timestampMs).toLocaleTimeString()}
+                          {formatTime(tr.timestampMs)}
                         </TableCell>
                         <TableCell>
                           <Badge variant="outline" className="font-mono text-[11px]">
-                            {t.eventType}
+                            {tr.eventType}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-xs font-mono">{t.source || '—'}</TableCell>
+                        <TableCell className="text-xs font-mono">{tr.source || '—'}</TableCell>
                         <TableCell className="text-xs font-mono text-muted-foreground">
-                          {t.streamId || t.deploymentId || '全局广播'}
+                          {tr.streamId || tr.deploymentId || t('Global broadcast')}
                         </TableCell>
                         <TableCell className="text-xs tabular-nums">
-                          {t.matchedDeployments?.length ?? 0}
+                          {tr.matchedDeployments?.length ?? 0}
                         </TableCell>
                       </TableRow>
                     ))

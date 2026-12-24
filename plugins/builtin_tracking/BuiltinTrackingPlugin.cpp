@@ -621,42 +621,42 @@ FRAMEDAG_TYPED_WRAPPER(zr, zrCreate, zrConfigure, zrProcess, zrDestroy)
 FRAMEDAG_TYPED_WRAPPER(he, heCreate, heConfigure, heProcess, heDestroy)
 
 static const FrameDAGNodePort kBtIn[] = {
-    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
-    FRAMEDAG_PORT_PARAM("track_thresh", "Float", "高置信度阈值", "0.5", R"({"minimum":0.1,"maximum":0.99})", R"({"widget":"slider","step":0.01})"),
-    FRAMEDAG_PORT_PARAM("match_iou", "Float", "IoU 匹配阈值", "0.3", R"({"minimum":0.05,"maximum":0.9})", R"({"widget":"slider","step":0.01})"),
-    FRAMEDAG_PORT_PARAM("max_lost", "Int", "最大丢失帧数", "30", R"({"minimum":1,"maximum":300})", "{}"),
+    FRAMEDAG_PORT_FRAME_IN("frame", "Frame"),
+    FRAMEDAG_PORT_PARAM("track_thresh", "Float", "High Confidence Threshold", "0.5", R"({"minimum":0.1,"maximum":0.99})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("match_iou", "Float", "IoU Match Threshold", "0.3", R"({"minimum":0.05,"maximum":0.9})", R"({"widget":"slider","step":0.01})"),
+    FRAMEDAG_PORT_PARAM("max_lost", "Int", "Max Lost Frames", "30", R"({"minimum":1,"maximum":300})", "{}"),
 };
 static const FrameDAGNodePort kZrIn[] = {
-    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
-    FRAMEDAG_PORT_PARAM("debounce_ms", "Int", "告警防抖(ms)", "1500", R"({"minimum":0,"maximum":60000})", "{}"),
-    FRAMEDAG_PORT_PARAM("zones", "Json", "电子围栏多边形 ROI", "[]", "{}", R"({"widget":"textarea"})"),
+    FRAMEDAG_PORT_FRAME_IN("frame", "Frame"),
+    FRAMEDAG_PORT_PARAM("debounce_ms", "Int", "Alert Debounce (ms)", "1500", R"({"minimum":0,"maximum":60000})", "{}"),
+    FRAMEDAG_PORT_PARAM("zones", "Json", "Geo-fence Polygon ROI", "[]", "{}", R"({"widget":"textarea"})"),
 };
 static const FrameDAGNodePort kHeIn[] = {
-    FRAMEDAG_PORT_FRAME_IN("frame", "图像帧"),
-    FRAMEDAG_PORT_PARAM("min_conf", "Float", "最低采集置信度", "0.25", R"({"minimum":0.0,"maximum":1.0})", "{}"),
-    FRAMEDAG_PORT_PARAM("max_conf", "Float", "最高采集置信度", "0.65", R"({"minimum":0.0,"maximum":1.0})", "{}"),
-    FRAMEDAG_PORT_PARAM("max_per_min", "Int", "每分钟上限", "12", R"({"minimum":1,"maximum":120})", "{}"),
+    FRAMEDAG_PORT_FRAME_IN("frame", "Frame"),
+    FRAMEDAG_PORT_PARAM("min_conf", "Float", "Min Collection Confidence", "0.25", R"({"minimum":0.0,"maximum":1.0})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_conf", "Float", "Max Collection Confidence", "0.65", R"({"minimum":0.0,"maximum":1.0})", "{}"),
+    FRAMEDAG_PORT_PARAM("max_per_min", "Int", "Max per Minute", "12", R"({"minimum":1,"maximum":120})", "{}"),
 };
-static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "图像帧")};
+static const FrameDAGNodePort kFrameOut[] = {FRAMEDAG_PORT_FRAME_OUT("frame", "Frame")};
 
 static const FrameDAGNodeDescriptor kOperators[] = {
     {
-        "track.bytetrack", "ByteTrack 多目标跟踪", "logic", "cpp",
-        "双阶段高低置信度 IoU + 恒速预测目标跟踪，分配稳定 track_id", "none",
+        "track.bytetrack", "ByteTrack Multi-object Tracking", "logic", "cpp",
+        "Two-stage high/low confidence IoU + constant-velocity tracking with stable track_id assignment", "none",
         kBtIn, std::size(kBtIn), kFrameOut, std::size(kFrameOut),
         btTypedCreate, btTypedConfigure, btTypedConfigure, btTypedProcess,
         btTypedDestroy, btTypedRelease,
     },
     {
-        "rule.polygon_zone", "多边形 ROI 区域入侵", "logic", "cpp",
-        "射线法判断目标中心是否进入告警区域，支持防抖与在线热绘 ROI", "none",
+        "rule.polygon_zone", "Polygon ROI Intrusion", "logic", "cpp",
+        "Ray-casting checks whether object centers enter the alert zone, with debounce and live ROI drawing", "none",
         kZrIn, std::size(kZrIn), kFrameOut, std::size(kFrameOut),
         zrTypedCreate, zrTypedConfigure, zrTypedConfigure, zrTypedProcess,
         zrTypedDestroy, zrTypedRelease,
     },
     {
-        "sink.hard_example", "难例自动回流采样", "sink", "cpp",
-        "按置信度区间与限流规则自动标记低置信度难例样本，供 YOLO/COCO 导出", "none",
+        "sink.hard_example", "Automatic Hard-Example Sampling", "sink", "cpp",
+        "Automatically mark low-confidence hard examples by confidence range and rate limiting for YOLO/COCO export", "none",
         kHeIn, std::size(kHeIn), kFrameOut, std::size(kFrameOut),
         heTypedCreate, heTypedConfigure, heTypedConfigure, heTypedProcess,
         heTypedDestroy, heTypedRelease,

@@ -13,9 +13,11 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { benchmarkModel, deleteModel, fetchModels, uploadModel } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type { ModelInfo } from '@/lib/types'
 
 export function ModelsPage() {
+  const { t } = useI18n()
   const [models, setModels] = useState<ModelInfo[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
@@ -24,9 +26,9 @@ export function ModelsPage() {
     try {
       setModels(await fetchModels())
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载模型列表失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load models'))
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     void load()
@@ -45,10 +47,10 @@ export function ModelsPage() {
           task: 'detect',
           contentBase64: b64,
         })
-        toast.success(`模型已上传: ${file.name}`)
+        toast.success(t('Model uploaded: {name}', { name: file.name }))
         await load()
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '上传失败')
+        toast.error(err instanceof Error ? err.message : t('Upload failed'))
       } finally {
         setUploading(false)
       }
@@ -67,10 +69,10 @@ export function ModelsPage() {
         warmupRuns: 3,
         benchmarkRuns: 10,
       })
-      toast.success(`压测完成: ${bm.fps.toFixed(1)} FPS (P95 ${bm.p95Ms.toFixed(2)} ms)`)
+      toast.success(t('Benchmark complete: {fps} FPS (P95 {p95} ms)', { fps: bm.fps.toFixed(1), p95: bm.p95Ms.toFixed(2) }))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '基准压测失败')
+      toast.error(err instanceof Error ? err.message : t('Benchmark failed'))
     } finally {
       setBusyId(null)
     }
@@ -79,10 +81,10 @@ export function ModelsPage() {
   const handleDelete = async (m: ModelInfo) => {
     try {
       await deleteModel(m.id)
-      toast.success(`已删除模型 ${m.name}`)
+      toast.success(t('Deleted model {name}', { name: m.name }))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('Delete failed'))
     }
   }
 
@@ -90,9 +92,9 @@ export function ModelsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">模型库</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('Model Library')}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            上传 ONNX 模型并选择 ONNX Runtime / TensorRT / OpenVINO 后端执行 P50/P95/P99 基准测试
+            {t('Upload ONNX models and benchmark P50/P95/P99 on ONNX Runtime / TensorRT / OpenVINO backends')}
           </p>
         </div>
         <label className="cursor-pointer">
@@ -105,33 +107,33 @@ export function ModelsPage() {
           />
           <span className="inline-flex h-9 items-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90">
             <Upload className="h-4 w-4 mr-2" />
-            {uploading ? '上传中...' : '上传 .onnx 模型'}
+            {uploading ? t('Uploading...') : t('Upload .onnx Model')}
           </span>
         </label>
       </div>
 
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">已注册模型 ({models.length})</CardTitle>
-          <CardDescription>支持 SHA-256 校验与推理耗时基线归档</CardDescription>
+          <CardTitle className="text-base">{t('Registered Models')} ({models.length})</CardTitle>
+          <CardDescription>{t('Supports SHA-256 verification and inference latency baseline archiving')}</CardDescription>
         </CardHeader>
         <CardContent className="p-0">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>模型名称</TableHead>
-                <TableHead>任务 / 运行时</TableHead>
-                <TableHead>大小</TableHead>
+                <TableHead>{t('Model Name')}</TableHead>
+                <TableHead>{t('Task / Runtime')}</TableHead>
+                <TableHead>{t('Size')}</TableHead>
                 <TableHead>SHA-256</TableHead>
-                <TableHead>最新基准</TableHead>
-                <TableHead className="text-right">操作</TableHead>
+                <TableHead>{t('Latest Benchmark')}</TableHead>
+                <TableHead className="text-right">{t('Actions')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {models.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={6} className="text-center text-muted-foreground py-10">
-                    暂无模型，点击右上角上传 `.onnx` 文件。
+                    {t('No models yet. Use the top-right button to upload an .onnx file.')}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -170,7 +172,7 @@ export function ModelsPage() {
                             </div>
                           </div>
                         ) : (
-                          <span className="text-muted-foreground">未压测</span>
+                          <span className="text-muted-foreground">{t('Not benchmarked')}</span>
                         )}
                       </TableCell>
                       <TableCell className="text-right space-x-1.5">
@@ -181,7 +183,7 @@ export function ModelsPage() {
                           onClick={() => void handleBenchmark(m)}
                         >
                           <Gauge className="h-3.5 w-3.5 mr-1" />
-                          {busyId === m.id ? '压测中...' : '压测'}
+                          {busyId === m.id ? t('Benchmarking...') : t('Benchmark')}
                         </Button>
                         <Button
                           variant="ghost"

@@ -43,6 +43,6 @@ export function normalizeBaseUrl(url: string): string {
 
 export function formatNumber(n: number): string {
   if (!Number.isFinite(n)) return '0'
-  if (Math.abs(n) >= 1000) return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+  if (Math.abs(n) >= 1000) return n.toLocaleString('en-US', { maximumFractionDigits: 2 })
   return Number.isInteger(n) ? String(n) : n.toFixed(2)
 }

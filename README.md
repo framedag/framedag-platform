@@ -110,6 +110,8 @@ cmake --build build -j$(nproc)
 cd studio && npm install && npm run dev
 ```
 
+Studio 与算子目录元数据支持 **English / 简体中文** 双语：默认英文，界面与登录页均提供语言切换，选择持久化在 `localStorage`（`framedag_locale`）。所有 `t(...)` 文案位于 `studio/src/i18n/zh.ts`。
+
 ## 基础模型算子（SAM / VGGT）
 
 Python 沙箱在 NumPy 算子之外提供基础模型适配：

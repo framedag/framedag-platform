@@ -435,7 +435,7 @@ DeviceProbeResult OnvifClient::probeDevice(const std::string& xaddrOrHost,
     DeviceChannelInfo ch;
     ch.channelNo = 1;
     ch.externalId = "1";
-    ch.name = res.model.empty() ? "ONVIF 通道 1" : (res.model + " 通道 1");
+    ch.name = res.model.empty() ? "ONVIF Channel 1" : (res.model + " Channel 1");
     ch.status = "online";
     ch.ptzSupported = !ptzXAddr.empty();
 

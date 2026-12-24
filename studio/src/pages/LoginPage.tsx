@@ -2,14 +2,17 @@ import { useState, type FormEvent } from 'react'
 import { KeyRound, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { BrandMark } from '@/components/BrandMark'
+import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useAuth } from '@/lib/auth-context'
+import { useI18n } from '@/i18n/I18nContext'
 
 export function LoginPage() {
+  const { t } = useI18n()
   const { login, loginWithApiKey } = useAuth()
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
@@ -21,9 +24,9 @@ export function LoginPage() {
     setSubmitting(true)
     try {
       await login(username, password)
-      toast.success('已登录 FrameDAG Studio')
+      toast.success(t('Signed in to FrameDAG Studio'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '登录失败')
+      toast.error(err instanceof Error ? err.message : t('Sign in failed'))
     } finally {
       setSubmitting(false)
     }
@@ -35,23 +38,24 @@ export function LoginPage() {
     setSubmitting(true)
     try {
       await loginWithApiKey(apiKey)
-      toast.success('已使用 API Key 连接')
+      toast.success(t('Connected using API Key'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'API Key 无效或已吊销')
+      toast.error(err instanceof Error ? err.message : t('Invalid or revoked API Key'))
     } finally {
       setSubmitting(false)
     }
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-muted/40 p-4">
+    <div className="relative min-h-screen flex items-center justify-center bg-muted/40 p-4">
+      <LanguageSwitcher className="absolute right-4 top-4" />
       <Card className="w-full max-w-md shadow-sm">
         <CardHeader className="space-y-3 text-center">
           <BrandMark className="mx-auto h-12 w-12" />
           <div>
             <CardTitle className="text-xl tracking-tight">FrameDAG Studio</CardTitle>
             <CardDescription className="mt-1">
-              Frame-level Visual DAG Platform · C++20 视觉算法编排与推理
+              {t('Frame-level Visual DAG Platform · C++20 visual algorithm orchestration and inference')}
             </CardDescription>
           </div>
         </CardHeader>
@@ -60,7 +64,7 @@ export function LoginPage() {
             <TabsList className="grid w-full grid-cols-2 mb-4">
               <TabsTrigger value="password" className="gap-1.5">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                账号登录
+                {t('Account Sign-in')}
               </TabsTrigger>
               <TabsTrigger value="apikey" className="gap-1.5">
                 <KeyRound className="h-3.5 w-3.5" />
@@ -71,7 +75,7 @@ export function LoginPage() {
             <TabsContent value="password">
               <form onSubmit={handlePasswordSubmit} className="space-y-4">
                 <div className="space-y-2">
-                  <Label htmlFor="username">用户名</Label>
+                  <Label htmlFor="username">{t('Username')}</Label>
                   <Input
                     id="username"
                     value={username}
@@ -81,19 +85,19 @@ export function LoginPage() {
                   />
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="password">密码</Label>
+                  <Label htmlFor="password">{t('Password')}</Label>
                   <Input
                     id="password"
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     autoComplete="current-password"
-                    placeholder="输入管理员密码"
+                    placeholder={t('Enter admin password')}
                     required
                   />
                 </div>
                 <Button type="submit" className="w-full" disabled={submitting}>
-                  {submitting ? '正在验证...' : '登录'}
+                  {submitting ? t('Verifying...') : t('Sign in')}
                 </Button>
               </form>
             </TabsContent>
@@ -101,7 +105,7 @@ export function LoginPage() {
             <TabsContent value="apikey">
               <form onSubmit={handleKeySubmit} className="space-y-4">
                 <div className="space-y-2">
-                  <Label htmlFor="apikey">前缀化 API Key</Label>
+                  <Label htmlFor="apikey">{t('Prefixed API Key')}</Label>
                   <Input
                     id="apikey"
                     type="password"
@@ -112,10 +116,10 @@ export function LoginPage() {
                   />
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  仅保存在当前标签页内存中，遵循最小权限 Scopes 校验。
+                  {t('Kept in memory for this tab only and validated against least-privilege scopes.')}
                 </p>
                 <Button type="submit" className="w-full" disabled={submitting}>
-                  {submitting ? '正在连接...' : '使用 Key 登录'}
+                  {submitting ? t('Connecting...') : t('Sign in with Key')}
                 </Button>
               </form>
             </TabsContent>

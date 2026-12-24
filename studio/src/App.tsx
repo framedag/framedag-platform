@@ -16,9 +16,11 @@ import {
   Video,
 } from 'lucide-react'
 import { BrandMark } from '@/components/BrandMark'
+import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { useAuth } from '@/lib/auth-context'
+import { useI18n } from '@/i18n/I18nContext'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { DevicesPage } from '@/pages/DevicesPage'
 import { EventsAndDataPage } from '@/pages/EventsAndDataPage'
@@ -33,20 +35,21 @@ import { StreamsPage } from '@/pages/StreamsPage'
 import { TrainingPage } from '@/pages/TrainingPage'
 
 const NAV_ITEMS = [
-  { id: 'overview', label: '概览', icon: LayoutDashboard },
-  { id: 'devices', label: '设备管理', icon: HardDrive },
-  { id: 'streams', label: '视频流管理', icon: Radio },
-  { id: 'policies', label: '生效策略', icon: CalendarClock },
-  { id: 'studio', label: '流程编排', icon: GitBranch },
-  { id: 'training', label: '训练工作流', icon: GraduationCap },
-  { id: 'monitor', label: '实时监控', icon: Video },
-  { id: 'reconstruction', label: '三维重建', icon: Cuboid },
-  { id: 'models', label: '模型库', icon: Box },
-  { id: 'events', label: '告警与难例', icon: TriangleAlert },
-  { id: 'settings', label: '系统设置', icon: Settings },
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'devices', label: 'Devices', icon: HardDrive },
+  { id: 'streams', label: 'Streams', icon: Radio },
+  { id: 'policies', label: 'Policies', icon: CalendarClock },
+  { id: 'studio', label: 'Pipeline Studio', icon: GitBranch },
+  { id: 'training', label: 'Training', icon: GraduationCap },
+  { id: 'monitor', label: 'Live Monitor', icon: Video },
+  { id: 'reconstruction', label: '3D Reconstruction', icon: Cuboid },
+  { id: 'models', label: 'Models', icon: Box },
+  { id: 'events', label: 'Events & Hard Examples', icon: TriangleAlert },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ]
 
 export function App() {
+  const { t } = useI18n()
   const { user, loading, logout } = useAuth()
   const [tab, setTab] = useState('overview')
   const [monitorDepId, setMonitorDepId] = useState<string | undefined>(undefined)
@@ -61,7 +64,7 @@ export function App() {
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center text-sm text-muted-foreground">
-        正在初始化 FrameDAG Studio...
+        {t('Initializing FrameDAG Studio...')}
       </div>
     )
   }
@@ -121,13 +124,14 @@ export function App() {
                 }`}
               >
                 <Icon className="h-4 w-4" />
-                {item.label}
+                {t(item.label)}
               </button>
             )
           })}
         </nav>
 
         <div className="border-t p-3 space-y-2">
+          <LanguageSwitcher className="w-full justify-center" />
           <div className="flex items-center justify-between px-1">
             <div className="text-xs truncate">
               <div className="font-medium truncate">{user.username}</div>
@@ -137,7 +141,7 @@ export function App() {
               variant="ghost"
               size="icon"
               className="h-7 w-7"
-              title={dark ? '切换浅色模式' : '切换深色模式'}
+              title={dark ? t('Switch to light mode') : t('Switch to dark mode')}
               onClick={() => setDark((d) => !d)}
             >
               {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
@@ -145,7 +149,7 @@ export function App() {
           </div>
           <Button variant="outline" size="sm" className="w-full" onClick={() => void logout()}>
             <LogOut className="h-3.5 w-3.5 mr-1.5" />
-            退出登录
+            {t('Sign out')}
           </Button>
         </div>
       </aside>

@@ -71,6 +71,7 @@ import {
   syncDeviceChannels,
   updateDevice,
 } from '@/lib/api'
+import { useI18n } from '@/i18n/I18nContext'
 import type {
   DeviceInfo,
   DiscoveredDevice,
@@ -98,96 +99,90 @@ const PROTOCOL_META: Record<
   { label: string; defaultPort: number; defaultRtspPort: number; hint: string }
 > = {
   hik_sadp: {
-    label: '海康 SADP',
+    label: 'Hikvision SADP',
     defaultPort: 80,
     defaultRtspPort: 554,
-    hint: 'UDP 37020 局域网发现 + ISAPI (HTTP Digest)',
+    hint: 'UDP 37020 LAN discovery + ISAPI (HTTP Digest)',
   },
   onvif: {
     label: 'ONVIF',
     defaultPort: 80,
     defaultRtspPort: 554,
-    hint: 'WS-Discovery 发现 + SOAP WS-UsernameToken',
+    hint: 'WS-Discovery + SOAP WS-UsernameToken',
   },
   gb28181: {
     label: 'GB28181',
     defaultPort: 5060,
     defaultRtspPort: 554,
-    hint: '内置 C++20 SIP 服务 + RTP MPEG-PS 接收',
+    hint: 'Built-in C++20 SIP service + RTP MPEG-PS receive',
   },
   dh_dhip: {
-    label: '大华 DHIP',
+    label: 'Dahua DHIP',
     defaultPort: 37777,
     defaultRtspPort: 554,
-    hint: 'UDP 37810 局域网发现 + RTSP 拉流',
+    hint: 'UDP 37810 LAN discovery + RTSP pull',
   },
   mdns: {
     label: 'mDNS',
     defaultPort: 554,
     defaultRtspPort: 554,
-    hint: '发现 _rtsp._tcp.local / _onvif._tcp.local',
+    hint: 'Discovers _rtsp._tcp.local / _onvif._tcp.local',
   },
   v4l2: {
     label: 'USB / V4L2',
     defaultPort: 0,
     defaultRtspPort: 0,
-    hint: '本地 Linux /dev/video* 摄像头或采集卡',
+    hint: 'Local Linux /dev/video* camera or capture card',
   },
   rtsp_manual: {
-    label: '手动 / RTSP',
+    label: 'Manual / RTSP',
     defaultPort: 80,
     defaultRtspPort: 554,
-    hint: '手动录入地址与凭据并管理对应视频流',
+    hint: 'Manually enter address and credentials to manage the related stream',
   },
 }
 
 const SCAN_PROTO_OPTIONS = [
-  { id: 'hik_sadp', label: '海康 SADP' },
+  { id: 'hik_sadp', label: 'Hikvision SADP' },
   { id: 'onvif', label: 'ONVIF' },
-  { id: 'dh_dhip', label: '大华 DHIP' },
+  { id: 'dh_dhip', label: 'Dahua DHIP' },
   { id: 'mdns', label: 'mDNS' },
   { id: 'v4l2', label: 'USB/V4L2' },
-  { id: 'cidr', label: 'CIDR 网段探测' },
+  { id: 'cidr', label: 'CIDR Subnet Scan' },
 ]
 
-function statusBadge(status: string, activated = true) {
+function statusBadge(status: string, translate: (key: string) => string, activated = true) {
   if (!activated) {
-    return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">未激活</Badge>
+    return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Unactivated')}</Badge>
   }
   switch (status) {
     case 'online':
-      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">在线</Badge>
+      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{translate('Online')}</Badge>
     case 'offline':
-      return <Badge variant="secondary">离线</Badge>
+      return <Badge variant="secondary">{translate('Offline')}</Badge>
     case 'error':
-      return <Badge variant="destructive">异常</Badge>
+      return <Badge variant="destructive">{translate('Error')}</Badge>
     case 'unactivated':
-      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">未激活</Badge>
+      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Unactivated')}</Badge>
     default:
-      return <Badge variant="outline">{status || '未知'}</Badge>
+      return <Badge variant="outline">{status || translate('Unknown')}</Badge>
   }
 }
 
-function matchStatusBadge(matchStatus?: DiscoveredDevice['matchStatus']) {
+function matchStatusBadge(
+  matchStatus: DiscoveredDevice['matchStatus'] | undefined,
+  translate: (key: string) => string,
+) {
   switch (matchStatus) {
     case 'adopted':
-      return <Badge variant="secondary">已纳管</Badge>
+      return <Badge variant="secondary">{translate('Managed')}</Badge>
     case 'ip_changed':
-      return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">IP 变更</Badge>
+      return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">{translate('IP Changed')}</Badge>
     case 'unactivated':
-      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">未激活</Badge>
+      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Unactivated')}</Badge>
     case 'new':
     default:
-      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">新设备</Badge>
-  }
-}
-
-function formatTime(ms?: number) {
-  if (!ms) return '—'
-  try {
-    return new Date(ms).toLocaleString('zh-CN', { hour12: false })
-  } catch {
-    return String(ms)
+      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{translate('New Device')}</Badge>
   }
 }
 
@@ -230,6 +225,15 @@ const EMPTY_DEVICE_FORM: DeviceFormState = {
 }
 
 export function DevicesPage({ onOpenStreamsForDevice }: Props) {
+  const { t, formatDateTime } = useI18n()
+  const formatTime = (ms?: number) => {
+    if (!ms) return '—'
+    try {
+      return formatDateTime(ms, { hour12: false })
+    } catch {
+      return String(ms)
+    }
+  }
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [workers, setWorkers] = useState<WorkerInfo[]>([])
   const [loading, setLoading] = useState(true)
@@ -289,11 +293,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         setScanWorkerId(wList[0].id)
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载设备列表失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load devices'))
     } finally {
       setLoading(false)
     }
-  }, [scanWorkerId])
+  }, [scanWorkerId, t])
 
   useEffect(() => {
     void load()
@@ -307,11 +311,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
       const info = await fetchGb28181Info()
       setGbInfo(info)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载 GB28181 注册信息失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load GB28181 registration info'))
     } finally {
       setLoadingGb(false)
     }
-  }, [])
+  }, [t])
 
   const openScanDialog = () => {
     setScanOpen(true)
@@ -328,11 +332,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         setPtzChannelId((prev) => prev || d.channels![0].id)
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载设备详情失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to load device details'))
     } finally {
       setLoadingDetail(false)
     }
-  }, [])
+  }, [t])
 
   const openDetail = (d: DeviceInfo) => {
     setDetailDevice(d)
@@ -374,11 +378,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
   const handleSave = async () => {
     if (!form.name.trim() || !form.host.trim()) {
-      toast.error('请填写设备名称和主机地址')
+      toast.error(t('Please enter a device name and host address'))
       return
     }
     if (form.protocol === 'gb28181' && !form.gbDeviceId.trim()) {
-      toast.error('GB28181 设备请填写 20 位国标设备编码')
+      toast.error(t('GB28181 devices require a 20-digit national device code'))
       return
     }
     setSaving(true)
@@ -410,36 +414,36 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         const res = await updateDevice(editingDevice.id, payload)
         toast.success(
           res.syncedStreams && res.syncedStreams > 0
-            ? `已更新设备 ${form.name}，并同步 ${res.syncedStreams} 条关联视频流`
-            : `已更新设备 ${form.name}`,
+            ? t('Updated device {name} and synced {count} related streams', { name: form.name, count: res.syncedStreams })
+            : t('Updated device {name}', { name: form.name }),
         )
         if (detailDevice?.id === editingDevice.id) {
           void refreshDetail(editingDevice.id)
         }
       } else {
         await createDevice(payload)
-        toast.success(`已纳管设备 ${form.name}`)
+        toast.success(t('Adopted device {name}', { name: form.name }))
       }
       setEditOpen(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存设备失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to save device'))
     } finally {
       setSaving(false)
     }
   }
 
   const handleDelete = async (d: DeviceInfo) => {
-    if (!window.confirm(`确定删除设备「${d.name}」吗？（将解除关联视频流绑定，不会误删流记录）`)) {
+    if (!window.confirm(t('Delete device "{name}"? Related stream bindings will be removed, but stream records will not be deleted.', { name: d.name }))) {
       return
     }
     try {
       await deleteDevice(d.id, false)
-      toast.success(`已删除设备 ${d.name}`)
+      toast.success(t('Deleted device {name}', { name: d.name }))
       if (detailDevice?.id === d.id) setDetailDevice(null)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除设备失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to delete device'))
     }
   }
 
@@ -451,11 +455,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
   const handleRunScan = async () => {
     if (scanProtocols.length === 0) {
-      toast.error('请至少选择一个扫描协议')
+      toast.error(t('Select at least one scan protocol'))
       return
     }
     if (scanProtocols.includes('cidr') && !scanCidr.trim()) {
-      toast.error('已勾选 CIDR 网段探测，请填写如 192.168.1.0/24')
+      toast.error(t('CIDR scan is selected; enter a subnet such as 192.168.1.0/24'))
       return
     }
     setScanning(true)
@@ -474,9 +478,9 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         }
       })
       setSelectedKeys(defaults)
-      toast.success(`扫描完成，发现 ${session.devices?.length ?? 0} 台设备`)
+      toast.success(t('Scan complete, {count} devices discovered', { count: session.devices?.length ?? 0 }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '局域网扫描失败')
+      toast.error(err instanceof Error ? err.message : t('LAN scan failed'))
     } finally {
       setScanning(false)
     }
@@ -489,7 +493,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
   const handleBatchAdopt = async () => {
     if (selectedDiscovered.length === 0) {
-      toast.error('请先勾选要纳管的设备')
+      toast.error(t('Select devices to adopt first'))
       return
     }
     setAdopting(true)
@@ -504,11 +508,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         workerId: scanWorkerId && scanWorkerId !== '__auto__' ? scanWorkerId : undefined,
         createMainStream: adoptCreateStream,
       })
-      toast.success(`成功纳管 ${res.count} 台设备`)
+      toast.success(t('Adopted {count} devices', { count: res.count }))
       setScanOpen(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '批量纳管失败')
+      toast.error(err instanceof Error ? err.message : t('Batch adopt failed'))
     } finally {
       setAdopting(false)
     }
@@ -524,10 +528,10 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         gbDeviceId: reg.gbDeviceId,
         workerId: workers[0]?.id || undefined,
       })
-      toast.success(`已纳管国标设备 ${reg.gbDeviceId}`)
+      toast.success(t('Adopted GB28181 device {id}', { id: reg.gbDeviceId }))
       await Promise.all([load(), loadGbInfo()])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '纳管国标设备失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to adopt GB28181 device'))
     }
   }
 
@@ -536,16 +540,16 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
     try {
       const res = await syncDeviceChannels(d.id)
       if (res.ok) {
-        toast.success(`已同步 ${res.channels?.length ?? 0} 个通道`)
+        toast.success(t('Synced {count} channels', { count: res.channels?.length ?? 0 }))
       } else {
-        toast.error(res.error || '同步通道失败')
+        toast.error(res.error || t('Failed to sync channels'))
       }
       await load()
       if (detailDevice?.id === d.id) {
         await refreshDetail(d.id)
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '同步通道失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to sync channels'))
     } finally {
       setSyncingId(null)
     }
@@ -560,10 +564,10 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
     setCreatingStreamKey(key)
     try {
       const stream = await createStreamFromChannel(deviceId, channelId, profile)
-      toast.success(`已生成${profile === 'main' ? '主码流' : '子码流'}: ${stream.name}`)
+      toast.success(t('Generated {profile} stream: {name}', { profile: profile === 'main' ? t('main stream') : t('sub stream'), name: stream.name }))
       await Promise.all([refreshDetail(deviceId), load()])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '生成视频流失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to generate stream'))
     } finally {
       setCreatingStreamKey(null)
     }
@@ -585,12 +589,12 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         channelNo: ch?.channelNo,
       })
       if (res.ok) {
-        toast.success(res.message || `已发送 PTZ 指令: ${action}`)
+        toast.success(res.message || t('PTZ command sent: {action}', { action }))
       } else {
-        toast.error(res.message || 'PTZ 指令执行失败')
+        toast.error(res.message || t('PTZ command failed'))
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'PTZ 控制失败')
+      toast.error(err instanceof Error ? err.message : t('PTZ control failed'))
     } finally {
       setPtzBusy(false)
     }
@@ -598,7 +602,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
   const handleMaintenance = async (action: 'sync_time' | 'reboot' | 'test_connection') => {
     if (!detailDevice) return
-    if (action === 'reboot' && !window.confirm(`确定重启设备「${detailDevice.name}」吗？`)) {
+    if (action === 'reboot' && !window.confirm(t('Reboot device "{name}"?', { name: detailDevice.name }))) {
       return
     }
     setMaintBusy(action)
@@ -607,13 +611,13 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
       const res = await deviceMaintenance(detailDevice.id, action)
       setMaintOutput({ ok: res.ok, action, message: res.message })
       if (res.ok) {
-        toast.success(res.message || '运维操作成功')
+        toast.success(res.message || t('Maintenance operation succeeded'))
       } else {
-        toast.error(res.message || '运维操作失败')
+        toast.error(res.message || t('Maintenance operation failed'))
       }
       await refreshDetail(detailDevice.id)
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '运维操作失败'
+      const msg = err instanceof Error ? err.message : t('Maintenance operation failed')
       setMaintOutput({ ok: false, action, message: msg })
       toast.error(msg)
     } finally {
@@ -628,7 +632,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
     }
     navigator.clipboard
       .writeText(val)
-      .then(() => toast.success(`已复制${label}`))
+      .then(() => toast.success(t('Copied {label}', { label })))
       .catch(() => toast.info(`${label}: ${val}`))
   }
 
@@ -658,12 +662,12 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
     ).length
     const mappedStreams = devices.reduce((sum, d) => sum + (d.streamCount || 0), 0)
     return [
-      { label: '设备总数', value: total, icon: HardDrive, hint: '已纳管多协议前端设备' },
-      { label: '在线设备', value: online, icon: Wifi, hint: '心跳正常或探测可达' },
-      { label: '离线或异常', value: fault, icon: WifiOff, hint: '含未激活与离线联动告警' },
-      { label: '已映射视频流数', value: mappedStreams, icon: Link2, hint: 'Device → Channel → Stream' },
+      { label: t('Total Devices'), value: total, icon: HardDrive, hint: t('Managed multi-protocol frontend devices') },
+      { label: t('Online Devices'), value: online, icon: Wifi, hint: t('Healthy heartbeat or reachable by probe') },
+      { label: t('Offline or Error'), value: fault, icon: WifiOff, hint: t('Includes unactivated and offline alert linkage') },
+      { label: t('Mapped Streams'), value: mappedStreams, icon: Link2, hint: 'Device → Channel → Stream' },
     ]
-  }, [devices])
+  }, [devices, t])
 
   const currentMeta = PROTOCOL_META[form.protocol] ?? PROTOCOL_META.rtsp_manual
 
@@ -672,23 +676,23 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">设备管理</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('Device Management')}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            局域网自动发现（海康 SADP / ONVIF / GB28181 / 大华 DHIP / mDNS / V4L2）、通道映射与 PTZ 运维
+            {t('Automatic LAN discovery (Hikvision SADP / ONVIF / GB28181 / Dahua DHIP / mDNS / V4L2), channel mapping and PTZ maintenance')}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            刷新
+            {t('Refresh')}
           </Button>
           <Button variant="secondary" size="sm" onClick={openScanDialog}>
             <Radar className="h-3.5 w-3.5 mr-1.5" />
-            扫描局域网设备
+            {t('Scan LAN Devices')}
           </Button>
           <Button size="sm" onClick={openCreate}>
             <Plus className="h-3.5 w-3.5 mr-1.5" />
-            手动添加设备
+            {t('Add Device Manually')}
           </Button>
         </div>
       </div>
@@ -717,7 +721,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
         <div className="flex flex-wrap gap-1.5">
           {DEVICE_PROTOCOLS.map((p) => {
             const active = protoFilter === p
-            const label = p === 'all' ? '全部协议' : (PROTOCOL_META[p]?.label ?? p)
+            const label = p === 'all' ? t('All Protocols') : t(PROTOCOL_META[p]?.label ?? p)
             return (
               <Button
                 key={p}
@@ -736,7 +740,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索名称、IP、MAC、SN 或国标 ID"
+            placeholder={t('Search name, IP, MAC, SN or GB ID')}
             className="h-8 pl-8 text-xs"
           />
         </div>
@@ -748,20 +752,20 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>设备名称 / 型号</TableHead>
-                <TableHead>协议</TableHead>
-                <TableHead>网络地址 / 指纹</TableHead>
-                <TableHead>状态</TableHead>
-                <TableHead>通道 / 关联流</TableHead>
-                <TableHead>所属 Worker</TableHead>
-                <TableHead className="text-right">操作</TableHead>
+                <TableHead>{t('Device Name / Model')}</TableHead>
+                <TableHead>{t('Protocol')}</TableHead>
+                <TableHead>{t('Network Address / Fingerprint')}</TableHead>
+                <TableHead>{t('Status')}</TableHead>
+                <TableHead>{t('Channels / Streams')}</TableHead>
+                <TableHead>{t('Assigned Worker')}</TableHead>
+                <TableHead className="text-right">{t('Actions')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {filtered.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={7} className="text-center text-muted-foreground py-10">
-                    暂无匹配的设备，点击「扫描局域网设备」或「手动添加设备」纳管前端摄像机 / NVR。
+                    {t('No matching devices. Click Scan LAN Devices or Add Device Manually to manage frontend cameras / NVRs.')}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -771,7 +775,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                       <div className="flex items-center gap-1.5">
                         <span className="font-medium text-sm">{d.name}</span>
                         {d.hasAuth && (
-                          <span title="凭据已通过 AES-256-GCM 加密存储">
+                          <span title={t('Credentials are encrypted at rest with AES-256-GCM')}>
                             <Lock className="h-3 w-3 text-amber-500 shrink-0" />
                           </span>
                         )}
@@ -785,7 +789,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     </TableCell>
                     <TableCell>
                       <Badge variant="secondary" className="font-mono text-[11px]">
-                        {PROTOCOL_META[d.protocol]?.label ?? d.protocol}
+                        {t(PROTOCOL_META[d.protocol]?.label ?? d.protocol)}
                       </Badge>
                     </TableCell>
                     <TableCell className="text-xs font-mono">
@@ -803,18 +807,18 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                               : '—'}
                       </div>
                     </TableCell>
-                    <TableCell>{statusBadge(d.status, d.activated)}</TableCell>
+                    <TableCell>{statusBadge(d.status, t, d.activated)}</TableCell>
                     <TableCell className="text-xs tabular-nums">
                       <button
                         type="button"
                         onClick={() => onOpenStreamsForDevice?.(d.id)}
                         className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 hover:bg-accent transition-colors"
-                        title="点击跳转至该设备关联的视频流列表"
+                        title={t('Open the stream list for this device')}
                       >
                         <Link2 className="h-3 w-3 text-muted-foreground" />
-                        <span>{d.channelCount} 通道</span>
+                        <span>{d.channelCount} {t('channels')}</span>
                         <span className="text-muted-foreground">/</span>
-                        <span className="font-medium">{d.streamCount} 流</span>
+                        <span className="font-medium">{d.streamCount} {t('streams')}</span>
                       </button>
                     </TableCell>
                     <TableCell className="text-xs font-mono text-muted-foreground">
@@ -828,7 +832,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                           className="h-7 px-2 text-xs"
                           onClick={() => openDetail(d)}
                         >
-                          详情
+                          {t('Details')}
                         </Button>
                         <Button
                           variant="outline"
@@ -840,13 +844,13 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                           <RefreshCw
                             className={`h-3 w-3 mr-1 ${syncingId === d.id ? 'animate-spin' : ''}`}
                           />
-                          同步
+                          {t('Sync')}
                         </Button>
                         <Button
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7"
-                          title="编辑"
+                          title={t('Edit')}
                           onClick={() => openEdit(d)}
                         >
                           <Pencil className="h-3 w-3" />
@@ -855,7 +859,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 text-destructive"
-                          title="删除"
+                          title={t('Delete')}
                           onClick={() => void handleDelete(d)}
                         >
                           <Trash2 className="h-3 w-3" />
@@ -876,32 +880,32 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Radar className="h-4 w-4" />
-              发现与纳管前端设备
+              {t('Discover & Adopt Frontend Devices')}
             </DialogTitle>
             <DialogDescription>
-              支持 Worker 侧多协议局域网广播扫描与控制面内置 GB/T 28181 SIP 国标注册接入
+              {t('Supports multi-protocol LAN broadcast scanning on Workers and the built-in GB/T 28181 SIP registration service in the control plane')}
             </DialogDescription>
           </DialogHeader>
 
           <Tabs value={scanTab} onValueChange={(v) => setScanTab(v === 'gb28181' ? 'gb28181' : 'lan')}>
             <TabsList className="grid w-full grid-cols-2">
-              <TabsTrigger value="lan">多协议局域网扫描</TabsTrigger>
-              <TabsTrigger value="gb28181">GB28181 国标注册</TabsTrigger>
+              <TabsTrigger value="lan">{t('Multi-Protocol LAN Scan')}</TabsTrigger>
+              <TabsTrigger value="gb28181">{t('GB28181 National Registration')}</TabsTrigger>
             </TabsList>
 
             {/* Tab 1: Multi-protocol LAN Scan */}
             <TabsContent value="lan" className="space-y-4 mt-3">
               <div className="rounded-lg border p-3.5 space-y-3 bg-muted/20">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Label className="text-xs font-medium">扫描协议</Label>
+                  <Label className="text-xs font-medium">{t('Scan Protocols')}</Label>
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-muted-foreground">执行节点</span>
+                    <span className="text-[11px] text-muted-foreground">{t('Executor Node')}</span>
                     <Select value={scanWorkerId || '__auto__'} onValueChange={setScanWorkerId}>
                       <SelectTrigger className="h-7 w-40 text-xs">
-                        <SelectValue placeholder="自动选择" />
+                        <SelectValue placeholder={t('Auto Select')} />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="__auto__">自动选择 Worker</SelectItem>
+                        <SelectItem value="__auto__">{t('Auto Select Worker')}</SelectItem>
                         {workers.map((w) => (
                           <SelectItem key={w.id} value={w.id}>
                             {w.id}
@@ -924,7 +928,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                         className="h-7 text-xs px-2.5"
                         onClick={() => handleToggleScanProtocol(opt.id)}
                       >
-                        {opt.label}
+                        {t(opt.label)}
                       </Button>
                     )
                   })}
@@ -932,7 +936,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                   <div className="space-y-1">
-                    <Label className="text-xs">CIDR / 网段（可选，最多 /24）</Label>
+                    <Label className="text-xs">{t('CIDR / Subnet (optional, up to /24)')}</Label>
                     <Input
                       value={scanCidr}
                       onChange={(e) => setScanCidr(e.target.value)}
@@ -941,7 +945,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">超时时间 (ms)</Label>
+                    <Label className="text-xs">{t('Timeout (ms)')}</Label>
                     <Input
                       type="number"
                       min={500}
@@ -953,7 +957,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   </div>
                   <Button size="sm" className="h-8" disabled={scanning} onClick={() => void handleRunScan()}>
                     <Radar className={`h-3.5 w-3.5 mr-1.5 ${scanning ? 'animate-spin' : ''}`} />
-                    {scanning ? '扫描中...' : '开始扫描'}
+                    {scanning ? t('Scanning...') : t('Start Scan')}
                   </Button>
                 </div>
               </div>
@@ -961,13 +965,13 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
               {/* Discovered Results */}
               <div className="rounded-lg border">
                 <div className="flex items-center justify-between px-3 py-2 border-b bg-muted/30 text-xs">
-                  <span className="font-medium">发现结果（{discovered.length}）</span>
-                  <span className="text-muted-foreground">已勾选 {selectedDiscovered.length} 台</span>
+                  <span className="font-medium">{t('Discovered ({count})', { count: discovered.length })}</span>
+                  <span className="text-muted-foreground">{t('{count} selected', { count: selectedDiscovered.length })}</span>
                 </div>
                 <div className="max-h-60 overflow-y-auto divide-y">
                   {discovered.length === 0 ? (
                     <div className="py-8 text-center text-xs text-muted-foreground">
-                      {scanning ? '正在发送 SADP / WS-Discovery / DHIP / mDNS 探测报文...' : '点击「开始扫描」发现局域网摄像机或本地 V4L2 设备。'}
+                      {scanning ? t('Sending SADP / WS-Discovery / DHIP / mDNS probe packets...') : t('Click Start Scan to discover LAN cameras or local V4L2 devices.')}
                     </div>
                   ) : (
                     discovered.map((item, idx) => {
@@ -983,9 +987,9 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge variant="outline" className="text-[10px] font-mono">
-                                  {PROTOCOL_META[item.protocol]?.label ?? item.protocol}
+                                  {t(PROTOCOL_META[item.protocol]?.label ?? item.protocol)}
                                 </Badge>
-                                {matchStatusBadge(item.matchStatus)}
+                                {matchStatusBadge(item.matchStatus, t)}
                                 <span className="font-mono font-medium">
                                   {item.host}
                                   {item.port > 0 ? `:${item.port}` : ''}
@@ -999,9 +1003,9 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                               <div className="text-[11px] text-muted-foreground font-mono mt-0.5 truncate">
                                 {item.macAddress ? `MAC ${item.macAddress}` : ''}
                                 {item.serialNumber ? ` · SN ${item.serialNumber}` : ''}
-                                {item.channelCount ? ` · ${item.channelCount} 通道` : ''}
+                                {item.channelCount ? ` · ${item.channelCount} ${t('channels')}` : ''}
                                 {item.matchStatus === 'ip_changed' && item.previousHost
-                                  ? ` · 原 IP: ${item.previousHost}`
+                                  ? ` · ${t('Previous IP')}: ${item.previousHost}`
                                   : ''}
                               </div>
                             </div>
@@ -1017,7 +1021,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
               <div className="rounded-lg border p-3 bg-muted/20 flex flex-wrap items-end justify-between gap-3">
                 <div className="flex flex-wrap items-end gap-3">
                   <div className="space-y-1">
-                    <Label className="text-xs">默认用户名</Label>
+                    <Label className="text-xs">{t('Default Username')}</Label>
                     <Input
                       value={adoptUser}
                       onChange={(e) => setAdoptUser(e.target.value)}
@@ -1026,12 +1030,12 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">默认密码</Label>
+                    <Label className="text-xs">{t('Default Password')}</Label>
                     <Input
                       type="password"
                       value={adoptPassword}
                       onChange={(e) => setAdoptPassword(e.target.value)}
-                      placeholder="加密保存"
+                      placeholder={t('Stored encrypted')}
                       className="h-8 w-36 text-xs"
                     />
                   </div>
@@ -1042,7 +1046,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                       onCheckedChange={setAdoptCreateStream}
                     />
                     <Label htmlFor="adopt-main-stream" className="text-xs cursor-pointer">
-                      自动创建主码流
+                      {t('Auto-create Main Stream')}
                     </Label>
                   </div>
                 </div>
@@ -1052,7 +1056,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   onClick={() => void handleBatchAdopt()}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 mr-1.5" />
-                  {adopting ? '纳管中...' : `批量纳管 (${selectedDiscovered.length})`}
+                  {adopting ? t('Adopting...') : t('Batch Adopt ({count})', { count: selectedDiscovered.length })}
                 </Button>
               </div>
             </TabsContent>
@@ -1063,18 +1067,18 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <Server className="h-4 w-4" />
-                    内置 GB/T 28181 SIP 信令服务信息
+                    {t('Built-in GB/T 28181 SIP Signaling Service')}
                   </div>
                   <div className="flex items-center gap-2">
                     <Badge
                       variant={gbInfo?.enabled ? 'default' : 'secondary'}
                       className={gbInfo?.enabled ? 'bg-emerald-600 text-white' : ''}
                     >
-                      {gbInfo?.enabled ? '运行中' : '未启用'}
+                      {gbInfo?.enabled ? t('Running') : t('Disabled')}
                     </Badge>
                     <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadGbInfo()} disabled={loadingGb}>
                       <RefreshCw className={`h-3 w-3 mr-1 ${loadingGb ? 'animate-spin' : ''}`} />
-                      刷新
+                      {t('Refresh')}
                     </Button>
                   </div>
                 </div>
@@ -1082,9 +1086,9 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                   <div className="rounded-md border bg-background p-2.5">
                     <div className="text-muted-foreground flex items-center justify-between">
-                      <span>SIP 国标 ID</span>
+                      <span>{t('SIP National ID')}</span>
                       {gbInfo?.sipId && (
-                        <button type="button" onClick={() => copyText('SIP ID', gbInfo.sipId)} className="hover:text-foreground">
+                        <button type="button" onClick={() => copyText(t('SIP ID'), gbInfo.sipId)} className="hover:text-foreground">
                           <Copy className="h-3 w-3" />
                         </button>
                       )}
@@ -1093,9 +1097,9 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   </div>
                   <div className="rounded-md border bg-background p-2.5">
                     <div className="text-muted-foreground flex items-center justify-between">
-                      <span>SIP 域 (Realm)</span>
+                      <span>{t('SIP Domain (Realm)')}</span>
                       {gbInfo?.realm && (
-                        <button type="button" onClick={() => copyText('Realm', gbInfo.realm)} className="hover:text-foreground">
+                        <button type="button" onClick={() => copyText(t('Realm'), gbInfo.realm)} className="hover:text-foreground">
                           <Copy className="h-3 w-3" />
                         </button>
                       )}
@@ -1104,11 +1108,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   </div>
                   <div className="rounded-md border bg-background p-2.5">
                     <div className="text-muted-foreground flex items-center justify-between">
-                      <span>监听地址 (UDP)</span>
+                      <span>{t('Listen Address (UDP)')}</span>
                       {gbInfo && (
                         <button
                           type="button"
-                          onClick={() => copyText('SIP 地址', `${gbInfo.host}:${gbInfo.port}`)}
+                          onClick={() => copyText(t('SIP Address'), `${gbInfo.host}:${gbInfo.port}`)}
                           className="hover:text-foreground"
                         >
                           <Copy className="h-3 w-3" />
@@ -1121,32 +1125,32 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   </div>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  在海康/大华/宇视摄像机或 NVR 的「平台接入 → GB/T 28181」中填入上方 SIP ID、域和监听地址:端口即可自动注册并上报 Catalog。
-                  {gbInfo?.autoAdopt ? '（当前已开启自动纳管）' : '（当前为手动确认纳管）'}
+                  {t('Enter the SIP ID, domain and listen address:port above in the camera or NVR under Platform Access → GB/T 28181 to register automatically and report Catalog.')}
+                  {gbInfo?.autoAdopt ? t('(auto-adopt is enabled)') : t('(manual adoption is required)')}
                 </p>
               </div>
 
               <div className="rounded-lg border">
                 <div className="px-3 py-2 border-b bg-muted/30 text-xs font-medium">
-                  已注册国标设备（{gbInfo?.registeredDevices?.length ?? 0}）
+                  {t('Registered GB28181 Devices ({count})', { count: gbInfo?.registeredDevices?.length ?? 0 })}
                 </div>
                 <div className="max-h-64 overflow-y-auto">
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>国标设备 ID</TableHead>
-                        <TableHead>来源地址</TableHead>
-                        <TableHead>状态</TableHead>
-                        <TableHead>通道数</TableHead>
-                        <TableHead>最后心跳</TableHead>
-                        <TableHead className="text-right">操作</TableHead>
+                        <TableHead>{t('GB Device ID')}</TableHead>
+                        <TableHead>{t('Source Address')}</TableHead>
+                        <TableHead>{t('Status')}</TableHead>
+                        <TableHead>{t('Channels')}</TableHead>
+                        <TableHead>{t('Last Heartbeat')}</TableHead>
+                        <TableHead className="text-right">{t('Actions')}</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {!gbInfo?.registeredDevices?.length ? (
                         <TableRow>
                           <TableCell colSpan={6} className="text-center text-xs text-muted-foreground py-8">
-                            暂无国标设备注册，请配置前端 IPC/NVR 向上述 SIP 服务发起 REGISTER。
+                            {t('No GB28181 devices registered. Configure frontend IPC/NVR to send REGISTER to the SIP service above.')}
                           </TableCell>
                         </TableRow>
                       ) : (
@@ -1156,21 +1160,21 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                             <TableCell className="font-mono text-xs">
                               {r.remoteIp}:{r.remotePort}
                             </TableCell>
-                            <TableCell>{statusBadge(r.status)}</TableCell>
+                            <TableCell>{statusBadge(r.status, t)}</TableCell>
                             <TableCell className="text-xs tabular-nums">{r.channelCount}</TableCell>
                             <TableCell className="text-xs text-muted-foreground tabular-nums">
                               {formatTime(r.lastKeepaliveMs || r.lastRegisterMs)}
                             </TableCell>
                             <TableCell className="text-right">
                               {r.adopted ? (
-                                <Badge variant="secondary">已纳管</Badge>
+                                <Badge variant="secondary">{t('Managed')}</Badge>
                               ) : (
                                 <Button
                                   size="sm"
                                   className="h-7 text-xs"
                                   onClick={() => void handleAdoptGbDevice(r)}
                                 >
-                                  纳管设备
+                                  {t('Adopt Device')}
                                 </Button>
                               )}
                             </TableCell>
@@ -1190,24 +1194,24 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
       <Dialog open={editOpen} onOpenChange={setEditOpen}>
         <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>{editingDevice ? '编辑设备' : '手动添加设备'}</DialogTitle>
+            <DialogTitle>{editingDevice ? t('Edit Device') : t('Add Device Manually')}</DialogTitle>
             <DialogDescription>
-              设备凭据使用 <code className="font-mono">AES-256-GCM</code> 静态加密存储，接口绝不回显明文密码
+              {t('Device credentials are encrypted at rest with')} <code className="font-mono">AES-256-GCM</code> {t('and plaintext passwords are never returned by the API')}
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-1">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">设备名称 *</Label>
+                <Label className="text-xs">{t('Device Name *')}</Label>
                 <Input
                   value={form.name}
                   onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                  placeholder="例如：测试海康NVR"
+                  placeholder={t('e.g. Test Hikvision NVR')}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">接入协议</Label>
+                <Label className="text-xs">{t('Ingest Protocol')}</Label>
                 <Select
                   value={form.protocol}
                   onValueChange={(v) => {
@@ -1226,7 +1230,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   <SelectContent>
                     {Object.entries(PROTOCOL_META).map(([k, m]) => (
                       <SelectItem key={k} value={k}>
-                        {m.label} ({k})
+                        {t(m.label)} ({k})
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1234,11 +1238,11 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
               </div>
             </div>
 
-            <p className="text-[11px] text-muted-foreground -mt-2">{currentMeta.hint}</p>
+            <p className="text-[11px] text-muted-foreground -mt-2">{t(currentMeta.hint)}</p>
 
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5 col-span-1">
-                <Label className="text-xs">主机 IP / 路径 *</Label>
+                <Label className="text-xs">{t('Host IP / Path *')}</Label>
                 <Input
                   value={form.host}
                   onChange={(e) => setForm((f) => ({ ...f, host: e.target.value }))}
@@ -1247,7 +1251,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">控制端口</Label>
+                <Label className="text-xs">{t('Control Port')}</Label>
                 <Input
                   type="number"
                   value={form.port}
@@ -1256,7 +1260,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">RTSP 端口</Label>
+                <Label className="text-xs">{t('RTSP Port')}</Label>
                 <Input
                   type="number"
                   value={form.rtspPort}
@@ -1268,7 +1272,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
             {form.protocol === 'gb28181' && (
               <div className="space-y-1.5 rounded-md border p-3 bg-muted/20">
-                <Label className="text-xs">GB28181 国标设备编码 (20 位) *</Label>
+                <Label className="text-xs">{t('GB28181 National Device Code (20 digits) *')}</Label>
                 <Input
                   value={form.gbDeviceId}
                   onChange={(e) => setForm((f) => ({ ...f, gbDeviceId: e.target.value }))}
@@ -1280,27 +1284,27 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
             <div className="grid grid-cols-2 gap-3 rounded-md border p-3 bg-muted/30">
               <div className="space-y-1.5">
-                <Label className="text-xs">设备用户名（可选）</Label>
+                <Label className="text-xs">{t('Device Username (optional)')}</Label>
                 <Input
                   value={form.username}
                   onChange={(e) => setForm((f) => ({ ...f, username: e.target.value }))}
-                  placeholder={editingDevice?.hasAuth ? '留空保持不变' : 'admin'}
+                  placeholder={editingDevice?.hasAuth ? t('Leave blank to keep unchanged') : 'admin'}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">设备密码（可选）</Label>
+                <Label className="text-xs">{t('Device Password (optional)')}</Label>
                 <Input
                   type="password"
                   value={form.password}
                   onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
-                  placeholder={editingDevice?.hasAuth ? '留空保持不变' : '••••••'}
+                  placeholder={editingDevice?.hasAuth ? t('Leave blank to keep unchanged') : '••••••'}
                 />
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">厂商（可选）</Label>
+                <Label className="text-xs">{t('Vendor (optional)')}</Label>
                 <Input
                   value={form.vendor}
                   onChange={(e) => setForm((f) => ({ ...f, vendor: e.target.value }))}
@@ -1308,7 +1312,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">型号（可选）</Label>
+                <Label className="text-xs">{t('Model (optional)')}</Label>
                 <Input
                   value={form.model}
                   onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
@@ -1319,7 +1323,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">序列号（可选）</Label>
+                <Label className="text-xs">{t('Serial Number (optional)')}</Label>
                 <Input
                   value={form.serialNumber}
                   onChange={(e) => setForm((f) => ({ ...f, serialNumber: e.target.value }))}
@@ -1327,7 +1331,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">MAC 地址（可选）</Label>
+                <Label className="text-xs">{t('MAC Address (optional)')}</Label>
                 <Input
                   value={form.macAddress}
                   onChange={(e) => setForm((f) => ({ ...f, macAddress: e.target.value }))}
@@ -1339,7 +1343,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">ONVIF XAddr（可选）</Label>
+                <Label className="text-xs">{t('ONVIF XAddr (optional)')}</Label>
                 <Input
                   value={form.xaddr}
                   onChange={(e) => setForm((f) => ({ ...f, xaddr: e.target.value }))}
@@ -1348,16 +1352,16 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">关联 Worker</Label>
+                <Label className="text-xs">{t('Assigned Worker')}</Label>
                 <Select
                   value={form.workerId || '__auto__'}
                   onValueChange={(v) => setForm((f) => ({ ...f, workerId: v === '__auto__' ? '' : v }))}
                 >
                   <SelectTrigger>
-                    <SelectValue placeholder="自动分配" />
+                    <SelectValue placeholder={t('Auto Assign')} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__auto__">自动分配</SelectItem>
+                    <SelectItem value="__auto__">{t('Auto Assign')}</SelectItem>
                     {workers.map((w) => (
                       <SelectItem key={w.id} value={w.id}>
                         {w.id}
@@ -1371,10 +1375,10 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditOpen(false)}>
-              取消
+              {t('Cancel')}
             </Button>
             <Button onClick={() => void handleSave()} disabled={saving}>
-              {saving ? '保存中...' : editingDevice ? '保存修改' : '纳管设备'}
+              {saving ? t('Saving...') : editingDevice ? t('Save Changes') : t('Adopt Device')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1390,9 +1394,9 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                   <div>
                     <DialogTitle className="flex items-center gap-2">
                       {detailDevice.name}
-                      {statusBadge(detailDevice.status, detailDevice.activated)}
+                      {statusBadge(detailDevice.status, t, detailDevice.activated)}
                       <Badge variant="outline" className="font-mono text-[11px]">
-                        {PROTOCOL_META[detailDevice.protocol]?.label ?? detailDevice.protocol}
+                        {t(PROTOCOL_META[detailDevice.protocol]?.label ?? detailDevice.protocol)}
                       </Badge>
                     </DialogTitle>
                     <DialogDescription className="font-mono text-xs mt-1">
@@ -1410,7 +1414,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     <RefreshCw
                       className={`h-3.5 w-3.5 mr-1.5 ${syncingId === detailDevice.id ? 'animate-spin' : ''}`}
                     />
-                    同步通道
+                    {t('Sync Channels')}
                   </Button>
                 </div>
               </DialogHeader>
@@ -1420,15 +1424,15 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 onValueChange={(v) => setDetailTab(v as 'channels' | 'ptz' | 'maintenance')}
               >
                 <TabsList className="grid w-full grid-cols-3">
-                  <TabsTrigger value="channels">通道与视频流</TabsTrigger>
-                  <TabsTrigger value="ptz">云台 PTZ</TabsTrigger>
-                  <TabsTrigger value="maintenance">基础信息与运维</TabsTrigger>
+                  <TabsTrigger value="channels">{t('Channels & Streams')}</TabsTrigger>
+                  <TabsTrigger value="ptz">{t('PTZ Control')}</TabsTrigger>
+                  <TabsTrigger value="maintenance">{t('Info & Maintenance')}</TabsTrigger>
                 </TabsList>
 
                 {/* Tab 1: Channels & Linked Streams */}
                 <TabsContent value="channels" className="space-y-3 mt-3">
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>共 {detailDevice.channels?.length ?? 0} 个通道</span>
+                    <span>{t('{count} channels total', { count: detailDevice.channels?.length ?? 0 })}</span>
                     <Button
                       variant="ghost"
                       size="sm"
@@ -1440,7 +1444,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                       }}
                     >
                       <Link2 className="h-3 w-3 mr-1" />
-                      在视频流管理中查看全部关联流
+                      {t('View all related streams in Stream Management')}
                     </Button>
                   </div>
 
@@ -1448,18 +1452,18 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     <Table>
                       <TableHeader>
                         <TableRow>
-                          <TableHead>通道</TableHead>
-                          <TableHead>外部 ID</TableHead>
-                          <TableHead>状态</TableHead>
-                          <TableHead>已关联视频流</TableHead>
-                          <TableHead className="text-right">快捷生成</TableHead>
+                          <TableHead>{t('Channel')}</TableHead>
+                          <TableHead>{t('External ID')}</TableHead>
+                          <TableHead>{t('Status')}</TableHead>
+                          <TableHead>{t('Linked Streams')}</TableHead>
+                          <TableHead className="text-right">{t('Quick Create')}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
                         {!detailDevice.channels?.length ? (
                           <TableRow>
                             <TableCell colSpan={5} className="text-center text-xs text-muted-foreground py-8">
-                              暂无通道记录，点击右上角「同步通道」从设备拉取。
+                              {t('No channel records. Click Sync Channels in the top right to pull from the device.')}
                             </TableCell>
                           </TableRow>
                         ) : (
@@ -1467,7 +1471,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                             <TableRow key={ch.id}>
                               <TableCell>
                                 <div className="text-sm font-medium flex items-center gap-1.5">
-                                  <span>{ch.name || `通道 ${ch.channelNo}`}</span>
+                                  <span>{ch.name || t('Channel {number}', { number: ch.channelNo })}</span>
                                   {ch.ptzSupported && (
                                     <Badge variant="outline" className="text-[10px] px-1 py-0">
                                       PTZ
@@ -1481,7 +1485,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                               <TableCell className="text-xs font-mono text-muted-foreground">
                                 {ch.externalId || '—'}
                               </TableCell>
-                              <TableCell>{statusBadge(ch.status)}</TableCell>
+                              <TableCell>{statusBadge(ch.status, t)}</TableCell>
                               <TableCell>
                                 <div className="flex flex-wrap gap-1">
                                   {ch.streams && ch.streams.length > 0 ? (
@@ -1491,7 +1495,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                                       </Badge>
                                     ))
                                   ) : (
-                                    <span className="text-xs text-muted-foreground">未生成</span>
+                                    <span className="text-xs text-muted-foreground">{t('Not generated')}</span>
                                   )}
                                 </div>
                               </TableCell>
@@ -1504,7 +1508,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                                     disabled={creatingStreamKey === `${ch.id}:main`}
                                     onClick={() => void handleCreateStream(detailDevice.id, ch.id, 'main')}
                                   >
-                                    生成主码流
+                                    {t('Create Main Stream')}
                                   </Button>
                                   <Button
                                     variant="secondary"
@@ -1513,7 +1517,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                                     disabled={creatingStreamKey === `${ch.id}:sub`}
                                     onClick={() => void handleCreateStream(detailDevice.id, ch.id, 'sub')}
                                   >
-                                    生成子码流
+                                    {t('Create Sub Stream')}
                                   </Button>
                                 </div>
                               </TableCell>
@@ -1529,10 +1533,10 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 <TabsContent value="ptz" className="space-y-4 mt-3">
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 bg-muted/20">
                     <div className="flex items-center gap-2">
-                      <Label className="text-xs">控制通道</Label>
+                      <Label className="text-xs">{t('Control Channel')}</Label>
                       <Select value={ptzChannelId} onValueChange={setPtzChannelId}>
                         <SelectTrigger className="h-8 w-52 text-xs">
-                          <SelectValue placeholder="默认通道" />
+                          <SelectValue placeholder={t('Default Channel')} />
                         </SelectTrigger>
                         <SelectContent>
                           {(detailDevice.channels ?? []).map((ch) => (
@@ -1545,7 +1549,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                       </Select>
                     </div>
                     <div className="flex items-center gap-2">
-                      <Label className="text-xs">速度</Label>
+                      <Label className="text-xs">{t('Speed')}</Label>
                       <Select value={String(ptzSpeed)} onValueChange={(v) => setPtzSpeed(Number(v) || 4)}>
                         <SelectTrigger className="h-8 w-24 text-xs font-mono">
                           <SelectValue />
@@ -1565,25 +1569,25 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     <div className="rounded-lg border p-4 flex flex-col items-center gap-2">
                       <div className="text-xs font-medium text-muted-foreground flex items-center gap-1.5 mb-1">
                         <Move className="h-3.5 w-3.5" />
-                        方向控制
+                        {t('Direction Control')}
                       </div>
                       <div className="grid grid-cols-3 gap-2">
                         <div />
-                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('up')} title="上">
+                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('up')} title={t('Up')}>
                           <ArrowUp className="h-4 w-4" />
                         </Button>
                         <div />
-                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('left')} title="左">
+                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('left')} title={t('Left')}>
                           <ArrowLeft className="h-4 w-4" />
                         </Button>
-                        <Button variant="secondary" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('stop')} title="停止">
+                        <Button variant="secondary" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('stop')} title={t('Stop')}>
                           <Square className="h-3.5 w-3.5" />
                         </Button>
-                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('right')} title="右">
+                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('right')} title={t('Right')}>
                           <ArrowRight className="h-4 w-4" />
                         </Button>
                         <div />
-                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('down')} title="下">
+                        <Button variant="outline" size="icon" disabled={ptzBusy} onClick={() => void handlePtz('down')} title={t('Down')}>
                           <ArrowDown className="h-4 w-4" />
                         </Button>
                         <div />
@@ -1592,20 +1596,20 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
                     <div className="rounded-lg border p-4 space-y-4">
                       <div>
-                        <div className="text-xs font-medium text-muted-foreground mb-2">变焦控制</div>
+                        <div className="text-xs font-medium text-muted-foreground mb-2">{t('Zoom Control')}</div>
                         <div className="flex gap-2">
                           <Button variant="outline" size="sm" className="flex-1" disabled={ptzBusy} onClick={() => void handlePtz('zoom_in')}>
                             <ZoomIn className="h-3.5 w-3.5 mr-1.5" />
-                            放大 +
+                            {t('Zoom In +')}
                           </Button>
                           <Button variant="outline" size="sm" className="flex-1" disabled={ptzBusy} onClick={() => void handlePtz('zoom_out')}>
                             <ZoomOut className="h-3.5 w-3.5 mr-1.5" />
-                            缩小 -
+                            {t('Zoom Out -')}
                           </Button>
                         </div>
                       </div>
                       <div>
-                        <div className="text-xs font-medium text-muted-foreground mb-2">预置位调用</div>
+                        <div className="text-xs font-medium text-muted-foreground mb-2">{t('Recall Presets')}</div>
                         <div className="grid grid-cols-2 gap-2">
                           {[1, 2, 3, 4].map((p) => (
                             <Button
@@ -1615,7 +1619,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                               disabled={ptzBusy}
                               onClick={() => void handlePtz('preset_goto', p)}
                             >
-                              预置位 {p}
+                              {t('Preset {number}', { number: p })}
                             </Button>
                           ))}
                         </div>
@@ -1628,15 +1632,15 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                 <TabsContent value="maintenance" className="space-y-4 mt-3">
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                     {[
-                      { label: '厂商', value: detailDevice.vendor || '—' },
-                      { label: '型号', value: detailDevice.model || '—' },
-                      { label: '固件版本', value: detailDevice.firmwareVersion || '—' },
-                      { label: '序列号', value: detailDevice.serialNumber || '—' },
-                      { label: 'MAC 地址', value: detailDevice.macAddress || '—' },
+                      { label: t('Vendor'), value: detailDevice.vendor || '—' },
+                      { label: t('Model'), value: detailDevice.model || '—' },
+                      { label: t('Firmware Version'), value: detailDevice.firmwareVersion || '—' },
+                      { label: t('Serial Number'), value: detailDevice.serialNumber || '—' },
+                      { label: t('MAC Address'), value: detailDevice.macAddress || '—' },
                       { label: 'GB28181 ID', value: detailDevice.gbDeviceId || '—' },
-                      { label: '激活状态', value: detailDevice.activated ? '已激活' : '未激活' },
-                      { label: '凭据状态', value: detailDevice.hasAuth ? 'AES-256-GCM 已加密' : '未配置' },
-                      { label: '最后在线', value: formatTime(detailDevice.lastSeenMs) },
+                      { label: t('Activation State'), value: detailDevice.activated ? t('Activated') : t('Unactivated') },
+                      { label: t('Credential State'), value: detailDevice.hasAuth ? t('Encrypted with AES-256-GCM') : t('Not configured') },
+                      { label: t('Last Online'), value: formatTime(detailDevice.lastSeenMs) },
                     ].map((item) => (
                       <div key={item.label} className="rounded-md border p-2.5">
                         <div className="text-muted-foreground">{item.label}</div>
@@ -1654,12 +1658,12 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
                   {detailDevice.lastError && (
                     <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
-                      最近错误：{detailDevice.lastError}
+                      {t('Last error')}: {detailDevice.lastError}
                     </div>
                   )}
 
                   <div className="rounded-lg border p-4 space-y-3 bg-muted/20">
-                    <div className="text-sm font-medium">设备运维操作</div>
+                    <div className="text-sm font-medium">{t('Device Maintenance')}</div>
                     <div className="flex flex-wrap gap-2">
                       <Button
                         variant="outline"
@@ -1668,7 +1672,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                         onClick={() => void handleMaintenance('test_connection')}
                       >
                         <Wifi className="h-3.5 w-3.5 mr-1.5" />
-                        {maintBusy === 'test_connection' ? '测试中...' : '测试连接'}
+                        {maintBusy === 'test_connection' ? t('Testing...') : t('Test Connection')}
                       </Button>
                       <Button
                         variant="outline"
@@ -1677,7 +1681,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                         onClick={() => void handleMaintenance('sync_time')}
                       >
                         <Clock className="h-3.5 w-3.5 mr-1.5" />
-                        {maintBusy === 'sync_time' ? '校时中...' : '校时同步'}
+                        {maintBusy === 'sync_time' ? t('Syncing...') : t('Sync Time')}
                       </Button>
                       <Button
                         variant="destructive"
@@ -1686,7 +1690,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                         onClick={() => void handleMaintenance('reboot')}
                       >
                         <Power className="h-3.5 w-3.5 mr-1.5" />
-                        {maintBusy === 'reboot' ? '下发中...' : '重启设备'}
+                        {maintBusy === 'reboot' ? t('Sending...') : t('Reboot Device')}
                       </Button>
                     </div>
                     {maintOutput && (
