@@ -258,6 +258,7 @@ def _write_cameras_json(
     intrinsics: Any,
     input_h: int,
     input_w: int,
+    view_meta: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     payload = {
@@ -269,11 +270,49 @@ def _write_cameras_json(
         "imageSize": [int(input_h), int(input_w)],
         "convention": "pinhole",
     }
+    if view_meta:
+        payload["inputNames"] = [str(m.get("name", "")) for m in view_meta]
+        payload["streamIds"] = [str(m.get("stream_id", "")) for m in view_meta]
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
-def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[str, Any]) -> Dict[str, Any]:
+def _frame_views(frame) -> List[Dict[str, Any]]:
+    """Return named views carried by a FrameView (multi-input or legacy single)."""
+    views: List[Dict[str, Any]] = []
+    inputs = getattr(frame, "inputs", None) or []
+    for idx, iv in enumerate(inputs):
+        arr = getattr(iv, "array", None)
+        if arr is None:
+            continue
+        views.append(
+            {
+                "name": str(getattr(iv, "name", "") or f"input{idx}"),
+                "stream_id": str(getattr(iv, "stream_id", "") or ""),
+                "frame_id": int(getattr(iv, "frame_id", frame.frame_id)),
+                "timestamp_ns": int(getattr(iv, "timestamp_ns", 0) or 0),
+                "array": np.array(arr, copy=True),
+            }
+        )
+    if not views:
+        views.append(
+            {
+                "name": "frame",
+                "stream_id": str(getattr(frame, "stream_id", "") or ""),
+                "frame_id": int(frame.frame_id),
+                "timestamp_ns": int(getattr(frame, "timestamp_ns", 0) or 0),
+                "array": np.array(frame.array, copy=True),
+            }
+        )
+    return views
+
+
+def _reconstruct(
+    frames: List[np.ndarray],
+    frame_ids: List[int],
+    config: Dict[str, Any],
+    view_meta: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     import torch
     from PIL import Image
 
@@ -429,15 +468,23 @@ def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[st
                     intrinsics[0].tolist() if intrinsics is not None else None,
                     input_h,
                     input_w,
+                    view_meta,
                 )
                 camera_written = True
         except Exception:
             camera_written = False
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        views = view_meta or [
+            {"name": "frame", "stream_id": "", "frame_id": fid, "timestamp_ns": 0}
+            for fid in frame_ids
+        ]
         result = {
             "model": os.path.basename(model_path),
             "frame_count": frame_count,
             "frame_ids": list(frame_ids),
+            "views": views,
+            "stream_ids": [str(v.get("stream_id", "")) for v in views],
+            "input_names": [str(v.get("name", "")) for v in views],
             "preprocess_mode": mode,
             "input_size": [input_h, input_w],
             "extrinsics": extrinsics[0].tolist(),
@@ -470,27 +517,42 @@ def _reconstruct(frames: List[np.ndarray], frame_ids: List[int], config: Dict[st
 def vggt_reconstruct_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
     annotations: Dict[str, Any] = frame.annotations if isinstance(frame.annotations, dict) else {}
     state_key = str(config.get("state_key", "default"))
-    state = _STATE.setdefault(state_key, {"frames": [], "frame_ids": []})
+    state = _STATE.setdefault(
+        state_key, {"frames": [], "frame_ids": [], "view_meta": []}
+    )
+    state.setdefault("view_meta", [])
     num_frames = max(1, int(config.get("num_frames", 2) or 2))
 
-    # Copy the zero-copy SHM frame because the sandbox slot is reused next frame.
-    state["frames"].append(np.array(frame.array, copy=True))
-    state["frame_ids"].append(int(frame.frame_id))
+    # Copy all zero-copy SHM views because sandbox slots are reused next frame.
+    for view in _frame_views(frame):
+        state["frames"].append(view["array"])
+        state["frame_ids"].append(int(view["frame_id"]))
+        state["view_meta"].append(
+            {
+                "name": view["name"],
+                "stream_id": view["stream_id"],
+                "frame_id": int(view["frame_id"]),
+                "timestamp_ns": int(view["timestamp_ns"]),
+            }
+        )
 
     if len(state["frames"]) < num_frames:
         annotations["reconstruction_pending"] = {
             "buffered_frames": len(state["frames"]),
             "required_frames": num_frames,
             "frame_ids": list(state["frame_ids"]),
+            "views": list(state["view_meta"]),
         }
         return annotations
 
     frames = state["frames"][:num_frames]
     frame_ids = state["frame_ids"][:num_frames]
+    view_meta = state["view_meta"][:num_frames]
     state["frames"] = state["frames"][num_frames:]
     state["frame_ids"] = state["frame_ids"][num_frames:]
+    state["view_meta"] = state["view_meta"][num_frames:]
     try:
-        recon = _reconstruct(frames, frame_ids, config)
+        recon = _reconstruct(frames, frame_ids, config, view_meta=view_meta)
         annotations["reconstruction"] = recon
         annotations.pop("reconstruction_pending", None)
         pc = recon.get("point_cloud", {}) or {}
@@ -546,6 +608,9 @@ def vggt_reconstruct_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
                 "model": recon.get("model", ""),
                 "frame_count": recon.get("frame_count", 0),
                 "frame_ids": recon.get("frame_ids", []),
+                "views": recon.get("views", []),
+                "stream_ids": recon.get("stream_ids", []),
+                "input_names": recon.get("input_names", []),
                 "input_size": recon.get("input_size", []),
                 "extrinsics": recon.get("extrinsics"),
                 "intrinsics": recon.get("intrinsics"),
@@ -562,4 +627,5 @@ def vggt_reconstruct_py(frame, config: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         state["frames"].clear()
         state["frame_ids"].clear()
+        state["view_meta"].clear()
         raise

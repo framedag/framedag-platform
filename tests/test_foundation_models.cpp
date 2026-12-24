@@ -282,5 +282,96 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
         EXPECT_TRUE(sawCameraArtifact);
     }
     EXPECT_TRUE(sawReconEvent);
+
+    // Multi-input ABI: one call carries two named views from two streams.
+    {
+        std::vector<uint8_t> leftPixels;
+        std::vector<uint8_t> rightPixels;
+        fillScene(leftPixels, 518, 518, 0);
+        fillScene(rightPixels, 518, 518, 30);
+        auto makeImageView = [](std::vector<uint8_t>& pixels) {
+            FrameDAGImageView v{};
+            v.data = pixels.data();
+            v.width = 518;
+            v.height = 518;
+            v.channels = 3;
+            v.stride = 518 * 3;
+            v.format = FRAMEDAG_PIX_BGR8;
+            v.memory_type = FRAMEDAG_MEM_HOST_CPU;
+            return v;
+        };
+        FrameDAGInputView views[2]{};
+        views[0].name = "cam_left";
+        views[0].stream_id = "stream-left";
+        views[0].frame_id = 200;
+        views[0].timestamp_ns = 2000000000LL;
+        views[0].image = makeImageView(leftPixels);
+        views[1].name = "cam_right";
+        views[1].stream_id = "stream-right";
+        views[1].frame_id = 201;
+        views[1].timestamp_ns = 2033333333LL;
+        views[1].image = makeImageView(rightPixels);
+
+        FrameDAGFrameContext mctx{};
+        mctx.frame_id = 200;
+        mctx.timestamp_ns = 2000000000LL;
+        mctx.stream_id = "stream-left";
+        mctx.image = views[0].image;
+        mctx.annotations_json = "{}";
+        mctx.inputs = views;
+        mctx.input_count = 2;
+        char merr[1024] = {};
+        ASSERT_EQ(op->process(handle, &mctx, merr, sizeof(merr)), 0) << merr;
+        ASSERT_NE(mctx.out_annotations_json, nullptr);
+        auto mann = nlohmann::json::parse(mctx.out_annotations_json, nullptr, false);
+        if (mctx.release_output) mctx.release_output(&mctx);
+        ASSERT_FALSE(mann.is_discarded());
+        ASSERT_TRUE(mann.contains("reconstruction"));
+        const auto& mrec = mann["reconstruction"];
+        EXPECT_EQ(mrec.value("frame_count", 0), 2);
+        ASSERT_TRUE(mrec.contains("views"));
+        ASSERT_EQ(mrec["views"].size(), 2u);
+        EXPECT_EQ(mrec["views"][0].value("name", ""), "cam_left");
+        EXPECT_EQ(mrec["views"][0].value("stream_id", ""), "stream-left");
+        EXPECT_EQ(mrec["views"][0].value("frame_id", 0), 200);
+        EXPECT_EQ(mrec["views"][1].value("name", ""), "cam_right");
+        EXPECT_EQ(mrec["views"][1].value("stream_id", ""), "stream-right");
+        EXPECT_EQ(mrec["views"][1].value("frame_id", 0), 201);
+        ASSERT_TRUE(mrec.contains("stream_ids"));
+        ASSERT_EQ(mrec["stream_ids"].size(), 2u);
+        EXPECT_EQ(mrec["stream_ids"][0], "stream-left");
+        EXPECT_EQ(mrec["stream_ids"][1], "stream-right");
+        ASSERT_TRUE(mrec.contains("point_cloud"));
+        EXPECT_GT(mrec["point_cloud"].value("sampled_points", 0), 100);
+
+        const std::string mcameraPath = mrec["camera_poses"].value("path", "");
+        ASSERT_FALSE(mcameraPath.empty());
+        {
+            std::ifstream ifs(mcameraPath);
+            nlohmann::json cameras = nlohmann::json::parse(ifs, nullptr, false);
+            ASSERT_FALSE(cameras.is_discarded());
+            ASSERT_TRUE(cameras.contains("streamIds"));
+            EXPECT_EQ(cameras["streamIds"][0], "stream-left");
+            EXPECT_EQ(cameras["streamIds"][1], "stream-right");
+            ASSERT_TRUE(cameras.contains("inputNames"));
+            EXPECT_EQ(cameras["inputNames"][0], "cam_left");
+            EXPECT_EQ(cameras["inputNames"][1], "cam_right");
+        }
+        bool sawMultiEvent = false;
+        if (mann.contains("events")) {
+            for (const auto& ev : mann["events"]) {
+                if (!ev.is_object() || ev.value("eventType", "") != "inference.reconstruction") {
+                    continue;
+                }
+                sawMultiEvent = true;
+                const auto& payload = ev["payload"];
+                ASSERT_TRUE(payload.contains("input_names"));
+                EXPECT_EQ(payload["input_names"][0], "cam_left");
+                ASSERT_TRUE(payload.contains("stream_ids"));
+                EXPECT_EQ(payload["stream_ids"][1], "stream-right");
+            }
+        }
+        EXPECT_TRUE(sawMultiEvent);
+    }
     op->destroy(handle);
 }

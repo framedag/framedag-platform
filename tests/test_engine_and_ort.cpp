@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
 #include <grpcpp/grpcpp.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <set>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 #include <onnxruntime_cxx_api.h>
@@ -15,6 +19,7 @@
 #include "DagExecutor.h"
 #include "PluginLoader.h"
 #include "WorkerService.h"
+#include "stream/StreamHub.h"
 
 namespace {
 std::vector<uint8_t> makeSyntheticJpeg() {
@@ -658,4 +663,127 @@ TEST(EngineAndOrtTest, EventPolicyControlsDerivedOutputEvents) {
             << reply.error();
         EXPECT_EQ(reply.events_size(), 0);
     }
+}
+
+TEST(EngineAndOrtTest, MultiStreamSyncMultiInputDagExecutor) {
+    framedag_core::PluginLoader loader;
+    std::vector<std::string> loadErrors;
+    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 4)
+        << (loadErrors.empty() ? "" : loadErrors.front());
+
+    framedag_engine::StreamHub hub;
+    framedag_engine::StreamConfig left;
+    left.streamId = "ms-left";
+    left.protocol = "test_pattern";
+    left.lifecycleMode = "always_on";
+    left.extra = {{"width", 160}, {"height", 120}, {"target_fps", 10}};
+    framedag_engine::StreamConfig right;
+    right.streamId = "ms-right";
+    right.protocol = "test_pattern";
+    right.lifecycleMode = "always_on";
+    right.extra = {{"width", 200}, {"height", 140}, {"target_fps", 8}};
+    std::string err;
+    ASSERT_TRUE(hub.startStream(left, err)) << err;
+    ASSERT_TRUE(hub.startStream(right, err)) << err;
+
+    nlohmann::json dag = {
+        {"id", "multi-input-test"},
+        {"schema_version", "1.0"},
+        {"execution_mode", "realtime_stream"},
+        {"queue_capacity", 4},
+        {"nodes",
+         nlohmann::json::array({
+             {{"id", "src"},
+              {"type", "source.managed_stream"},
+              {"config",
+               {{"stream_id", "ms-left"},
+                {"inputs", nlohmann::json::array({
+                               {{"name", "cam_left"}, {"stream_id", "ms-left"}},
+                               {{"name", "cam_right"}, {"stream_id", "ms-right"}},
+                           })}}}},
+             {{"id", "probe"},
+              {"type", "python.sandbox_op"},
+              {"config",
+               {{"operator", "multi_input_probe_py"},
+                {"timeout_ms", 5000},
+                {"max_inputs", 2},
+                {"label", "dual_camera_probe"}}}},
+         })},
+        {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "probe"}}})},
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<framedag::common::FrameDAGEvent> multiEvents;
+    framedag_engine::DagExecutor exec(
+        "dep-ms", "pipe-ms", "worker-test", &loader,
+        [&](const framedag::common::FrameDAGEvent& ev) {
+            if (ev.event_type() != "algorithm.multi_input") return;
+            std::lock_guard<std::mutex> lock(mutex);
+            multiEvents.push_back(ev);
+            cv.notify_all();
+        });
+    std::string initErr;
+    ASSERT_TRUE(exec.init(dag.dump(), {}, initErr)) << initErr;
+    std::vector<framedag_engine::StreamBinding> bindings(2);
+    bindings[0].name = "cam_left";
+    bindings[0].streamId = "ms-left";
+    bindings[1].name = "cam_right";
+    bindings[1].streamId = "ms-right";
+    exec.bindStreams(&hub, bindings);
+    ASSERT_TRUE(exec.start(err)) << err;
+
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(8),
+                                [&] { return !multiEvents.empty(); }))
+            << "Timed out waiting for multi_stream probe event";
+    }
+
+    nlohmann::json ann = nlohmann::json::object();
+    bool ready = false;
+    for (int i = 0; i < 80; ++i) {
+        auto snap = exec.latestSnapshot();
+        auto parsed = nlohmann::json::parse(snap.annotationsJson, nullptr, false);
+        if (!parsed.is_discarded() && parsed.contains("multi_input_probe")) {
+            ann = std::move(parsed);
+            ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_TRUE(ready) << "Snapshot never contained multi_input_probe annotations";
+    const auto& probe = ann["multi_input_probe"];
+    EXPECT_EQ(probe.value("input_count", 0), 2);
+    EXPECT_EQ(probe.value("mode", ""), "multi_input");
+    ASSERT_EQ(probe["inputs"].size(), 2u);
+    EXPECT_EQ(probe["inputs"][0].value("name", ""), "cam_left");
+    EXPECT_EQ(probe["inputs"][0].value("stream_id", ""), "ms-left");
+    EXPECT_EQ(probe["inputs"][0].value("width", 0), 160);
+    EXPECT_EQ(probe["inputs"][0].value("height", 0), 120);
+    EXPECT_EQ(probe["inputs"][1].value("name", ""), "cam_right");
+    EXPECT_EQ(probe["inputs"][1].value("stream_id", ""), "ms-right");
+    EXPECT_EQ(probe["inputs"][1].value("width", 0), 200);
+    EXPECT_EQ(probe["inputs"][1].value("height", 0), 140);
+
+    framedag::common::FrameDAGEvent ev;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ASSERT_FALSE(multiEvents.empty());
+        ev = multiEvents.front();
+    }
+    EXPECT_EQ(ev.event_type(), "algorithm.multi_input");
+    EXPECT_EQ(ev.category(), "algorithm");
+    EXPECT_EQ(ev.node_id(), "probe");
+    EXPECT_EQ(ev.stream_id(), "ms-left");
+    auto payload = nlohmann::json::parse(ev.payload_json(), nullptr, false);
+    ASSERT_FALSE(payload.is_discarded());
+    EXPECT_EQ(payload.value("input_count", 0), 2);
+    ASSERT_EQ(payload["inputs"].size(), 2u);
+    EXPECT_EQ(payload["inputs"][1].value("stream_id", ""), "ms-right");
+
+    exec.stop();
+    EXPECT_EQ(hub.subscriberCount("ms-left"), 0u);
+    EXPECT_EQ(hub.subscriberCount("ms-right"), 0u);
+    hub.shutdown();
 }

@@ -577,6 +577,107 @@ TEST(ControlPlaneIntegrationTest, EndToEndAuthModelsDagDeployHotUpdateAndExport)
                        "/v1/streams/stream-conveyor-demo/stop", "{}", token).status,
               200);
 
+    // 8b. Multi-stream / multi-input deployment (barrier-synced StreamHub inputs)
+    {
+        nlohmann::json multiDag = {
+            {"schema_version", "1.0"},
+            {"id", "multi-input-e2e"},
+            {"execution_mode", "realtime_stream"},
+            {"nodes",
+             nlohmann::json::array({
+                 {{"id", "src"},
+                  {"type", "source.test_pattern"},
+                  {"config", {{"width", 640}, {"height", 360}}}},
+                 {{"id", "probe"},
+                  {"type", "python.sandbox_op"},
+                  {"config",
+                   {{"operator", "multi_input_probe_py"},
+                    {"timeout_ms", 5000},
+                    {"max_inputs", 2},
+                    {"label", "two_stream_probe"}}}},
+             })},
+            {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "probe"}}})},
+        };
+        auto multiDepRes = httpCall(
+            httpPort, http::verb::post, "/v1/deployments",
+            nlohmann::json({{"pipelineId", "python-sandbox-demo"},
+                            {"name", "Multi Stream Probe"},
+                            {"dag", multiDag},
+                            {"inputs",
+                             nlohmann::json::array({
+                                 {{"name", "front_cam"}, {"streamId", "stream-conveyor-demo"}},
+                                 {{"name", "rear_cam"}, {"streamId", "stream-entrance-demo"}},
+                             })},
+                            {"autoStart", true}})
+                .dump(),
+            token);
+        ASSERT_EQ(multiDepRes.status, 201) << multiDepRes.body;
+        auto multiDep = nlohmann::json::parse(multiDepRes.body);
+        const std::string multiDepId = multiDep.value("id", "");
+        EXPECT_EQ(multiDep.value("streamId", ""), "stream-conveyor-demo");
+        ASSERT_TRUE(multiDep.contains("inputs"));
+        ASSERT_EQ(multiDep["inputs"].size(), 2u);
+        EXPECT_EQ(multiDep["inputs"][0].value("name", ""), "front_cam");
+        EXPECT_EQ(multiDep["inputs"][0].value("streamId", ""), "stream-conveyor-demo");
+        EXPECT_EQ(multiDep["inputs"][1].value("name", ""), "rear_cam");
+        EXPECT_EQ(multiDep["inputs"][1].value("streamId", ""), "stream-entrance-demo");
+        // Source node was rebased to managed_stream with both input bindings.
+        bool foundManagedSource = false;
+        for (const auto& n : multiDep["dag"]["nodes"]) {
+            if (n.value("type", "") == "source.managed_stream") {
+                foundManagedSource = true;
+                const auto& cfg = n["config"];
+                EXPECT_EQ(cfg.value("stream_id", ""), "stream-conveyor-demo");
+                ASSERT_TRUE(cfg.contains("inputs"));
+                ASSERT_EQ(cfg["inputs"].size(), 2u);
+                EXPECT_EQ(cfg["inputs"][1].value("name", ""), "rear_cam");
+                EXPECT_EQ(cfg["inputs"][1].value("stream_id", ""), "stream-entrance-demo");
+            }
+        }
+        EXPECT_TRUE(foundManagedSource);
+
+        nlohmann::json evList;
+        for (int attempt = 0; attempt < 80; ++attempt) {
+            auto evRes = httpCall(
+                httpPort, http::verb::get,
+                "/v1/events?eventType=algorithm.multi_input&deploymentId=" + multiDepId +
+                    "&limit=5",
+                "", token);
+            if (evRes.status == 200) {
+                evList = nlohmann::json::parse(evRes.body);
+                if (evList.contains("events") && !evList["events"].empty()) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ASSERT_TRUE(evList.contains("events"));
+        ASSERT_FALSE(evList["events"].empty())
+            << "Timed out waiting for algorithm.multi_input from multi-stream deployment";
+        const auto& mev = evList["events"][0];
+        EXPECT_EQ(mev.value("eventType", ""), "algorithm.multi_input");
+        EXPECT_EQ(mev.value("deploymentId", ""), multiDepId);
+        EXPECT_EQ(mev.value("nodeId", ""), "probe");
+        EXPECT_EQ(mev.value("streamId", ""), "stream-conveyor-demo");
+        const auto payload = mev.value("payload", nlohmann::json::object());
+        EXPECT_EQ(payload.value("input_count", 0), 2);
+        EXPECT_EQ(payload.value("mode", ""), "multi_input");
+        ASSERT_EQ(payload["inputs"].size(), 2u);
+        EXPECT_EQ(payload["inputs"][0].value("name", ""), "front_cam");
+        EXPECT_EQ(payload["inputs"][0].value("stream_id", ""), "stream-conveyor-demo");
+        EXPECT_EQ(payload["inputs"][1].value("name", ""), "rear_cam");
+        EXPECT_EQ(payload["inputs"][1].value("stream_id", ""), "stream-entrance-demo");
+
+        auto stopMulti = httpCall(httpPort, http::verb::post,
+                                  "/v1/deployments/" + multiDepId + "/stop", "{}", token);
+        EXPECT_EQ(stopMulti.status, 200) << stopMulti.body;
+        auto startMulti = httpCall(httpPort, http::verb::post,
+                                   "/v1/deployments/" + multiDepId + "/start", "{}", token);
+        EXPECT_EQ(startMulti.status, 200) << startMulti.body;
+        EXPECT_EQ(nlohmann::json::parse(startMulti.body).value("status", ""), "running");
+        auto delMulti = httpCall(httpPort, http::verb::delete_,
+                                 "/v1/deployments/" + multiDepId, "", token);
+        EXPECT_EQ(delMulti.status, 200) << delMulti.body;
+    }
+
     // 9. Policies CRUD + Simulate + Trigger fire + Deployment Override
     auto polList = httpCall(httpPort, http::verb::get, "/v1/policies", "", token);
     ASSERT_EQ(polList.status, 200);

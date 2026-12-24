@@ -11,7 +11,7 @@ other operator.
 | Model | Input | Output | FrameDAG integration |
 | --- | --- | --- | --- |
 | SAM (Segment Anything) | Single frame + point/box prompts or detection boxes | Per-object masks (bbox, area, RLE, optional PNG mask) | Stateless single-frame operator `sam_segment_py` |
-| VGGT-1B (Visual Geometry Grounded Transformer) | Multiple views / frames from one stream | Camera extrinsics/intrinsics, depth statistics, sampled 3D point cloud (PLY/GLB), camera poses JSON | Stateful multi-frame window operator `vggt_reconstruct_py` |
+| VGGT-1B (Visual Geometry Grounded Transformer) | Multiple views / frames from one stream or multiple streams | Camera extrinsics/intrinsics, depth statistics, sampled 3D point cloud (PLY/GLB), camera poses JSON | Stateful multi-frame/multi-input window operator `vggt_reconstruct_py` |
 
 ## Operator configuration
 
@@ -70,25 +70,36 @@ use the same encoder/decoder input/output convention and can be substituted via
   "device": "cuda",
   "dtype": "bf16",
   "num_frames": 2,
+  "max_inputs": 2,
   "preprocess_mode": "pad",
   "max_points": 12000,
   "output_dir": "/var/lib/framedag/vggt_output"
 }
 ```
 
-- While fewer than `num_frames` frames have arrived, the operator returns
+- While fewer than `num_frames` views have arrived, the operator returns
   `annotations.reconstruction_pending`.
 - After the window is full it runs VGGT and returns
   `annotations.reconstruction` containing:
   - `extrinsics`: `[S, 3, 4]` camera extrinsics
   - `intrinsics`: `[S, 3, 3]` camera intrinsics
   - `depth_stats`: per-frame min/max/mean/confidence
-  - `point_cloud`: `{path, sampled_points, total_valid_points, max_points}`
-    (ASCII PLY with XYZ + RGB)
+  - `point_cloud`: `{path, glb_path, sampled_points, total_valid_points, max_points}`
+    (ASCII PLY with XYZ + RGB and GLB scene)
+  - `camera_poses`: `{path, schema, frame_count}`
+  - `views`: `[{name, stream_id, frame_id, timestamp_ns}, ...]`
+  - `stream_ids` / `input_names`: source stream and logical input for each view
+- Multi-stream deployments are supported: bind multiple streams with
+  `inputs: [{name, streamId}, ...]` and the engine barrier-syncs one frame per
+  input into a single multi-input call (`frame.inputs`).  With two streams and
+  `num_frames: 2`, one synchronized call fills the whole reconstruction window.
+  See `docs/MULTI_STREAM_MULTI_INPUT.md`.
 - The buffered frames are cleared after a window is processed; subsequent
   frames start a new reconstruction window.
+- `max_inputs` (1..16) controls how many SHM input slots the Python sandbox
+  allocates; VGGT defaults it to `num_frames` when unset.
 - Model/source are loaded lazily and cached per sandbox process; GPU memory is
-  released after each window.
+  released after each window. No standalone VGGT service is required.
 
 Tested model: `facebook/VGGT-1B` (`model.safetensors` ~5.0 GB), available from
 ModelScope as `facebook/VGGT-1B`. The original checkpoint license is
@@ -176,7 +187,7 @@ Measured results:
 SAM / VGGT 算子同时通过 Python SDK `emit_event` 输出规范 Event v1 事件：
 
 - `sam_segment_py` → `inference.segmentation`（bbox/area/score、`mask_path` 作为 `mask` artifact）
-- `vggt_reconstruct_py` → `inference.reconstruction`（相机内外参/深度统计、`point_cloud` PLY、`glb` 场景与 `camera_poses` JSON artifacts）
+- `vggt_reconstruct_py` → `inference.reconstruction`（相机内外参/深度统计、`point_cloud` PLY、`glb` 场景、`camera_poses` JSON artifacts；多流场景携带 `views` / `stream_ids` / `input_names`）
 
 事件由 `DagExecutor` 归一化并附带节点/运行时来源信息后上报控制面，可查询、分析、WebSocket/Webhook 通知，详见 [`EVENTS.md`](EVENTS.md)。
 

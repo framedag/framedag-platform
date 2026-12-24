@@ -83,8 +83,15 @@ cd studio && npm install && npm run dev
 Python 沙箱在 NumPy 算子之外提供基础模型适配：
 
 - `sam_segment_py`：ONNX Runtime 运行 SlimSAM/SAM 编码器 + 提示/掩码解码器，支持点/框提示及从检测框自动生成提示，输出 `annotations.segmentations`（bbox、面积、RLE 与可选 PNG 掩码）。
-- `vggt_reconstruct_py`：缓冲多帧后运行 VGGT-1B，输出 `annotations.reconstruction`（相机外参/内参、深度统计和 PLY 点云）。
+- `vggt_reconstruct_py`：缓冲多帧后运行 VGGT-1B，输出 `annotations.reconstruction`（相机外参/内参、深度统计、PLY/GLB 点云与镜头位姿 JSON）；支持多流多视角输入。
 - 模型与运行环境可从 ModelScope / HuggingFace 镜像下载，详细配置、安装步骤和许可证说明见 [`docs/FOUNDATION_MODELS.md`](docs/FOUNDATION_MODELS.md)。
+
+## 多流与多输入编排
+
+- **部署多流绑定**：`POST /v1/deployments` 支持 `inputs: [{name, streamId}, ...]`（兼容 `streamId` / `streamIds`），一个部署可同时订阅多路 StreamHub 视频流，Worker gRPC `DeployRequest.inputs` 传递完整绑定。
+- **引擎同步与多输入 ABI**：`DagExecutor::bindStreams()` 对多流做 barrier/latest 同步，输出携带命名 `inputs` 的 `FramePacket`；`FrameDAGFrameContext` 追加 `inputs` / `input_count`，Python 沙箱通过多 SHM 槽位向 `FrameView.inputs` 提供多输入视图（`max_inputs` 可配置）。
+- **多视角基础模型**：VGGT 可直接接收来自多路相机的命名视图并联合重建，输出 `views` / `stream_ids` / `input_names` 与多相机 camera JSON；无需启动 VGGT 独立服务。
+- 详细设计、API、算子 ABI 与验证说明见 [`docs/MULTI_STREAM_MULTI_INPUT.md`](docs/MULTI_STREAM_MULTI_INPUT.md)。
 
 ## 推理运行时与加速
 
@@ -139,6 +146,7 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
 - **算法生效策略引擎 (`PolicyEngine`)**：
   - 支持 **7×24 跨零点时间窗**（时区 + `exclude_dates` 节假日排除）、**Webhook/PLC 外部事件**（`POST /v1/triggers/fire`，支持 `hold_sec`/`cooldown_sec`/`pre_roll_sec`）、**Worker 轻量运动侦测预触发**（`MotionDetector`）及 **跨流视觉事件级联**。
   - 支持 `ANY` / `ALL` / `NOT` 组合逻辑、`compute_gate` / `fps_profile` / `alert_gate` 三种门控模式，以及人工覆写（`MANUAL_FORCE_ON` / `MANUAL_SUPPRESSED` / 清除覆写）与 **Dry-Run 仿真评估器**。
+- **多流多输入编排**：一个部署可绑定多路 StreamHub 流，引擎按输入名 barrier 同步为多输入帧包，Python 沙箱与 C ABI 插件可同时读取多路图像，VGGT 等多视角模型可联合重建。
 - **双执行模式**：`realtime_stream`（`drop_oldest` 有界队列保低延迟）与 `strict_deterministic`（`block_and_preserve` 无丢帧保质检完整性）。
 - **单帧步进调试**：Studio 中一键执行 `DebugSingleFrame`，查看每个节点的耗时、预览图与标注 JSON。
 - **在线热更新**：在监控页鼠标绘制 ROI 多边形，通过 `PATCH /v1/deployments/:id/nodes/:nodeId` 不断流生效。

@@ -33,7 +33,9 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr size_t kMaxFrameBytes = 1920 * 1080 * 3 + 4096; // supports up to 1080p BGR8
+constexpr size_t kMaxFrameSlotBytes = 1920 * 1080 * 3 + 4096; // per input, supports up to 1080p BGR8
+constexpr size_t kDefaultMaxInputs = 4;
+constexpr size_t kMaxInputsLimit = 16;
 
 void copyErr(char* errBuf, size_t len, const std::string& msg)
 {
@@ -103,6 +105,8 @@ struct PythonProxyState {
     std::string sandboxDir = FRAMEDAG_SANDBOX_DIR;
     json opConfig = json::object();
     int timeoutMs = 1500;
+    size_t maxInputs = kDefaultMaxInputs;
+    size_t mappedSize = 0;
 
     std::mutex mutex;
     pid_t childPid = -1;
@@ -138,9 +142,11 @@ struct PythonProxyState {
             }
         }
         if (shmPtr && shmPtr != MAP_FAILED) {
-            ::munmap(shmPtr, kMaxFrameBytes);
+            ::munmap(shmPtr, mappedSize > 0 ? mappedSize
+                                            : (kMaxFrameSlotBytes * maxInputs));
             shmPtr = nullptr;
         }
+        mappedSize = 0;
         if (shmFd >= 0) {
             ::close(shmFd);
             shmFd = -1;
@@ -172,20 +178,22 @@ struct PythonProxyState {
         shmName = "/framedag_shm_" + tag;
         sockPath = "/tmp/framedag_py_" + tag + ".sock";
 
+        const size_t shmSize = kMaxFrameSlotBytes * maxInputs;
         shmFd = ::shm_open(shmName.c_str(), O_CREAT | O_RDWR, 0600);
-        if (shmFd < 0 || ::ftruncate(shmFd, static_cast<off_t>(kMaxFrameBytes)) != 0) {
+        if (shmFd < 0 || ::ftruncate(shmFd, static_cast<off_t>(shmSize)) != 0) {
             errorOut = "shm_open/ftruncate failed";
             stopChildLocked();
             return false;
         }
         shmPtr = static_cast<uint8_t*>(
-            ::mmap(nullptr, kMaxFrameBytes, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0));
+            ::mmap(nullptr, shmSize, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0));
         if (shmPtr == MAP_FAILED) {
             shmPtr = nullptr;
             errorOut = "mmap failed";
             stopChildLocked();
             return false;
         }
+        mappedSize = shmSize;
 
         ::unlink(sockPath.c_str());
         int listenFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -231,7 +239,8 @@ struct PythonProxyState {
             ::execlp(pyBin, pyBin, "-m", "framedag_sandbox.host",
                      "--socket", sockStr.c_str(),
                      "--shm", shmStr.c_str(),
-                     "--shm-size", std::to_string(kMaxFrameBytes).c_str(),
+                     "--shm-size", std::to_string(shmSize).c_str(),
+                     "--shm-slot-size", std::to_string(kMaxFrameSlotBytes).c_str(),
                      nullptr);
             ::_exit(127);
         }
@@ -314,6 +323,20 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
         st->opName = j.value("operator", st->opName);
         st->timeoutMs = j.value("timeout_ms", st->timeoutMs);
         st->sandboxDir = j.value("sandbox_dir", st->sandboxDir);
+        int requestedInputs = static_cast<int>(kDefaultMaxInputs);
+        if (j.contains("max_inputs") && j["max_inputs"].is_number_integer()) {
+            requestedInputs = j["max_inputs"].get<int>();
+        } else if (j.contains("num_frames") && j["num_frames"].is_number_integer()) {
+            requestedInputs = j["num_frames"].get<int>();
+        }
+        const size_t newMaxInputs = static_cast<size_t>(
+            std::clamp(requestedInputs, 1, static_cast<int>(kMaxInputsLimit)));
+        if (newMaxInputs != st->maxInputs) {
+            if (st->childPid > 0 || st->sockFd >= 0 || st->shmPtr || st->mappedSize > 0) {
+                st->stopChildLocked();
+            }
+            st->maxInputs = newMaxInputs;
+        }
         st->opConfig = j;
     }
     if (st->childPid > 0 && st->sockFd >= 0) {
@@ -332,16 +355,97 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
 int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
 {
     auto* st = static_cast<PythonProxyState*>(p);
-    if (!ctx || !ctx->image.data) {
-        copyErr(err, errLen, "empty input image");
+    if (!ctx) {
+        copyErr(err, errLen, "empty frame context");
         return -1;
     }
-    const size_t rowBytes = static_cast<size_t>(ctx->image.width) * static_cast<size_t>(ctx->image.channels);
-    const size_t frameBytes = rowBytes * static_cast<size_t>(ctx->image.height);
-    if (frameBytes > kMaxFrameBytes) {
-        copyErr(err, errLen, "frame exceeds SHM slot size (1080p BGR8)");
+
+    FrameDAGInputView implicitView{};
+    const FrameDAGInputView* views = ctx->inputs;
+    size_t viewCount = ctx->input_count;
+    if (!views || viewCount == 0) {
+        implicitView.name = "frame";
+        implicitView.stream_id = ctx->stream_id;
+        implicitView.frame_id = ctx->frame_id;
+        implicitView.timestamp_ns = ctx->timestamp_ns;
+        implicitView.image = ctx->image;
+        implicitView.annotations_json = ctx->annotations_json;
+        views = &implicitView;
+        viewCount = 1;
+    }
+    if (viewCount > st->maxInputs) {
+        copyErr(err, errLen,
+                ("input_count exceeds configured max_inputs (set max_inputs): " +
+                 std::to_string(viewCount) + " > " + std::to_string(st->maxInputs))
+                    .c_str());
         return -1;
     }
+
+    std::vector<size_t> frameBytes(viewCount, 0);
+    for (size_t i = 0; i < viewCount; ++i) {
+        const auto& img = views[i].image;
+        if (!img.data || img.width <= 0 || img.height <= 0 || img.channels <= 0) {
+            copyErr(err, errLen, ("empty input image at index " + std::to_string(i)).c_str());
+            return -1;
+        }
+        const size_t rowBytes =
+            static_cast<size_t>(img.width) * static_cast<size_t>(img.channels);
+        frameBytes[i] = rowBytes * static_cast<size_t>(img.height);
+        if (frameBytes[i] > kMaxFrameSlotBytes) {
+            copyErr(err, errLen,
+                    ("input " + std::to_string(i) + " exceeds SHM slot size (1080p BGR8)").c_str());
+            return -1;
+        }
+    }
+
+    json ann = (ctx->annotations_json && *ctx->annotations_json)
+                   ? json::parse(ctx->annotations_json, nullptr, false)
+                   : json::object();
+    if (ann.is_discarded()) ann = json::object();
+
+    const auto& primary = views[0];
+    const auto& primaryImg = primary.image;
+    json req = {
+        {"cmd", "process"},
+        {"operator", st->opName},
+        {"frame_id", primary.frame_id != 0 ? primary.frame_id : ctx->frame_id},
+        {"timestamp_ns", primary.timestamp_ns != 0 ? primary.timestamp_ns : ctx->timestamp_ns},
+        {"stream_id", (primary.stream_id && *primary.stream_id)
+                          ? primary.stream_id
+                          : (ctx->stream_id ? ctx->stream_id : "")},
+        {"width", primaryImg.width},
+        {"height", primaryImg.height},
+        {"channels", primaryImg.channels},
+        {"data_size", frameBytes[0]},
+        {"annotations", ann},
+    };
+    json inputsJson = json::array();
+    for (size_t i = 0; i < viewCount; ++i) {
+        const auto& iv = views[i];
+        const auto& img = iv.image;
+        json item = {
+            {"name", (iv.name && *iv.name) ? iv.name : ("input" + std::to_string(i))},
+            {"stream_id", (iv.stream_id && *iv.stream_id)
+                              ? iv.stream_id
+                              : (ctx->stream_id ? ctx->stream_id : "")},
+            {"frame_id", iv.frame_id != 0 ? iv.frame_id : ctx->frame_id},
+            {"timestamp_ns", iv.timestamp_ns != 0 ? iv.timestamp_ns : ctx->timestamp_ns},
+            {"width", img.width},
+            {"height", img.height},
+            {"channels", img.channels},
+            {"offset", i * kMaxFrameSlotBytes},
+            {"data_size", frameBytes[i]},
+        };
+        const char* ivAnn = iv.annotations_json;
+        const bool sameAnn = !ivAnn || !ctx->annotations_json ||
+                             std::strcmp(ivAnn, ctx->annotations_json) == 0;
+        if (!sameAnn) {
+            auto parsed = json::parse(ivAnn, nullptr, false);
+            item["annotations"] = parsed.is_discarded() ? json::object() : parsed;
+        }
+        inputsJson.push_back(std::move(item));
+    }
+    req["inputs"] = std::move(inputsJson);
 
     std::lock_guard<std::mutex> lock(st->mutex);
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -351,28 +455,19 @@ int pyProcess(void* p, FrameDAGFrameContext* ctx, char* err, size_t errLen)
             return -1;
         }
 
-        // Copy tightly-packed rows into POSIX shared memory slot
-        for (int y = 0; y < ctx->image.height; ++y) {
-            std::memcpy(st->shmPtr + static_cast<size_t>(y) * rowBytes,
-                        ctx->image.data + static_cast<size_t>(y) * ctx->image.stride,
-                        rowBytes);
+        // Copy each input's tightly-packed rows into its own POSIX SHM slot.
+        for (size_t i = 0; i < viewCount; ++i) {
+            const auto& img = views[i].image;
+            const size_t rowBytes =
+                static_cast<size_t>(img.width) * static_cast<size_t>(img.channels);
+            uint8_t* dst = st->shmPtr + i * kMaxFrameSlotBytes;
+            for (int y = 0; y < img.height; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
+                            img.data + static_cast<size_t>(y) * img.stride,
+                            rowBytes);
+            }
         }
 
-        json ann = (ctx->annotations_json && *ctx->annotations_json)
-                       ? json::parse(ctx->annotations_json, nullptr, false)
-                       : json::object();
-        if (ann.is_discarded()) ann = json::object();
-
-        json req = {
-            {"cmd", "process"},
-            {"operator", st->opName},
-            {"frame_id", ctx->frame_id},
-            {"width", ctx->image.width},
-            {"height", ctx->image.height},
-            {"channels", ctx->image.channels},
-            {"data_size", frameBytes},
-            {"annotations", ann},
-        };
         json resp;
         std::string rpcErr;
         if (st->sendRpcLocked(req, resp, rpcErr)) {
@@ -418,7 +513,7 @@ static const char* kPySchema = R"JSON({
     "operator": {
       "type": "string",
       "title": "Python 算子名",
-      "enum": ["edge_defect_py", "color_anomaly_py", "sam_segment_py", "vggt_reconstruct_py"],
+      "enum": ["edge_defect_py", "color_anomaly_py", "sam_segment_py", "vggt_reconstruct_py", "multi_input_probe_py"],
       "default": "edge_defect_py"
     },
     "timeout_ms": { "type": "integer", "title": "超时熔断(ms)", "default": 1500, "minimum": 50, "maximum": 300000 },
@@ -435,7 +530,8 @@ static const char* kPySchema = R"JSON({
     "code_dir": { "type": "string", "title": "VGGT 源码目录", "default": "" },
     "num_frames": { "type": "integer", "title": "VGGT 多帧窗口", "default": 2, "minimum": 1, "maximum": 16 },
     "output_dir": { "type": "string", "title": "3D 结果输出目录", "default": "" },
-    "device": { "type": "string", "title": "推理设备", "enum": ["auto", "cpu", "cuda", "gpu"], "default": "auto" }
+    "device": { "type": "string", "title": "推理设备", "enum": ["auto", "cpu", "cuda", "gpu"], "default": "auto" },
+    "max_inputs": { "type": "integer", "title": "最大多输入数量 (SHM slots)", "default": 4, "minimum": 1, "maximum": 16 }
   }
 })JSON";
 

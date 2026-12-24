@@ -318,6 +318,47 @@ nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
     return dag;
 }
 
+std::vector<std::pair<std::string, std::string>> extractDeploymentInputs(
+    const nlohmann::json& j) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!j.is_object()) return out;
+    auto add = [&](const std::string& rawName, const std::string& sid, bool defaultFrame) {
+        if (sid.empty()) return;
+        std::string name = rawName;
+        if (name.empty()) {
+            name = defaultFrame ? "frame" : ("input" + std::to_string(out.size()));
+        }
+        out.emplace_back(std::move(name), sid);
+    };
+    if (j.contains("inputs") && j["inputs"].is_array()) {
+        size_t idx = 0;
+        for (const auto& item : j["inputs"]) {
+            if (item.is_string()) {
+                add("input" + std::to_string(idx), item.get<std::string>(), false);
+            } else if (item.is_object()) {
+                const std::string sid = item.value(
+                    "streamId", item.value("stream_id", item.value("stream", "")));
+                const std::string name = item.value(
+                    "name", item.value("inputName", item.value("input_name", "")));
+                add(name, sid, false);
+            }
+            ++idx;
+        }
+    }
+    if (out.empty() && j.contains("streamIds") && j["streamIds"].is_array()) {
+        size_t idx = 0;
+        for (const auto& item : j["streamIds"]) {
+            if (item.is_string()) add("input" + std::to_string(idx), item.get<std::string>(), false);
+            ++idx;
+        }
+    }
+    if (out.empty()) {
+        const std::string sid = j.value("streamId", j.value("stream_id", ""));
+        add("frame", sid, true);
+    }
+    return out;
+}
+
 } // namespace
 
 bool AuthPrincipal::hasScope(const std::string& scope) const {
@@ -568,6 +609,29 @@ void ControlPlaneServer::fillStreamConfigProto(const nlohmann::json& s,
     out->set_extra_json(s.value("extra", nlohmann::json::object()).dump());
 }
 
+void ControlPlaneServer::fillDeploymentInputsProto(const nlohmann::json& source,
+                                                   framedag::worker::DeployRequest* dreq) {
+    if (!dreq) return;
+    const auto defs = extractDeploymentInputs(source);
+    if (defs.empty()) return;
+    dreq->set_stream_id(defs.front().second);
+    for (size_t i = 0; i < defs.size(); ++i) {
+        const auto& [name, sid] = defs[i];
+        auto* inp = dreq->add_inputs();
+        inp->set_input_name(name);
+        inp->set_stream_id(sid);
+        auto s = m_store.findStream(sid, true);
+        if (s) {
+            fillStreamConfigProto(*s, inp->mutable_stream_config());
+            inp->mutable_stream_config()->set_stream_id(sid);
+            if (i == 0) {
+                fillStreamConfigProto(*s, dreq->mutable_stream_config());
+                dreq->mutable_stream_config()->set_stream_id(sid);
+            }
+        }
+    }
+}
+
 bool ControlPlaneServer::startStreamInternal(const nlohmann::json& streamDoc,
                                              std::string& errorOut) {
     const std::string sid = streamDoc.value("id", "");
@@ -702,9 +766,16 @@ void ControlPlaneServer::handleDeviceOfflineCascade(const std::string& deviceId,
         const std::string sid = s.value("id", "");
         m_store.updateStreamStatus(sid, "offline", 0, 0, 0, 0, "", reason, 0);
         for (const auto& d : deps) {
-            if (d.value("streamId", "") == sid && d.value("status", "") == "running") {
-                reconcileDeployment(d, true);
+            if (d.value("status", "") != "running") continue;
+            const auto depInputs = extractDeploymentInputs(d);
+            bool usesStream = false;
+            for (const auto& [_, depSid] : depInputs) {
+                if (depSid == sid) {
+                    usesStream = true;
+                    break;
+                }
             }
+            if (usesStream) reconcileDeployment(d, true);
         }
     }
 }
@@ -713,17 +784,20 @@ void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool for
     if (dep.value("status", "") != "running") return;
     const std::string depId = dep.value("id", "");
     const std::string polId = dep.value("policyId", "");
-    const std::string streamId = dep.value("streamId", "");
     nlohmann::json pol = nlohmann::json::object();
     if (!polId.empty()) {
         if (auto p = m_store.findPolicy(polId)) pol = *p;
     }
 
     bool streamOnline = true;
-    if (!streamId.empty()) {
-        if (auto s = m_store.findStream(streamId, false)) {
+    for (const auto& [_, sid] : extractDeploymentInputs(dep)) {
+        if (sid.empty()) continue;
+        if (auto s = m_store.findStream(sid, false)) {
             const std::string st = s->value("status", "idle");
-            streamOnline = (st != "offline" && st != "error");
+            if (st == "offline" || st == "error") {
+                streamOnline = false;
+                break;
+            }
         }
     }
 
@@ -2425,14 +2499,24 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 return;
             }
             const std::string depId = body.value("id", "dep_" + framedag_auth::randomHex(6));
-            const std::string streamId = body.value("streamId", "");
+            const auto inputDefs = extractDeploymentInputs(body);
+            const std::string streamId = inputDefs.empty() ? "" : inputDefs.front().second;
+            nlohmann::json inputsJson = nlohmann::json::array();
+            nlohmann::json sourceInputsJson = nlohmann::json::array();
+            for (const auto& [name, sid] : inputDefs) {
+                inputsJson.push_back({{"name", name}, {"streamId", sid}});
+                sourceInputsJson.push_back({{"name", name}, {"stream_id", sid}});
+            }
             const std::string policyId = body.value("policyId", "");
             auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
-            if (!streamId.empty() && dag.contains("nodes") && dag["nodes"].is_array()) {
+            if (!inputDefs.empty() && dag.contains("nodes") && dag["nodes"].is_array()) {
                 for (auto& n : dag["nodes"]) {
                     if (n.value("type", "").rfind("source.", 0) == 0) {
                         n["type"] = "source.managed_stream";
                         n["config"] = {{"stream_id", streamId}};
+                        if (inputDefs.size() > 1) {
+                            n["config"]["inputs"] = sourceInputsJson;
+                        }
                         break;
                     }
                 }
@@ -2452,6 +2536,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 {"status", "stopped"},
                 {"dag", dag},
                 {"streamId", streamId},
+                {"inputs", inputsJson},
                 {"policyId", policyId},
                 {"activationState", initEval.activationState},
                 {"activationReason", initEval.reason},
@@ -2467,12 +2552,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 for (const auto& [mid, mp] : collectModelPaths()) {
                     (*dreq.mutable_model_paths())[mid] = mp;
                 }
-                if (!streamId.empty()) {
-                    dreq.set_stream_id(streamId);
-                    if (auto s = m_store.findStream(streamId, true)) {
-                        fillStreamConfigProto(*s, dreq.mutable_stream_config());
-                    }
-                }
+                fillDeploymentInputsProto(body, &dreq);
                 auto* ia = dreq.mutable_initial_activation();
                 ia->set_deployment_id(depId);
                 ia->set_active(initEval.active);
@@ -2555,6 +2635,15 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                     dreq.set_pipeline_json(applyModelMetadata((*d)["dag"], m_store).dump());
                     for (const auto& [mid, mp] : collectModelPaths()) {
                         (*dreq.mutable_model_paths())[mid] = mp;
+                    }
+                    fillDeploymentInputsProto(*d, &dreq);
+                    if (d->contains("activationState") || d->contains("activationReason")) {
+                        auto* ia = dreq.mutable_initial_activation();
+                        ia->set_deployment_id(depId);
+                        ia->set_active(d->value("activationState", "ACTIVE") == "ACTIVE");
+                        ia->set_alert_enabled(true);
+                        ia->set_activation_state(d->value("activationState", "ACTIVE"));
+                        ia->set_reason(d->value("activationReason", "always_active"));
                     }
                     st = stub->DeployPipeline(&ctx, dreq, &rep);
                     if (st.ok() && rep.ok()) m_store.updateDeploymentStatus(depId, "running");
@@ -3902,7 +3991,15 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
                 auto deps = m_store.listDeployments();
                 for (const auto& s : devStreams) {
                     for (const auto& d : deps) {
-                        if (d.value("streamId", "") == s.value("id", "") && d.value("status", "") == "running") {
+                        if (d.value("status", "") != "running") continue;
+                        bool bound = false;
+                        for (const auto& [_, depSid] : extractDeploymentInputs(d)) {
+                            if (depSid == s.value("id", "")) {
+                                bound = true;
+                                break;
+                            }
+                        }
+                        if (bound) {
                             send(makeJsonResp(http::status::conflict,
                                               {{"error", "device_has_running_deployment"},
                                                {"deploymentId", d.value("id", "")}},

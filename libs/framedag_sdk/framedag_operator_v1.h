@@ -46,6 +46,18 @@ typedef struct FrameDAGImageView {
     uint64_t data_size;
 } FrameDAGImageView;
 
+typedef struct FrameDAGInputView {
+    // Stable logical input name (e.g. "cam0" / "frame").
+    const char* name;
+    // Source stream id when the input originates from StreamHub.
+    const char* stream_id;
+    uint64_t frame_id;
+    int64_t timestamp_ns;
+    FrameDAGImageView image;
+    // Input annotations JSON (UTF-8, NUL-terminated); may alias ctx annotations.
+    const char* annotations_json;
+} FrameDAGInputView;
+
 typedef struct FrameDAGFrameContext {
     uint64_t frame_id;
     int64_t timestamp_ns;
@@ -65,6 +77,12 @@ typedef struct FrameDAGFrameContext {
     // Callback to free plugin-allocated out_annotations_json / out_image_data
     void (*release_output)(struct FrameDAGFrameContext* ctx);
     void* plugin_private;
+    // Multi-input views (multi-stream / multi-port). When input_count == 0,
+    // treat the primary `image`/`stream_id` fields above as one implicit
+    // input named "frame". When input_count > 0, inputs[0] mirrors the
+    // primary image for backward-compatible plugins.
+    const FrameDAGInputView* inputs;
+    size_t input_count;
 } FrameDAGFrameContext;
 
 typedef struct FrameDAGOperatorPort {

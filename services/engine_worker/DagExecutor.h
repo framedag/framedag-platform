@@ -75,6 +75,13 @@ struct OverlaySnapshot {
 
 using EventCallback = std::function<void(const framedag::common::FrameDAGEvent&)>;
 
+struct StreamBinding {
+    std::string name;       // logical input name passed to multi-input operators
+    std::string streamId;   // StreamHub stream id (and subscription key)
+    bool hasAutoStart = false;
+    StreamConfig autoStartCfg;
+};
+
 class DagExecutor {
 public:
     DagExecutor(std::string deploymentId,
@@ -87,6 +94,10 @@ public:
     void bindStream(StreamHub* hub,
                     const std::string& streamId,
                     const StreamConfig* autoStartCfg = nullptr);
+    // Bind multiple StreamHub streams as named inputs. The source loop emits
+    // barrier-synchronized multi-input FramePackets (latest frame from each
+    // input once all inputs have produced a frame).
+    void bindStreams(StreamHub* hub, const std::vector<StreamBinding>& bindings);
 
     bool init(const std::string& pipelineJson,
               const std::unordered_map<std::string, std::string>& modelPaths,
@@ -125,11 +136,22 @@ private:
     framedag_core::PluginLoader* m_plugins;
     EventCallback m_onEvent;
 
+    struct BoundStream {
+        std::string name;
+        std::string streamId;
+        bool hasAutoStart = false;
+        StreamConfig autoStartCfg;
+        std::shared_ptr<StreamSubscriber> subscriber;
+    };
+
     StreamHub* m_streamHub = nullptr;
     std::string m_streamId;
     bool m_hasAutoStartCfg = false;
     StreamConfig m_autoStartCfg;
-    std::shared_ptr<StreamSubscriber> m_subscriber;
+    std::vector<BoundStream> m_streamInputs;
+    void ensureStreamBindingsFromSourceConfig();
+    bool enqueuePacket(framedag_core::FramePacket&& pkt, bool dropOldest);
+    void flushPreRollToQueue();
 
     framedag_core::DagSpec m_spec;
     std::unordered_map<std::string, std::unique_ptr<NodeInstance>> m_nodes;

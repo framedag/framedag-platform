@@ -84,6 +84,8 @@ private:
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,
                                framedag::worker::StreamConfigRequest* out);
+    void fillDeploymentInputsProto(const nlohmann::json& source,
+                                   framedag::worker::DeployRequest* dreq);
     bool startStreamInternal(const nlohmann::json& streamWithSecrets, std::string& errorOut);
     bool stopStreamInternal(const std::string& streamId, std::string& errorOut);
     nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);

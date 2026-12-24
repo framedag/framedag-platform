@@ -69,15 +69,22 @@ message ActivationUpdateRequest {
   string motion_config_json = 8;
 }
 
+message StreamInputRequest {
+  string input_name = 1;                 // logical name exposed to multi-input operators
+  string stream_id = 2;
+  StreamConfigRequest stream_config = 3;
+}
+
 message DeployRequest {
   string deployment_id = 1;
   string pipeline_id = 2;
   string pipeline_json = 3;
   map<string, string> model_paths = 4; // model_id -> local path or download URL
   string control_plane_token = 5;
-  string stream_id = 6;
+  string stream_id = 6;                // legacy single-stream binding (first input)
   StreamConfigRequest stream_config = 7;
   ActivationUpdateRequest initial_activation = 8;
+  repeated StreamInputRequest inputs = 9; // multi-stream / multi-input bindings
 }
 
 message StopDeployRequest {

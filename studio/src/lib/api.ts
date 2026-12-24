@@ -262,6 +262,7 @@ export async function createDeployment(payload: {
   pipelineId: string
   name: string
   streamId?: string
+  inputs?: { name: string; streamId: string }[]
   policyId?: string
   autoStart?: boolean
 }): Promise<DeploymentInfo> {

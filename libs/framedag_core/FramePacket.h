@@ -44,12 +44,25 @@ struct FrameEvent {
     nlohmann::json payload = nlohmann::json::object();
 };
 
+struct FrameInput {
+    std::string name;       // logical input name, e.g. "cam_left" / "frame"
+    std::string streamId;   // source stream id
+    uint64_t frameId = 0;
+    int64_t timestampNs = 0;
+    ImageBuffer image;
+    nlohmann::json annotations = nlohmann::json::object();
+};
+
 struct FramePacket {
     uint64_t frameId = 0;
     int64_t timestampNs = 0;
     std::string streamId;
     ImageBuffer image;
     nlohmann::json annotations = nlohmann::json::object();
+    // Named multi-input views for multi-stream / multi-port pipelines.
+    // For legacy single-stream frames this may be empty; consumers should
+    // fall back to the primary image/streamId fields above.
+    std::vector<FrameInput> inputs;
 
     static nlohmann::json makeEmptyAnnotations();
     static std::string toYoloTxt(const nlohmann::json& annotations, int imgW, int imgH);

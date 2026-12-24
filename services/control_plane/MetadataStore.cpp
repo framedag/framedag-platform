@@ -210,7 +210,8 @@ CREATE TABLE IF NOT EXISTS pipelines (
   current_version INTEGER NOT NULL DEFAULT 1,
   dag_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  inputs_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS pipeline_versions (
@@ -423,6 +424,7 @@ CREATE TABLE IF NOT EXISTS device_channels (
         "ALTER TABLE deployments ADD COLUMN activation_state TEXT NOT NULL DEFAULT 'ACTIVE';",
         "ALTER TABLE deployments ADD COLUMN activation_reason TEXT NOT NULL DEFAULT 'always_active';",
         "ALTER TABLE deployments ADD COLUMN manual_override_json TEXT NOT NULL DEFAULT '{}';",
+        "ALTER TABLE deployments ADD COLUMN inputs_json TEXT NOT NULL DEFAULT '[]';",
         "ALTER TABLE streams ADD COLUMN device_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE streams ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE streams ADD COLUMN stream_profile TEXT NOT NULL DEFAULT 'custom';",
@@ -1403,7 +1405,7 @@ bool MetadataStore::insertDeployment(const nlohmann::json& d) {
             m_db,
             "INSERT INTO deployments (id, name, pipeline_id, worker_id, status, dag_json, "
             "stream_id, policy_id, activation_state, activation_reason, manual_override_json, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "created_at, updated_at, inputs_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
@@ -1421,6 +1423,8 @@ bool MetadataStore::insertDeployment(const nlohmann::json& d) {
     bindText(stmt, 11, d.value("manualOverride", nlohmann::json::object()).dump());
     sqlite3_bind_int64(stmt, 12, ts);
     sqlite3_bind_int64(stmt, 13, ts);
+    bindText(stmt, 14,
+             d.contains("inputs") && d["inputs"].is_array() ? d["inputs"].dump() : "[]");
     return sqlite3_step(stmt) == SQLITE_DONE;
 }
 
@@ -1528,13 +1532,18 @@ nlohmann::json MetadataStore::listDeployments() {
     if (sqlite3_prepare_v2(
             m_db,
             "SELECT id, name, pipeline_id, worker_id, status, dag_json, stream_id, policy_id, "
-            "activation_state, activation_reason, manual_override_json, created_at, updated_at "
-            "FROM deployments ORDER BY updated_at DESC;",
+            "activation_state, activation_reason, manual_override_json, created_at, updated_at, "
+            "inputs_json FROM deployments ORDER BY updated_at DESC;",
             -1, &stmt, nullptr) != SQLITE_OK) {
         return arr;
     }
     StmtGuard g{stmt};
     while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const std::string streamId = colText(stmt, 6);
+        nlohmann::json inputs = parseJsonOr(colText(stmt, 13), nlohmann::json::array());
+        if ((!inputs.is_array() || inputs.empty()) && !streamId.empty()) {
+            inputs = nlohmann::json::array({{{"name", "frame"}, {"streamId", streamId}}});
+        }
         arr.push_back({
             {"id", colText(stmt, 0)},
             {"name", colText(stmt, 1)},
@@ -1542,7 +1551,8 @@ nlohmann::json MetadataStore::listDeployments() {
             {"workerId", colText(stmt, 3)},
             {"status", colText(stmt, 4)},
             {"dag", parseJsonOr(colText(stmt, 5), nlohmann::json::object())},
-            {"streamId", colText(stmt, 6)},
+            {"streamId", streamId},
+            {"inputs", std::move(inputs)},
             {"policyId", colText(stmt, 7)},
             {"activationState", colText(stmt, 8)},
             {"activationReason", colText(stmt, 9)},
@@ -2677,11 +2687,26 @@ nlohmann::json MetadataStore::listStreams(bool includeSecrets) {
 
         int boundCount = 0;
         sqlite3_stmt* cs = nullptr;
-        if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM deployments WHERE stream_id=?;", -1,
+        if (sqlite3_prepare_v2(m_db, "SELECT stream_id, inputs_json FROM deployments;", -1,
                                &cs, nullptr) == SQLITE_OK) {
             StmtGuard gc{cs};
-            bindText(cs, 1, id);
-            if (sqlite3_step(cs) == SQLITE_ROW) boundCount = sqlite3_column_int(cs, 0);
+            while (sqlite3_step(cs) == SQLITE_ROW) {
+                if (colText(cs, 0) == id) {
+                    ++boundCount;
+                    continue;
+                }
+                auto inputs = parseJsonOr(colText(cs, 1), nlohmann::json::array());
+                if (!inputs.is_array()) continue;
+                for (const auto& inp : inputs) {
+                    if (!inp.is_object()) continue;
+                    const std::string sid = inp.value(
+                        "streamId", inp.value("stream_id", inp.value("stream", "")));
+                    if (sid == id) {
+                        ++boundCount;
+                        break;
+                    }
+                }
+            }
         }
 
         const bool inheritAuth = sqlite3_column_int(stmt, 28) != 0;

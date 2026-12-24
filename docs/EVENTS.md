@@ -89,10 +89,11 @@ FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT
 - `detections` → `inference.detection`（推理节点）或 `algorithm.detection`（OpenCV/Python 算法节点）
 - `classifications` → `inference.classification`
 - `segmentations` → `inference.segmentation`（含 `mask` artifact）
-- `reconstruction` → `inference.reconstruction`（含 `point_cloud` PLY、`glb`、`camera_poses` artifacts）
+- `reconstruction` → `inference.reconstruction`（含 `point_cloud` PLY、`glb`、`camera_poses` artifacts；多流场景 payload 含 `views` / `stream_ids` / `input_names`）
 - `measurements` → `algorithm.measurement`
 - `judgement` 变化 → `quality.judgement`（仅状态变化时发出）
 - `ocr` → `inference.ocr`
+- `multi_input_probe`（诊断算子）→ `algorithm.multi_input`
 - 显式 `annotations["events"]`（保留原有规则告警/级联行为）
 
 推理插件（`ort.*` / `ov.*` / `trt.*` / `python.sandbox_op`）会在输出中追加

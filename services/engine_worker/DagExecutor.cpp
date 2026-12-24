@@ -392,14 +392,173 @@ void DagExecutor::bindStream(StreamHub* hub,
                              const std::string& streamId,
                              const StreamConfig* autoStartCfg)
 {
-    m_streamHub = hub;
-    m_streamId = streamId;
+    StreamBinding b;
+    b.name = "frame";
+    b.streamId = streamId;
     if (autoStartCfg) {
-        m_hasAutoStartCfg = true;
-        m_autoStartCfg = *autoStartCfg;
-    } else {
-        m_hasAutoStartCfg = false;
+        b.hasAutoStart = true;
+        b.autoStartCfg = *autoStartCfg;
     }
+    bindStreams(hub, {b});
+}
+
+void DagExecutor::bindStreams(StreamHub* hub, const std::vector<StreamBinding>& bindings)
+{
+    m_streamHub = hub;
+    m_streamInputs.clear();
+    m_hasAutoStartCfg = false;
+    m_streamId.clear();
+    for (const auto& b : bindings) {
+        if (b.streamId.empty()) continue;
+        BoundStream bs;
+        bs.name = b.name.empty() ? ("input" + std::to_string(m_streamInputs.size())) : b.name;
+        bs.streamId = b.streamId;
+        bs.hasAutoStart = b.hasAutoStart;
+        bs.autoStartCfg = b.autoStartCfg;
+        m_streamInputs.push_back(std::move(bs));
+    }
+    if (!m_streamInputs.empty()) {
+        m_streamId = m_streamInputs.front().streamId;
+        m_sourceType = "source.managed_stream";
+        m_sourceConfig = json::object();
+        m_sourceConfig["stream_id"] = m_streamId;
+        if (m_streamInputs.size() > 1) {
+            json cfgInputs = json::array();
+            for (const auto& bs : m_streamInputs) {
+                cfgInputs.push_back({{"name", bs.name}, {"stream_id", bs.streamId}});
+            }
+            m_sourceConfig["inputs"] = std::move(cfgInputs);
+        }
+    }
+}
+
+void DagExecutor::ensureStreamBindingsFromSourceConfig()
+{
+    if (!m_streamInputs.empty() || !m_streamHub) return;
+    if (m_sourceConfig.contains("inputs") && m_sourceConfig["inputs"].is_array()) {
+        std::vector<StreamBinding> bindings;
+        size_t idx = 0;
+        for (const auto& item : m_sourceConfig["inputs"]) {
+            if (!item.is_object()) {
+                ++idx;
+                continue;
+            }
+            const std::string sid = item.value("stream_id", item.value("streamId", ""));
+            if (sid.empty()) {
+                ++idx;
+                continue;
+            }
+            StreamBinding b;
+            b.name = item.value("name", "input" + std::to_string(idx));
+            b.streamId = sid;
+            bindings.push_back(std::move(b));
+            ++idx;
+        }
+        if (!bindings.empty()) {
+            bindStreams(m_streamHub, bindings);
+            return;
+        }
+    }
+    std::string sid = m_streamId;
+    if (sid.empty() && m_sourceType == "source.managed_stream") {
+        sid = m_sourceConfig.value("stream_id", "");
+    }
+    if (!sid.empty()) {
+        StreamBinding b;
+        b.name = "frame";
+        b.streamId = sid;
+        bindStreams(m_streamHub, {b});
+    }
+}
+
+bool DagExecutor::enqueuePacket(framedag_core::FramePacket&& pkt, bool dropOldest)
+{
+    const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
+    std::unique_lock<std::mutex> lock(m_qMutex);
+    if (dropOldest) {
+        while (m_queue.size() >= maxQ) {
+            m_queue.pop_front();
+            m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        m_qNotFull.wait(lock, [this, maxQ] {
+            return !m_running.load(std::memory_order_acquire) || m_queue.size() < maxQ;
+        });
+        if (!m_running.load(std::memory_order_acquire)) return false;
+    }
+    m_queue.push_back(std::move(pkt));
+    m_qNotEmpty.notify_one();
+    return true;
+}
+
+void DagExecutor::flushPreRollToQueue()
+{
+    if (!m_streamHub || m_streamInputs.empty()) return;
+    const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
+    if (m_streamInputs.size() == 1) {
+        const auto& in = m_streamInputs.front();
+        auto pre = m_streamHub->copyPreRollFrames(in.streamId);
+        for (auto& hf : pre) {
+            if (!hf.image || hf.image->empty()) continue;
+            framedag_core::FramePacket pkt;
+            pkt.frameId = hf.frameId;
+            pkt.timestampNs = hf.timestampMs * 1000000LL;
+            pkt.streamId = in.streamId;
+            pkt.image = *hf.image;
+            pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+            framedag_core::FrameInput fi;
+            fi.name = in.name;
+            fi.streamId = in.streamId;
+            fi.frameId = hf.frameId;
+            fi.timestampNs = hf.timestampMs * 1000000LL;
+            fi.image = *hf.image;
+            fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+            pkt.inputs.push_back(std::move(fi));
+            {
+                std::lock_guard<std::mutex> lock(m_qMutex);
+                while (m_queue.size() >= maxQ + pre.size()) m_queue.pop_front();
+                m_queue.push_back(std::move(pkt));
+            }
+        }
+        m_qNotEmpty.notify_all();
+        return;
+    }
+    // Multi-stream pre-roll: take the latest buffered frame from every input
+    // and emit one barrier-synchronized multi-input packet.
+    std::vector<HubFrame> latest;
+    latest.reserve(m_streamInputs.size());
+    for (const auto& in : m_streamInputs) {
+        auto pre = m_streamHub->copyPreRollFrames(in.streamId);
+        if (pre.empty()) return;
+        latest.push_back(pre.back());
+    }
+    if (latest.empty() || !latest[0].image || latest[0].image->empty()) return;
+    framedag_core::FramePacket pkt;
+    pkt.frameId = latest[0].frameId;
+    pkt.timestampNs = latest[0].timestampMs * 1000000LL;
+    pkt.streamId = m_streamInputs.front().streamId;
+    pkt.image = *latest[0].image;
+    pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+    for (size_t i = 0; i < m_streamInputs.size(); ++i) {
+        if (!latest[i].image || latest[i].image->empty()) continue;
+        framedag_core::FrameInput fi;
+        fi.name = m_streamInputs[i].name;
+        fi.streamId = m_streamInputs[i].streamId;
+        fi.frameId = latest[i].frameId;
+        fi.timestampNs = latest[i].timestampMs * 1000000LL;
+        fi.image = *latest[i].image;
+        fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+        pkt.inputs.push_back(std::move(fi));
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_qMutex);
+        while (m_queue.size() >= maxQ) {
+            m_queue.pop_front();
+            m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
+        m_queue.push_back(std::move(pkt));
+    }
+    m_qNotEmpty.notify_all();
 }
 
 void DagExecutor::setActivation(const ActivationUpdate& upd)
@@ -408,8 +567,8 @@ void DagExecutor::setActivation(const ActivationUpdate& upd)
     m_alertEnabled.store(upd.alertEnabled, std::memory_order_release);
     if (upd.targetFps > 0) {
         m_targetFps.store(upd.targetFps, std::memory_order_release);
-        if (m_subscriber) {
-            m_subscriber->setTargetFps(upd.targetFps);
+        for (auto& in : m_streamInputs) {
+            if (in.subscriber) in.subscriber->setTargetFps(upd.targetFps);
         }
     }
     {
@@ -421,23 +580,8 @@ void DagExecutor::setActivation(const ActivationUpdate& upd)
     }
 
     // Flush pre-roll frames when waking up if requested
-    if (upd.flushPreRoll && !wasActive && upd.active && m_streamHub && !m_streamId.empty()) {
-        auto pre = m_streamHub->copyPreRollFrames(m_streamId);
-        if (!pre.empty()) {
-            std::lock_guard<std::mutex> lock(m_qMutex);
-            const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity)) + pre.size();
-            for (auto& hf : pre) {
-                if (!hf.image || hf.image->empty()) continue;
-                framedag_core::FramePacket pkt;
-                pkt.frameId = hf.frameId;
-                pkt.timestampNs = hf.timestampMs * 1000000LL;
-                pkt.streamId = m_streamId;
-                pkt.image = *hf.image;
-                pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
-                if (m_queue.size() < maxQ) m_queue.push_back(std::move(pkt));
-            }
-            m_qNotEmpty.notify_all();
-        }
+    if (upd.flushPreRoll && !wasActive && upd.active && m_streamHub) {
+        flushPreRollToQueue();
     }
 }
 
@@ -449,7 +593,8 @@ bool DagExecutor::start(std::string& errorOut)
     if (m_streamId.empty() && m_sourceType == "source.managed_stream") {
         m_streamId = m_sourceConfig.value("stream_id", "");
     }
-    if (!m_streamHub || m_streamId.empty()) {
+    ensureStreamBindingsFromSourceConfig();
+    if (m_streamInputs.empty() && (!m_streamHub || m_streamId.empty())) {
         // Validate inline media source opens cleanly before starting threads
         MediaSource probe;
         if (!probe.configure(m_sourceType, m_sourceConfig, errorOut)) {
@@ -467,10 +612,12 @@ void DagExecutor::stop()
     if (!m_running.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    if (m_subscriber && m_streamHub) {
-        m_streamHub->unsubscribe(m_subscriber);
-        m_subscriber.reset();
+    if (m_streamHub) {
+        for (auto& in : m_streamInputs) {
+            if (in.subscriber) m_streamHub->unsubscribe(in.subscriber);
+        }
     }
+    for (auto& in : m_streamInputs) in.subscriber.reset();
     m_qNotEmpty.notify_all();
     m_qNotFull.notify_all();
     if (m_sourceThread.joinable()) m_sourceThread.join();
@@ -516,43 +663,106 @@ void DagExecutor::sourceLoop()
     const size_t maxQ = static_cast<size_t>(std::max(1, m_spec.queueCapacity));
     const bool dropOldest = (m_spec.executionMode == "realtime_stream");
 
-    if (m_streamHub && !m_streamId.empty()) {
+    auto makePacket = [](const std::string& name,
+                         const std::string& streamId,
+                         const HubFrame& hf) {
+        framedag_core::FramePacket pkt;
+        pkt.frameId = hf.frameId;
+        pkt.timestampNs = hf.timestampMs * 1000000LL;
+        pkt.streamId = streamId;
+        pkt.image = *hf.image;
+        pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+        framedag_core::FrameInput fi;
+        fi.name = name.empty() ? "frame" : name;
+        fi.streamId = streamId;
+        fi.frameId = hf.frameId;
+        fi.timestampNs = pkt.timestampNs;
+        fi.image = *hf.image;
+        fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+        pkt.inputs.push_back(std::move(fi));
+        return pkt;
+    };
+
+    if (m_streamHub && !m_streamInputs.empty()) {
         StreamSubscriberOptions opts;
         opts.targetFps = std::max(1, m_targetFps.load(std::memory_order_acquire));
         opts.queueCapacity = maxQ;
         opts.dropOldest = dropOldest;
-        m_subscriber = m_streamHub->subscribe(
-            m_streamId, opts, m_hasAutoStartCfg ? &m_autoStartCfg : nullptr);
-        if (!m_subscriber) {
+        for (auto& in : m_streamInputs) {
+            in.subscriber = m_streamHub->subscribe(
+                in.streamId, opts, in.hasAutoStart ? &in.autoStartCfg : nullptr);
+            if (!in.subscriber) {
+                for (auto& other : m_streamInputs) {
+                    if (other.subscriber) m_streamHub->unsubscribe(other.subscriber);
+                    other.subscriber.reset();
+                }
+                return;
+            }
+        }
+
+        if (m_streamInputs.size() == 1) {
+            auto& in = m_streamInputs.front();
+            while (m_running.load(std::memory_order_acquire)) {
+                HubFrame hf;
+                if (!in.subscriber->pop(hf, 150)) continue;
+                if (!hf.image || hf.image->empty()) continue;
+                if (!enqueuePacket(makePacket(in.name, in.streamId, hf), dropOldest)) break;
+            }
             return;
         }
-        while (m_running.load(std::memory_order_acquire)) {
-            HubFrame hf;
-            if (!m_subscriber->pop(hf, 150)) continue;
-            if (!hf.image || hf.image->empty()) continue;
 
-            framedag_core::FramePacket pkt;
-            pkt.frameId = hf.frameId;
-            pkt.timestampNs = hf.timestampMs * 1000000LL;
-            pkt.streamId = m_streamId;
-            pkt.image = *hf.image;
-            pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
-            {
-                std::unique_lock<std::mutex> lock(m_qMutex);
-                if (dropOldest) {
-                    while (m_queue.size() >= maxQ) {
-                        m_queue.pop_front();
+        // Multi-stream barrier sync: keep the latest pending frame per input
+        // and emit one multi-input packet once every input has a fresh frame.
+        const size_t n = m_streamInputs.size();
+        std::vector<HubFrame> latest(n);
+        std::vector<bool> hasFrame(n, false);
+        while (m_running.load(std::memory_order_acquire)) {
+            bool gotAny = false;
+            for (size_t i = 0; i < n; ++i) {
+                HubFrame hf;
+                while (m_streamInputs[i].subscriber &&
+                       m_streamInputs[i].subscriber->pop(hf, 0)) {
+                    if (!hf.image || hf.image->empty()) continue;
+                    if (hasFrame[i]) {
                         m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
                     }
-                } else {
-                    m_qNotFull.wait(lock, [this, maxQ] {
-                        return !m_running.load(std::memory_order_acquire) || m_queue.size() < maxQ;
-                    });
-                    if (!m_running.load(std::memory_order_acquire)) break;
+                    latest[i] = std::move(hf);
+                    hasFrame[i] = true;
+                    gotAny = true;
                 }
-                m_queue.push_back(std::move(pkt));
             }
-            m_qNotEmpty.notify_one();
+            bool all = true;
+            for (size_t i = 0; i < n; ++i) {
+                if (!hasFrame[i]) {
+                    all = false;
+                    break;
+                }
+            }
+            if (!all) {
+                if (!gotAny) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                continue;
+            }
+            framedag_core::FramePacket pkt;
+            pkt.frameId = latest[0].frameId;
+            pkt.timestampNs = latest[0].timestampMs * 1000000LL;
+            pkt.streamId = m_streamInputs[0].streamId;
+            pkt.image = *latest[0].image;
+            pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+            pkt.inputs.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                framedag_core::FrameInput fi;
+                fi.name = m_streamInputs[i].name;
+                fi.streamId = m_streamInputs[i].streamId;
+                fi.frameId = latest[i].frameId;
+                fi.timestampNs = latest[i].timestampMs * 1000000LL;
+                fi.image = *latest[i].image;
+                fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+                pkt.inputs.push_back(std::move(fi));
+            }
+            for (size_t i = 0; i < n; ++i) hasFrame[i] = false;
+            if (!enqueuePacket(std::move(pkt), dropOldest)) break;
         }
         return;
     }
@@ -578,23 +788,16 @@ void DagExecutor::sourceLoop()
             }
             break;
         }
+        framedag_core::FrameInput fi;
+        fi.name = "frame";
+        fi.streamId = m_deploymentId;
+        fi.frameId = pkt.frameId;
+        fi.timestampNs = pkt.timestampNs;
+        fi.image = pkt.image;
+        fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+        pkt.inputs.push_back(std::move(fi));
 
-        {
-            std::unique_lock<std::mutex> lock(m_qMutex);
-            if (dropOldest) {
-                while (m_queue.size() >= maxQ) {
-                    m_queue.pop_front();
-                    m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
-                }
-            } else {
-                m_qNotFull.wait(lock, [this, maxQ] {
-                    return !m_running.load(std::memory_order_acquire) || m_queue.size() < maxQ;
-                });
-                if (!m_running.load(std::memory_order_acquire)) break;
-            }
-            m_queue.push_back(std::move(pkt));
-        }
-        m_qNotEmpty.notify_one();
+        if (!enqueuePacket(std::move(pkt), dropOldest)) break;
 
         const auto elapsed = std::chrono::steady_clock::now() - t0;
         if (elapsed < interval) {
@@ -688,6 +891,31 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
             ctx.image = pkt.image.view();
             const std::string inAnn = pkt.annotations.dump();
             ctx.annotations_json = inAnn.c_str();
+            std::vector<FrameDAGInputView> inputViews;
+            if (pkt.inputs.empty()) {
+                FrameDAGInputView iv{};
+                iv.name = "frame";
+                iv.stream_id = pkt.streamId.c_str();
+                iv.frame_id = pkt.frameId;
+                iv.timestamp_ns = pkt.timestampNs;
+                iv.image = pkt.image.view();
+                iv.annotations_json = inAnn.c_str();
+                inputViews.push_back(iv);
+            } else {
+                inputViews.reserve(pkt.inputs.size());
+                for (const auto& fi : pkt.inputs) {
+                    FrameDAGInputView iv{};
+                    iv.name = fi.name.empty() ? "input" : fi.name.c_str();
+                    iv.stream_id = fi.streamId.empty() ? pkt.streamId.c_str() : fi.streamId.c_str();
+                    iv.frame_id = fi.frameId > 0 ? fi.frameId : pkt.frameId;
+                    iv.timestamp_ns = fi.timestampNs != 0 ? fi.timestampNs : pkt.timestampNs;
+                    iv.image = fi.image.view();
+                    iv.annotations_json = inAnn.c_str();
+                    inputViews.push_back(iv);
+                }
+            }
+            ctx.inputs = inputViews.data();
+            ctx.input_count = inputViews.size();
 
             char errBuf[512] = {};
             const int rc = ni.desc->process(ni.handle, &ctx, errBuf, sizeof(errBuf));
@@ -711,6 +939,7 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
                                     rowBytes);
                     }
                     pkt.image = std::move(copied);
+                    if (!pkt.inputs.empty()) pkt.inputs[0].image = pkt.image;
                 }
             }
             if (ctx.release_output) {
@@ -1388,6 +1617,16 @@ bool DagExecutor::debugSingleFrame(const std::string& pipelineJson,
     pkt.streamId = "debug";
     pkt.image = std::move(*img);
     pkt.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+    {
+        framedag_core::FrameInput fi;
+        fi.name = "frame";
+        fi.streamId = pkt.streamId;
+        fi.frameId = pkt.frameId;
+        fi.timestampNs = pkt.timestampNs;
+        fi.image = pkt.image;
+        fi.annotations = framedag_core::FramePacket::makeEmptyAnnotations();
+        pkt.inputs.push_back(std::move(fi));
+    }
 
     std::vector<framedag::common::NodeDebugOutput> nodeOutputs;
     std::vector<framedag::common::FrameDAGEvent> events;

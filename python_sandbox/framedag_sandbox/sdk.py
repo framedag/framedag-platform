@@ -1,17 +1,31 @@
 """FrameDAG Python Operator Sandbox SDK."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
 
 @dataclass
+class InputView:
+    """A named input view from one stream/port in a multi-input frame."""
+    name: str
+    stream_id: str
+    frame_id: int
+    timestamp_ns: int
+    array: np.ndarray  # Zero-copy numpy view over POSIX /dev/shm slot
+    annotations: Dict[str, Any]
+
+
+@dataclass
 class FrameView:
     frame_id: int
-    array: np.ndarray  # Zero-copy numpy view over POSIX /dev/shm
+    array: np.ndarray  # Primary input (inputs[0]) zero-copy view over POSIX /dev/shm
     annotations: Dict[str, Any]
+    stream_id: str = ""
+    timestamp_ns: int = 0
+    inputs: List[InputView] = field(default_factory=list)
 
 
 OperatorFn = Callable[[FrameView, Dict[str, Any]], Dict[str, Any]]

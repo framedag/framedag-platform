@@ -80,11 +80,22 @@ void addBuiltInPseudoOperators(
         op->set_display_name("托管视频流 (StreamHub)");
         op->set_category("source");
         op->set_runtime("cpp");
-        op->set_description("从平台视频流管理中心订阅 1-to-N 零拷贝帧扇出（支持 RTSP/RTMP/HLS/SRT/WHEP/File）");
+        op->set_description("从平台视频流管理中心订阅 1-to-N 零拷贝帧扇出；单流或通过 inputs 绑定多流多输入（RTSP/RTMP/HLS/SRT/WHEP/File）");
         op->set_config_json_schema(R"JSON({
           "type": "object",
           "properties": {
-            "stream_id": { "type": "string", "title": "视频流 ID", "default": "" }
+            "stream_id": { "type": "string", "title": "视频流 ID", "default": "" },
+            "inputs": {
+              "type": "array",
+              "title": "多流输入绑定",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string", "title": "逻辑输入名" },
+                  "stream_id": { "type": "string", "title": "视频流 ID" }
+                }
+              }
+            }
           }
         })JSON");
         auto* p = op->add_output_ports();
@@ -417,14 +428,35 @@ grpc::Status WorkerService::DeployPipeline(grpc::ServerContext*,
         response->set_message(err);
         return grpc::Status::OK;
     }
-    if (!request->stream_id().empty()) {
-        StreamConfig sc;
-        const bool hasCfg = request->has_stream_config() && !request->stream_config().stream_id().empty();
-        if (hasCfg) {
-            sc = protoToStreamConfig(request->stream_config());
+    std::vector<StreamBinding> bindings;
+    if (request->inputs_size() > 0) {
+        for (int i = 0; i < request->inputs_size(); ++i) {
+            const auto& inp = request->inputs(i);
+            if (inp.stream_id().empty()) continue;
+            StreamBinding b;
+            b.name = inp.input_name().empty() ? ("input" + std::to_string(i)) : inp.input_name();
+            b.streamId = inp.stream_id();
+            if (inp.has_stream_config() && !inp.stream_config().stream_id().empty()) {
+                b.hasAutoStart = true;
+                b.autoStartCfg = protoToStreamConfig(inp.stream_config());
+                b.autoStartCfg.streamId = b.streamId;
+            }
+            bindings.push_back(std::move(b));
         }
-        exec->bindStream(&m_streamHub, request->stream_id(), hasCfg ? &sc : nullptr);
+    } else if (!request->stream_id().empty()) {
+        StreamBinding b;
+        b.name = "frame";
+        b.streamId = request->stream_id();
+        if (request->has_stream_config() && !request->stream_config().stream_id().empty()) {
+            b.hasAutoStart = true;
+            b.autoStartCfg = protoToStreamConfig(request->stream_config());
+            b.autoStartCfg.streamId = b.streamId;
+        }
+        bindings.push_back(std::move(b));
     }
+    // Always attach the StreamHub so multi-input source configs in the DAG can
+    // also subscribe to already-running streams when the RPC carries no inputs.
+    exec->bindStreams(&m_streamHub, bindings);
     if (request->has_initial_activation()) {
         exec->setActivation(protoToActivation(request->initial_activation()));
     }

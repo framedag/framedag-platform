@@ -163,6 +163,7 @@ export interface DeploymentInfo {
   status: 'running' | 'stopped' | 'error'
   dag: DagSpec
   streamId?: string
+  inputs?: { name: string; streamId: string }[]
   policyId?: string
   activationState?: string
   activationReason?: string

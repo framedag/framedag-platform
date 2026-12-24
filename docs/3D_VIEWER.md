@@ -35,10 +35,13 @@ FrameDAG Studio 内置基于 Three.js 的三维查看器，可在浏览器中直
   "extrinsics": [[[r00, r01, r02, tx], [r10, r11, r12, ty], [r20, r21, r22, tz]], "..."],
   "intrinsics": [[[fx, 0, cx], [0, fy, cy], [0, 0, 1]], "..."],
   "imageSize": [518, 518],
-  "convention": "pinhole"
+  "convention": "pinhole",
+  "inputNames": ["cam_left", "cam_right"],
+  "streamIds": ["stream-left", "stream-right"]
 }
 ```
 
+多流多相机场景会额外写入 `inputNames` 与 `streamIds`，用于追踪每帧视角对应的输入与视频流。
 约定：`extrinsics` 为 OpenCV 坐标系（x 右、y 下、z 前）下的 world-to-camera 变换
 `Xc = R * Xw + t`，与 VGGT 官方 `pose_enc`/`geometry` 输出一致；`intrinsics` 为像素单位。
 
