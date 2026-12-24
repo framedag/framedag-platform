@@ -15,9 +15,9 @@
 
 namespace framedag_engine {
 
-// Implements framedag's PlatformAgent service: Conference Agent calls
+// Implements framedag's PlatformAgent service: MediaHub calls
 // StartMediaSession with internal media endpoints, and this service feeds the
-// corresponding StreamHub stream via FramedagInternalStreamIn.
+// corresponding MediaStreamHub stream via FramedagInternalStreamIn.
 class PlatformAgentService final : public framedag::platform_agent::PlatformAgent::Service {
 public:
     PlatformAgentService(WorkerService* worker, std::string workerId);
@@ -49,8 +49,8 @@ private:
     struct Session {
         std::string id;
         std::string platformStreamId;
-        std::string roomId;
-        std::string fromStreamId;
+        std::string sessionId;
+        std::string fromMediaStreamId;
         uint64_t generation = 0;
         bool hasAudio = false;
         bool hasVideo = false;

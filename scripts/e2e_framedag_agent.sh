@@ -29,7 +29,7 @@ export FRAMEDAG_CLUSTER_PORT=$((E2E_BASE + 0))
 export FRAMEDAG_WEBRTC_PORT=$((E2E_BASE + 1))
 export FRAMEDAG_AUDIO_PORT=$((E2E_BASE + 2))
 export FRAMEDAG_VIDEO_PORT=$((E2E_BASE + 3))
-export FRAMEDAG_CONF_PORT=$((E2E_BASE + 4))
+export FRAMEDAG_MEDIA_HUB_PORT=$((E2E_BASE + 4))
 export FRAMEDAG_RECORDING_PORT=$((E2E_BASE + 5))
 export FRAMEDAG_STREAMING_PORT=$((E2E_BASE + 6))
 export FRAMEDAG_ANALYTICS_PORT=$((E2E_BASE + 7))
@@ -99,14 +99,14 @@ sleep 1
 KEY="${FRAMEDAG_BOOTSTRAP_API_KEY}"
 MGMT="http://127.0.0.1:${FRAMEDAG_MGMT_PORT}"
 CP="http://127.0.0.1:${CP_PORT}"
-ROOM_JSON="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
-  -d '{"name":"e2e-room"}' "${MGMT}/v1/rooms")"
-ROOM_ID="$(printf '%s' "${ROOM_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["_id"])')"
+SESSION_JSON="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
+  -d '{"name":"e2e-session"}' "${MGMT}/v1/sessions")"
+SESSION_ID="$(printf '%s' "${SESSION_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["_id"])')"
 
-echo "[4/8] Starting framedag streaming-in publisher (room=${ROOM_ID})"
+echo "[4/8] Starting framedag streaming-in publisher (session=${SESSION_ID})"
 STREAM_JSON="$(curl -fsS -m 15 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
   -d "{\"url\":\"${MEDIA_FILE}\",\"transportProtocol\":\"tcp\"}" \
-  "${MGMT}/v1/rooms/${ROOM_ID}/streaming-ins")"
+  "${MGMT}/v1/sessions/${SESSION_ID}/streaming-ins")"
 SRC_STREAM_ID="$(printf '%s' "${STREAM_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')"
 sleep 0.5
 
@@ -116,7 +116,7 @@ TOKEN="$(printf '%s' "${TOKEN_JSON}" | python3 -c 'import sys,json;print(json.lo
 
 echo "[5/8] Creating platform framedag stream and starting subscription"
 curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
-  -d "{\"id\":\"str_fd_e2e\",\"name\":\"FrameDAG camera\",\"protocol\":\"framedag\",\"ingestMode\":\"gateway\",\"lifecycleMode\":\"always_on\",\"workerId\":\"platform-1\",\"source\":{\"type\":\"framedag\",\"instanceId\":\"default\",\"roomId\":\"${ROOM_ID}\",\"streamId\":\"${SRC_STREAM_ID}\",\"tracks\":{\"video\":true,\"audio\":true}}}" \
+  -d "{\"id\":\"str_fd_e2e\",\"name\":\"FrameDAG camera\",\"protocol\":\"framedag\",\"ingestMode\":\"gateway\",\"lifecycleMode\":\"always_on\",\"workerId\":\"platform-1\",\"source\":{\"type\":\"framedag\",\"instanceId\":\"default\",\"sessionId\":\"${SESSION_ID}\",\"mediaStreamId\":\"${SRC_STREAM_ID}\",\"tracks\":{\"video\":true,\"audio\":true}}}" \
   "${CP}/v1/streams" >/dev/null
 curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -X POST "${CP}/v1/streams/str_fd_e2e/start" >/dev/null
 
@@ -229,21 +229,21 @@ HTTP_CODE="$(curl -sS -m 10 -o "${FRAMEDAG_PID_DIR}/reject.json" -w '%{http_code
   -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
   -d '{"id":"str_local","name":"local","protocol":"rtsp","uri":"rtsp://127.0.0.1/x"}' "${CP}/v1/streams")"
 [[ "${HTTP_CODE}" == "422" ]] || { echo "Expected 422 for local input in framedag_only, got ${HTTP_CODE}" >&2; exit 1; }
-# Create a second publisher stream in the same room and repoint the platform
+# Create a second publisher stream in the same media session and repoint the platform
 # source to it; the control-plane reconciler must replace the subscription.
 STREAM2_JSON="$(curl -fsS -m 15 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
   -d "{\"url\":\"${MEDIA_FILE}\",\"transportProtocol\":\"tcp\"}" \
-  "${MGMT}/v1/rooms/${ROOM_ID}/streaming-ins")"
+  "${MGMT}/v1/sessions/${SESSION_ID}/streaming-ins")"
 SRC_STREAM2_ID="$(printf '%s' "${STREAM2_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')"
 curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -X PUT \
-  -d "{\"source\":{\"type\":\"framedag\",\"instanceId\":\"default\",\"roomId\":\"${ROOM_ID}\",\"streamId\":\"${SRC_STREAM2_ID}\",\"tracks\":{\"video\":true,\"audio\":true}}}" \
+  -d "{\"source\":{\"type\":\"framedag\",\"instanceId\":\"default\",\"sessionId\":\"${SESSION_ID}\",\"mediaStreamId\":\"${SRC_STREAM2_ID}\",\"tracks\":{\"video\":true,\"audio\":true}}}" \
   "${CP}/v1/streams/str_fd_e2e" >/dev/null
 REPLACED=0
 for i in $(seq 1 40); do
-  SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/rooms/${ROOM_ID}/platform-sources")"
+  SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/sessions/${SESSION_ID}/platform-sources")"
   REPLACED="$(printf '%s' "${SUBS}" | python3 -c "import sys,json
 d=json.load(sys.stdin)
-print(1 if len(d)==1 and d[0].get('platformStreamId')=='str_fd_e2e' and d[0].get('fromStreamId')=='${SRC_STREAM2_ID}' else 0)")"
+print(1 if len(d)==1 and d[0].get('platformStreamId')=='str_fd_e2e' and d[0].get('fromMediaStreamId')=='${SRC_STREAM2_ID}' else 0)")"
   if [[ "${REPLACED}" == "1" ]]; then break; fi
   sleep 0.5
 done
@@ -254,7 +254,7 @@ fi
 echo "    reconciler replaced platform-source subscription (sin_1 -> ${SRC_STREAM2_ID})"
 curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -X POST "${CP}/v1/streams/str_fd_e2e/stop" >/dev/null
 sleep 0.5
-SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/rooms/${ROOM_ID}/platform-sources")"
+SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/sessions/${SESSION_ID}/platform-sources")"
 printf '%s' "${SUBS}" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d==[], d'
 echo "    local source rejected (422); subscription removed after stop"
 echo "PASS: framedag PlatformAgent -> StreamHub video+audio -> DAG/events end-to-end"

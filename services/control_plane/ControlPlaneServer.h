@@ -102,8 +102,8 @@ private:
                              std::string& errorOut);
     bool stopFramedagStream(const nlohmann::json& streamDoc, std::string& errorOut);
     bool resolveFramedagSource(const nlohmann::json& src,
-                               std::string& roomIdOut,
-                               std::string& fromStreamOut,
+                               std::string& sessionIdOut,
+                               std::string& fromMediaStreamOut,
                                bool& wantVideoOut,
                                bool& wantAudioOut,
                                std::string& errorOut) const;
@@ -158,7 +158,7 @@ private:
 
     mutable std::mutex m_framedagMutex;
     struct FramedagSubscription {
-        std::string roomId;
+        std::string sessionId;
         std::string subId;
     };
     std::unordered_map<std::string, FramedagSubscription> m_framedagSubs;

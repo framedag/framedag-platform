@@ -57,8 +57,8 @@ void PlatformAgentService::fillInfo(const Session& s,
                                     framedag::platform_agent::MediaSessionInfo* out) const {
     out->set_id(s.id);
     out->set_platform_stream_id(s.platformStreamId);
-    out->set_room_id(s.roomId);
-    out->set_from_stream_id(s.fromStreamId);
+    out->set_session_id(s.sessionId);
+    out->set_from_media_stream_id(s.fromMediaStreamId);
     out->set_hasaudio(s.hasAudio);
     out->set_hasvideo(s.hasVideo);
     out->set_workerid(m_workerId);
@@ -141,14 +141,14 @@ grpc::Status PlatformAgentService::StartMediaSession(
     cfg.idleTimeoutSec = 0;
     cfg.extra = {
         {"framedag", nlohmann::json{{"subId", subId},
-                                    {"roomId", request->room_id()},
-                                    {"fromStreamId", request->from_stream_id()},
+                                    {"sessionId", request->session_id()},
+                                    {"fromMediaStreamId", request->from_media_stream_id()},
                                     {"generation", request->generation()}}}};
 
     IngestSourceEndpoint audioEp;
     IngestSourceEndpoint videoEp;
-    if (request->has_audiosource()) audioEp = fromProto(request->audiosource(), request->from_stream_id());
-    if (request->has_videosource()) videoEp = fromProto(request->videosource(), request->from_stream_id());
+    if (request->has_audiosource()) audioEp = fromProto(request->audiosource(), request->from_media_stream_id());
+    if (request->has_videosource()) videoEp = fromProto(request->videosource(), request->from_media_stream_id());
     auto ingest = std::make_shared<FramedagInternalStreamIn>(
         cfg, audioEp, videoEp, enableAudio, enableVideo);
 
@@ -160,8 +160,8 @@ grpc::Status PlatformAgentService::StartMediaSession(
     Session session;
     session.id = subId;
     session.platformStreamId = streamId;
-    session.roomId = request->room_id();
-    session.fromStreamId = request->from_stream_id();
+    session.sessionId = request->session_id();
+    session.fromMediaStreamId = request->from_media_stream_id();
     session.generation = request->generation();
     session.hasAudio = enableAudio;
     session.hasVideo = enableVideo;
