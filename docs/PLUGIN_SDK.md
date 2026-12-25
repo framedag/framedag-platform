@@ -4,32 +4,32 @@ FrameDAG 平台核心只提供稳定的插件协议与 SDK，不内置任何推�
 
 | SDK | 位置 | 适用场景 |
 | --- | --- | --- |
-| C++ SDK | `libs/framedag_sdk/` | 高性能 native `.so` 算子插件、推理/训练后端；通过 Worker `--plugin-dir` 加载 |
-| Python SDK | `python_sandbox/framedag_sandbox/` | 通过 `python.custom_op` / `python.sandbox_op` 在隔离沙箱中运行的 Python 算法 |
+| C++ SDK | `sdk/cpp/` | 高性能 native `.so` 算子插件、推理/训练后端；通过 Worker `--plugin-dir` 加载 |
+| Python SDK | `sdk/python/` (`framedag_sdk`) | 通过 `python.custom_op` / `python.sandbox_op` 在隔离沙箱中运行的 Python 算法 |
 
 ## C++ SDK
 
 公共 C ABI 与辅助头文件：
 
-- `libs/framedag_sdk/framedag_operator.h` — 稳定 C ABI：`FrameDAGNodeDescriptor`、
+- `sdk/cpp/include/framedag_sdk/framedag_operator.h` — 稳定 C ABI：`FrameDAGNodeDescriptor`、
   `FrameDAGValue`、`FrameDAGRegisterOperatorsFn`，以及可选导出：
   - `framedag_plugin_capabilities()`：返回 JSON 字符串描述 runtime backend 能力
   - `framedag_benchmark_model()`：实现模型 benchmark（`POST /v1/models/:id/benchmark`）
-- `libs/framedag_sdk/framedag_operator_cpp.h` — C++ 类型化适配器
+- `sdk/cpp/include/framedag_sdk/framedag_operator_cpp.h` — C++ 类型化适配器
   (`FRAMEDAG_TYPED_WRAPPER`、`FRAMEDAG_PORT_*`、`OperatorInstance`)。
-- `libs/framedag_sdk/framedag_inference.h/.cpp` — 可选推理公共工具（Letterbox NCHW、
+- `sdk/cpp/include/framedag_sdk/framedag_inference.h` + `sdk/cpp/src/framedag_inference.cpp` — 可选推理公共工具（Letterbox NCHW、
   YOLO decode/NMS、top-1 分类、annotations 解析、backend options 与
   `inference_runs` provenance）。
-- 平台 CMake 构建静态库 `framedag_sdk`（`build/libs/framedag_sdk/libframedag_sdk.a`），
+- 平台 CMake 构建静态库 `framedag_sdk`（`build/sdk/cpp/libframedag_sdk.a`），
   pack 的 `native/CMakeLists.txt` 通过 `FRAMEDAG_PLATFORM_ROOT` 与
   `FRAMEDAG_PLATFORM_BUILD_DIR` 链接该 SDK，无需复制公共实现代码。
 
 最小插件结构：
 
 ```cpp
-#include "framedag_operator.h"
-#include "framedag_operator_cpp.h"
-#include "framedag_inference.h"
+#include <framedag_sdk/framedag_operator.h>
+#include <framedag_sdk/framedag_operator_cpp.h>
+#include <framedag_sdk/framedag_inference.h>
 
 // Create/Configure/Process/Destroy callbacks ...
 FRAMEDAG_TYPED_WRAPPER(my_op, create, configure, process, destroy)
@@ -59,10 +59,11 @@ framedag_register_operators(size_t* out_count) {
 
 ## Python SDK
 
-`python_sandbox/framedag_sandbox` 提供 Python 算子 SDK：
+`sdk/python/framedag_sdk` 提供 Python 算子 SDK（`python_sandbox/framedag_sandbox`
+仅保留沙箱宿主/运行时 `host.py`，不再混放 SDK）：
 
 ```python
-from framedag_sandbox import FrameView, operator, with_image, emit_event
+from framedag_sdk import FrameView, operator, with_image, emit_event
 
 @operator("my_python_op")
 def my_operator(frame: FrameView, config: dict):
@@ -75,7 +76,8 @@ def my_operator(frame: FrameView, config: dict):
 SDK 提供 `FrameView` / `InputView` / `AudioView`、`@operator` 注册、
 `with_image` 输出图像、`emit_event` / `make_event` 构建 Event v1，以及
 `list_operators` / `get_operator` 查询。打包配置见
-`python_sandbox/pyproject.toml`（包名 `framedag-sandbox`）。
+`sdk/python/pyproject.toml`（包名 `framedag-sdk`）；沙箱宿主包配置仍为
+`python_sandbox/pyproject.toml`（`framedag-sandbox`）。
 
 ## 示例 pack
 

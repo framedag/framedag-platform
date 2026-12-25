@@ -7,12 +7,13 @@ add_library(framedag_plugin_python SHARED
 
 target_include_directories(framedag_plugin_python
   PRIVATE
-    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${CMAKE_SOURCE_DIR}/sdk/cpp/include"
 )
 
 target_compile_definitions(framedag_plugin_python
   PRIVATE
     FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
+    FRAMEDAG_PYTHON_SDK_DIR="${CMAKE_SOURCE_DIR}/sdk/python"
 )
 
 find_library(FRAMEDAG_RT_LIBRARY NAMES rt)

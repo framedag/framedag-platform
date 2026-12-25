@@ -103,7 +103,7 @@ FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT
 Python 算子可使用 SDK 构造与发送规范事件：
 
 ```python
-from framedag_sandbox.sdk import emit_event
+from framedag_sdk import emit_event
 
 emit_event(
     annotations,

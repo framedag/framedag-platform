@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from framedag_sandbox.sdk import (
+from framedag_sdk import (
     OUTPUT_IMAGE_KEY,
     AudioView,
     FrameView,
@@ -33,7 +33,7 @@ def _load_custom_operators(operator_dir: str) -> List[str]:
     """Load user custom operator .py files from operator_dir.
 
     Each file is executed as an isolated module; operators register themselves
-    through the @operator decorator from framedag_sandbox.sdk.
+    through the @operator decorator from framedag_sdk.
     """
     loaded: List[str] = []
     if not operator_dir:

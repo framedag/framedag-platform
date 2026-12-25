@@ -7,7 +7,7 @@ add_library(framedag_plugin_cv SHARED
 
 target_include_directories(framedag_plugin_cv
   PRIVATE
-    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${CMAKE_SOURCE_DIR}/sdk/cpp/include"
     ${OpenCV_INCLUDE_DIRS}
 )
 

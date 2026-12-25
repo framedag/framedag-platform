@@ -6,7 +6,7 @@ add_library(framedag_plugin_tracking SHARED
 
 target_include_directories(framedag_plugin_tracking
   PRIVATE
-    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${CMAKE_SOURCE_DIR}/sdk/cpp/include"
 )
 
 target_link_libraries(framedag_plugin_tracking

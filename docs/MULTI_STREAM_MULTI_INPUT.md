@@ -175,7 +175,7 @@ typedef struct FrameDAGFrameContext {
 ### 4.2 Python SDK
 
 ```python
-from framedag_sandbox.sdk import FrameView, InputView, emit_event, operator
+from framedag_sdk import FrameView, InputView, emit_event, operator
 
 @operator("my_multi_input_op")
 def my_multi_input_op(frame: FrameView, config):

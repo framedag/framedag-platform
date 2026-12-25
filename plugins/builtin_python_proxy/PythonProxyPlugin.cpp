@@ -35,8 +35,8 @@
 
 #include <nlohmann/json.hpp>
 
-#include "framedag_operator.h"
-#include "framedag_operator_cpp.h"
+#include <framedag_sdk/framedag_operator.h>
+#include <framedag_sdk/framedag_operator_cpp.h>
 
 extern char** environ;
 
@@ -478,19 +478,23 @@ struct PythonProxyState {
         for (auto& s : args) argv.push_back(s.data());
         argv.push_back(nullptr);
 
+        std::string pythonPath = std::string(FRAMEDAG_PYTHON_SDK_DIR) + ":" +
+                                 FRAMEDAG_SANDBOX_DIR + ":" + sandboxDir;
         std::vector<std::string> envStorage;
         bool replacedPythonPath = false;
         for (char** e = environ; e && *e; ++e) {
             const std::string_view entry(*e);
             if (entry.rfind("PYTHONPATH=", 0) == 0) {
-                envStorage.push_back("PYTHONPATH=" + sandboxDir);
+                const std::string existing(entry.substr(11));
+                if (!existing.empty()) pythonPath += ":" + existing;
+                envStorage.push_back("PYTHONPATH=" + pythonPath);
                 replacedPythonPath = true;
             } else {
                 envStorage.push_back(*e);
             }
         }
         if (!replacedPythonPath) {
-            envStorage.push_back("PYTHONPATH=" + sandboxDir);
+            envStorage.push_back("PYTHONPATH=" + pythonPath);
         }
         std::vector<char*> envp;
         envp.reserve(envStorage.size() + 1);

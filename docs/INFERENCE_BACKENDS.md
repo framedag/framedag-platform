@@ -2,9 +2,9 @@
 
 FrameDAG supports inference runtimes exclusively as external operator plugins.
 The DAG executor and control plane are runtime-agnostic: plugins expose the
-stable C ABI from `libs/framedag_sdk/framedag_operator.h` and optional exports
+stable C ABI from `sdk/cpp/include/framedag_sdk/framedag_operator.h` and optional exports
 `framedag_plugin_capabilities` / `framedag_benchmark_model`. The C++ SDK also
-provides shared inference helpers in `libs/framedag_sdk/framedag_inference.h`
+provides shared inference helpers in `sdk/cpp/include/framedag_sdk/framedag_inference.h`
 and the static library `libframedag_sdk.a`; pack plugins link this SDK instead
 of duplicating helper code.
 
@@ -12,7 +12,7 @@ of duplicating helper code.
 
 | Component | Purpose |
 | --- | --- |
-| `libs/framedag_sdk` | C ABI, C++ typed adapter, inference helpers (`framedag_inference.h`) and `libframedag_sdk.a` |
+| `sdk/cpp` | C++ SDK: C ABI, typed adapter, inference helpers (`framedag_inference.h`) and `libframedag_sdk.a` |
 | `plugins/builtin_cv` | Core `cv.*` operators (OpenCV) |
 | `plugins/builtin_tracking` | Core `track.*` / `rule.*` / `sink.hard_example` nodes |
 | `plugins/builtin_python_proxy` | Python sandbox bridge (`python.*`) |

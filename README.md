@@ -17,15 +17,17 @@ framedag-platform/
 ├── BRAND.md                    # 品牌规范（FrameDAG 命名、配色、Logo 用法）
 ├── brand/framedag-mark.svg     # 品牌图形标识
 ├── proto/                      # gRPC / Protobuf 契约 (FrameDAGWorkerService / FrameDAGControlService)
+├── sdk/
+│   ├── cpp/                    # C++ 插件 SDK：<framedag_sdk/...>、framedag_inference、libframedag_sdk.a
+│   └── python/                 # Python 插件 SDK：framedag_sdk (FrameView/@operator/Event v1)
 ├── libs/
-│   ├── framedag_sdk/           # C++ 插件 SDK：C ABI、类型化适配器、推理公共工具 + libframedag_sdk.a
 │   ├── framedag_auth/          # Ed25519 JWT, scrypt, framedag_sk_ API Key, OIDC/JWKS, CredentialVault (AES-256-GCM)
 │   └── framedag_core/          # ImageBuffer, FramePacket, Event v1, DagSpec (Kahn 拓扑排序), PluginLoader, ZipWriter
 ├── plugins/
 │   ├── builtin_cv/             # cv.preprocess, cv.threshold_contour, cv.geometry_measure
 │   ├── builtin_tracking/       # track.bytetrack, rule.polygon_zone, sink.hard_example
 │   └── builtin_python_proxy/   # python.sandbox_op (UDS + /dev/shm 零拷贝代理, 超时熔断与自动拉起)
-├── python_sandbox/             # Python 插件 SDK (framedag_sandbox: @operator/FrameView/Event v1) 与独立宿主
+├── python_sandbox/             # Python 算子沙箱宿主与运行时 (framedag_sandbox: host + builtin operators)
 ├── services/
 │   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (MediaStreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
 │   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
@@ -71,7 +73,7 @@ ctest --test-dir build --output-on-failure --verbose --timeout 60
 > `FRAMEDAG_ALLOW_GPL_ENCODERS=1`；生产构建/分发请使用 LGPL-only FFmpeg（见 `scripts/build_ffmpeg_lgpl.sh`）。
 
 平台核心不直接链接 ONNX Runtime、OpenVINO、TensorRT 或 LibTorch：所有框架推理/训练实现均由独立
-示例 pack 使用平台 SDK（C++ `libs/framedag_sdk` / Python `python_sandbox/framedag_sandbox`）从零实现并构建。
+示例 pack 使用平台 SDK（C++ `sdk/cpp` / Python `sdk/python`）从零实现并构建。
 Worker 支持多个 `--plugin-dir`（或 `FRAMEDAG_PLUGIN_DIRS`）加载外部插件；控制面从 pack manifest
 （`FRAMEDAG_PACK_MANIFESTS`）读取 `modelBinding` 元数据注入规则与 `trainer` 声明（可用
 `FRAMEDAG_TRAINER_BIN` 覆盖）。插件 SDK 说明见 [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md)。
@@ -151,7 +153,7 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 - **按需求值**：以 sink 为根拉取上游，扇出共享不可变输出，未连接分支不执行；支持字面值
   热更新和单帧 per-port 预览调试。
 - **自定义算法节点**：Python 侧 `python.custom_op` 从 `operator_dir` 动态加载用户 `@operator`
-  文件；C++ 侧可通过 `libs/framedag_sdk/framedag_operator.h` 实现独立 `.so` 插件并由 Worker
+  文件；C++ 侧可通过 `sdk/cpp/include/framedag_sdk/framedag_operator.h` 实现独立 `.so` 插件并由 Worker
   `--plugin-dir` 加载（完整从零示例见 `framedag-example-packs` 的 ONNX / OpenVINO / TensorRT / LibTorch pack）。
   现有 C++ 推理/CV 插件无需修改即可与图像节点混排。
 - **Studio 节点编辑器**：多端口类型化节点、按类型着色/形状的句柄、节点内联参数控件、类型

@@ -211,7 +211,7 @@ TEST(PythonSandboxTest, ExternalCustomOpReceivesParamsAndMultiInputEvents) {
         std::ofstream ofs(opDir.path() / "custom_contract_py.py", std::ios::binary);
         ASSERT_TRUE(static_cast<bool>(ofs));
         ofs << R"PY(
-from framedag_sandbox.sdk import emit_event, operator
+from framedag_sdk import emit_event, operator
 
 
 @operator("custom_contract_py")

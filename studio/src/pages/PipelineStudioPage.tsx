@@ -1085,7 +1085,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   }
 
   const customTemplate = (name: string) =>
-    `"""FrameDAG custom Python operator."""\nfrom framedag_sandbox.sdk import FrameView, operator, with_image\n\n@operator("${name || 'my_operator'}")\ndef ${name || 'my_operator'}(frame: FrameView, config):\n    img = frame.array\n    ann = dict(frame.annotations)\n    ann["custom"] = {"operator": "${name || 'my_operator'}"}\n    return with_image(ann, img, "BGR8")\n`
+    `"""FrameDAG custom Python operator."""\nfrom framedag_sdk import FrameView, operator, with_image\n\n@operator("${name || 'my_operator'}")\ndef ${name || 'my_operator'}(frame: FrameView, config):\n    img = frame.array\n    ann = dict(frame.annotations)\n    ann["custom"] = {"operator": "${name || 'my_operator'}"}\n    return with_image(ann, img, "BGR8")\n`
 
   const startNewCustomOperator = () => {
     let idx = customOperators.length + 1

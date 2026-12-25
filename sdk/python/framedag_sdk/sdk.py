@@ -1,7 +1,7 @@
 # Copyright (C) <2026> FrameDAG Platform
 # SPDX-License-Identifier: Apache-2.0
 
-"""FrameDAG Python Operator Sandbox SDK."""
+"""FrameDAG Python Plugin SDK (typed frame views, @operator, Event v1 helpers)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

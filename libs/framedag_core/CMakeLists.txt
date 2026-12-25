@@ -15,7 +15,7 @@ add_library(framedag_core STATIC
 target_include_directories(framedag_core
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${CMAKE_SOURCE_DIR}/sdk/cpp/include"
     ${OpenCV_INCLUDE_DIRS}
 )
 

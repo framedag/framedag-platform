@@ -14,7 +14,7 @@ from typing import Any, Dict
 
 import numpy as np
 
-from framedag_sandbox.sdk import FrameView, operator, with_image
+from framedag_sdk import FrameView, operator, with_image
 
 
 @operator("custom_example_py")

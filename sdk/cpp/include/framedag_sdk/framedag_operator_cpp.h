@@ -22,7 +22,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "framedag_operator.h"
+#include <framedag_sdk/framedag_operator.h>
 
 
 #define FRAMEDAG_PORT_FRAME_IN(name, label) \

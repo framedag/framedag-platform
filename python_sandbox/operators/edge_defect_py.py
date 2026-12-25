@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 import numpy as np
 
-from framedag_sandbox.sdk import FrameView, operator
+from framedag_sdk import FrameView, operator
 
 
 @operator("edge_defect_py")

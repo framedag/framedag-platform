@@ -44,7 +44,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include "framedag_operator.h"
+#include <framedag_sdk/framedag_operator.h>
 
 namespace framedag_test {
 

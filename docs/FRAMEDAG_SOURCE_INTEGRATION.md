@@ -435,7 +435,7 @@ MediaStreamHub：
 - **契约**：`FramePacket` 增加可选 `std::shared_ptr<const AudioFrame> audio`、`bool hasVideo/hasAudio`、`mediaEpoch/generation`；默认 `hasVideo=true`、`audio=null`，现有算子、插件 ABI、Python 沙箱完全不受影响。
 - **视频+音频部署**：`DagExecutor` 为每个输入流同时订阅 MediaStreamHub 视频与音频；按时间戳把“自上一视频帧以来到达的音频 chunk”合并为 `FramePacket.audio`（或只保留最新对齐块，按算子声明）。音频按算子能力按需拉取；慢算子不会阻塞 MediaStreamHub 音频队列（队列有界，丢旧并标记 gap）。
 - **音频-only 流**：允许 `source.managed_stream` 输出无图像 packet；`TypedGraph`/`DagExecutor` 在节点校验阶段检查算子是否支持 `media=audio`；纯图像算子部署到音频-only 流时启动前报 `media_capability_mismatch`，而不是运行时空指针。
-- **算子 ABI 演进**：后续在 `framedag_operator.h` 追加 `FrameDAGAudioView`/context 字段（保持旧插件可忽略）；Python SDK `FrameView.audio` 可选，SHM 槽位支持音频；`sink.whip_preview` 仍消费视频，未来增加 `sink.audio_record`/事件 artifact。
+- **算子 ABI 演进**：后续在 `<framedag_sdk/framedag_operator.h>` 追加 `FrameDAGAudioView`/context 字段（保持旧插件可忽略）；Python SDK `FrameView.audio` 可选，SHM 槽位支持音频；`sink.whip_preview` 仍消费视频，未来增加 `sink.audio_record`/事件 artifact。
 
 ### 6.6 WHEP 过渡传输（Phase 1）细化
 

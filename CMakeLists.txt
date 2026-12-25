@@ -28,9 +28,9 @@ endif()
 
 option(FRAMEDAG_BUILD_TESTS "Build FrameDAG GTest unit and integration tests" ON)
 option(FRAMEDAG_ENABLE_WARNINGS "Enable compiler warning flags" ON)
-# ONNX Runtime and LibTorch inference/training implementations live in
-# external example packs (framedag-example-packs) and are built as native
-# plugins/executables against the SDK headers in libs/framedag_sdk.
+# Inference/training frameworks live in external example packs
+# (framedag-example-packs) and are built against the C++ SDK in sdk/cpp
+# (C ABI, typed adapter, shared inference helpers -> libframedag_sdk.a).
 
 if(FRAMEDAG_ENABLE_WARNINGS)
   if(MSVC)
@@ -57,7 +57,7 @@ if(NOT EXISTS "${FRAMEDAG_CONTRACTS_ROOT}/proto/framedag_common.proto")
   message(FATAL_ERROR "framedag-contracts not found at ${FRAMEDAG_CONTRACTS_ROOT}; set -DFRAMEDAG_CONTRACTS_ROOT=...")
 endif()
 add_subdirectory(proto)
-add_subdirectory(libs/framedag_sdk)
+add_subdirectory(sdk/cpp)
 add_subdirectory(libs/framedag_auth)
 add_subdirectory(libs/framedag_core)
 

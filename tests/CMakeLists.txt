@@ -24,7 +24,7 @@ function(framedag_add_test target source test_name)
   add_executable(${target} ${source})
   target_include_directories(${target} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
+    "${CMAKE_SOURCE_DIR}/sdk/cpp/include"
     ${OpenCV_INCLUDE_DIRS}
   )
   target_link_libraries(${target} PRIVATE

@@ -123,7 +123,7 @@ FrameDAG 的所有 DAG 都使用同一套类型化节点模型：节点通过具
 Python 算子示例：
 
 ```python
-from framedag_sandbox.sdk import FrameView, operator, with_image
+from framedag_sdk import FrameView, operator, with_image
 
 @operator("my_threshold_py")
 def my_threshold_py(frame: FrameView, config):
@@ -141,14 +141,14 @@ def my_threshold_py(frame: FrameView, config):
 
 所有 C++ 插件（平台内置 CV / Tracking / Python Proxy，以及外部 pack 构建的
 ONNX Runtime / OpenVINO / TensorRT / LibTorch 插件）都使用同一份类型化 C ABI
-与 C++ SDK（`libs/framedag_sdk/framedag_operator.h`、`framedag_operator_cpp.h`、
-`framedag_inference.h` / `libframedag_sdk.a`）：
+与 C++ SDK（`sdk/cpp/include/framedag_sdk/framedag_operator.h`、`framedag_operator_cpp.h`、
+`framedag_inference.h`；静态库 `libframedag_sdk.a`）：
 
 - 描述符声明类型化输入/输出端口（含默认值、值约束、UI 元数据、可变端口标记）。
 - `process(instance, inputs, input_count, outputs, output_count, ...)` 按端口顺序接收
   `FrameDAGValue` 数组并返回类型化输出。
 - `configure` 接收当前字面值参数 JSON；输入参数由连线动态变化时，适配器在变化时重新配置。
-- `libs/framedag_sdk/framedag_operator_cpp.h` 提供 `TypedAdapter`、RAII 句柄和输出释放辅助。
+- `sdk/cpp/include/framedag_sdk/framedag_operator_cpp.h` 提供 `TypedAdapter`、RAII 句柄和输出释放辅助。
 - 低层 `FrameDAGFrameContext` 仅作为插件适配器内部便利结构保留，用于复用 Frame 处理代码；
   对外插件契约统一为类型化描述符与 `FrameDAGValue`。
 

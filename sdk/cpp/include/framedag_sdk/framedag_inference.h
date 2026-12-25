@@ -14,7 +14,7 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/core.hpp>
 
-#include "framedag_operator.h"
+#include <framedag_sdk/framedag_operator.h>
 
 namespace framedag_sdk::inference {
 

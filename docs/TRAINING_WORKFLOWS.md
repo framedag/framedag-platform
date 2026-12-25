@@ -92,7 +92,7 @@ queued → running → succeeded
 
 - `native/plugin/TorchModels.{h,cpp}`：LibTorch 原生分类模型训练、保存/加载、推理与
   TorchScript 入口，使用公共 C++ 接口，不暴露到插件 C ABI。
-- `native/plugin/TorchPlugin.cpp`：通过 `framedag_operator.h` / `framedag_operator_cpp.h`
+- `native/plugin/TorchPlugin.cpp`：通过 `<framedag_sdk/framedag_operator.h>` / `<framedag_sdk/framedag_operator_cpp.h>`
   注册 `torch.classifier` 类型化描述符，并导出可选 `framedag_plugin_capabilities`（声明
   `libtorch_cpu` / `libtorch_cuda` 能力）。
 - `native/trainer/main.cpp`：独立训练器，读取作业目录 `job.json`，输出

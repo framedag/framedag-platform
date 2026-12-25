@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from framedag_sandbox.sdk import emit_event, operator
+from framedag_sdk import emit_event, operator
 
 
 @operator("multi_input_probe_py")
