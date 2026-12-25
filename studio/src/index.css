@@ -5,10 +5,18 @@
 @theme inline {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+
+  /* Beautiful UI radius scale (chip / control / card / window) */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-chip: 6px;
+  --radius-control: 8px;
+  --radius-card: 10px;
+  --radius-window: 14px;
+
+  /* shadcn/ui semantic tokens */
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -33,116 +41,376 @@
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent: var(--sidebar-accent);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+
+  /* Beautiful UI surface / ink tokens */
+  --color-page: var(--page);
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-inset: var(--inset);
+  --color-hover: var(--hover);
+  --color-hover-2: var(--hover-2);
+  --color-field: var(--field);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-line-soft: var(--line-soft);
+
+  /* Brand blue (Beautiful UI `accent`, renamed to avoid clashing with shadcn hover accent) */
+  --color-brand: var(--brand);
+  --color-brand-ink: var(--brand-ink);
+  --color-brand-tint: var(--brand-tint);
+
+  --color-green: var(--green);
+  --color-green-tint: var(--green-tint);
+  --color-orange: var(--orange);
+  --color-orange-tint: var(--orange-tint);
+  --color-red: var(--red);
+  --color-red-tint: var(--red-tint);
+
+  --shadow-hairline: var(--shadow-hairline);
+  --shadow-btn: var(--shadow-btn);
+  --shadow-card: var(--shadow-card);
+  --shadow-raised: var(--shadow-raised);
+  --shadow-overlay: var(--shadow-overlay);
+  --shadow-inset-field: var(--shadow-inset-field);
 }
 
 :root {
-  --radius: 0.5rem;
-  --background: hsl(0 0% 98.5%);
-  --foreground: hsl(240 10% 3.9%);
-  --card: hsl(0 0% 100%);
-  --card-foreground: hsl(240 10% 3.9%);
-  --popover: hsl(0 0% 100%);
-  --popover-foreground: hsl(240 10% 3.9%);
-  --primary: hsl(240 5.9% 10%);
-  --primary-foreground: hsl(0 0% 98%);
-  --secondary: hsl(240 4.8% 95.9%);
-  --secondary-foreground: hsl(240 5.9% 10%);
-  --muted: hsl(240 4.8% 95.9%);
-  --muted-foreground: hsl(240 3.8% 46.1%);
-  --accent: hsl(240 4.8% 94.5%);
-  --accent-foreground: hsl(240 5.9% 10%);
-  --destructive: hsl(0 72.2% 50.6%);
-  --destructive-foreground: hsl(0 0% 98%);
-  --border: hsl(240 5.9% 90%);
-  --input: hsl(240 5.9% 88%);
-  --ring: hsl(240 5.9% 10%);
-  --sidebar: hsl(0 0% 100%);
-  --sidebar-foreground: hsl(240 5.3% 26.1%);
-  --sidebar-border: hsl(240 5.9% 91%);
-  --sidebar-accent: hsl(240 4.8% 95.9%);
-  --sidebar-accent-foreground: hsl(240 5.9% 10%);
+  /* Beautiful UI light palette */
+  --page: oklch(98.5% 0.001 286.376);
+  --canvas: oklch(96.1% 0.002 247.84);
+  --surface: oklch(100% 0 0);
+  --inset: oklch(97.9% 0.002 247.839);
+  --hover: oklch(97% 0.002 247.839);
+  --hover-2: oklch(93.3% 0.003 247.86);
+  --field: oklch(96.1% 0.001 286.375);
+  --ink: oklch(24.7% 0.006 258.361);
+  --ink-2: oklch(50.6% 0.01 264.477);
+  --ink-3: oklch(69.5% 0.009 264.505);
+  --line: oklch(94.6% 0.003 264.542);
+  --line-strong: oklch(91.2% 0.005 258.326);
+  --line-soft: oklch(96.6% 0.002 264.542);
+  --grid-line: color-mix(in srgb, var(--line) 78%, transparent);
+
+  --brand: oklch(62.6% 0.205 254.947);
+  --brand-ink: oklch(55.6% 0.187 255.617);
+  --brand-tint: oklch(96% 0.019 252.878);
+  --green: oklch(60.3% 0.155 150.883);
+  --green-tint: oklch(95.8% 0.017 159.118);
+  --orange: oklch(68.9% 0.179 49.902);
+  --orange-tint: oklch(96.4% 0.021 67.581);
+  --red: oklch(62.1% 0.192 23.042);
+  --red-tint: oklch(95.6% 0.017 17.462);
+
+  --shadow-hairline: 0 0 0 1px var(--line);
+  --shadow-btn: 0 0 0 1px var(--line-strong), 0 0 4px 0 rgb(0 0 0 / 0.04);
+  --shadow-card:
+    0 0 0 1px var(--line),
+    0 18px 47px 0 rgb(0 0 0 / 0.031),
+    0 7.5px 19px 0 rgb(0 0 0 / 0.02),
+    0 4px 10.5px 0 rgb(0 0 0 / 0.02),
+    0 2.3px 5.8px 0 rgb(0 0 0 / 0.012),
+    0 1.2px 3.1px 0 rgb(0 0 0 / 0.012),
+    0 0.5px 1.3px 0 rgb(0 0 0 / 0.012);
+  --shadow-raised:
+    0 0 0 1px var(--line),
+    0 17.54px 23.39px 0 rgb(0 0 0 / 0.039),
+    0 9.4px 12.5px 0 rgb(0 0 0 / 0.031),
+    0 5.25px 7px 0 rgb(0 0 0 / 0.02),
+    0 2.79px 3.72px -2px rgb(0 0 0 / 0.012),
+    0 1.16px 1.5px 0 rgb(0 0 0 / 0.012);
+  --shadow-overlay:
+    0 0 0 1px var(--line),
+    0 25px 50px 0 rgb(0 0 0 / 0.051),
+    0 12px 24px 0 rgb(0 0 0 / 0.039),
+    0 6px 12px 0 rgb(0 0 0 / 0.031),
+    0 3px 6px 0 rgb(0 0 0 / 0.02),
+    0 1.5px 3px 0 rgb(0 0 0 / 0.02);
+  --shadow-inset-field: inset 0 1px 2px oklch(0% 0 0 / 0.12);
+
+  /* shadcn compatibility mapping */
+  --radius: 0.625rem;
+  --background: var(--page);
+  --foreground: var(--ink);
+  --card: var(--surface);
+  --card-foreground: var(--ink);
+  --popover: var(--surface);
+  --popover-foreground: var(--ink);
+  --primary: var(--ink);
+  --primary-foreground: var(--surface);
+  --secondary: var(--field);
+  --secondary-foreground: var(--ink);
+  --muted: var(--inset);
+  --muted-foreground: var(--ink-2);
+  --accent: var(--hover);
+  --accent-foreground: var(--ink);
+  --destructive: var(--red);
+  --destructive-foreground: oklch(98% 0 0);
+  --border: var(--line);
+  --input: var(--line-strong);
+  --ring: var(--brand);
+  --sidebar: var(--page);
+  --sidebar-foreground: var(--ink-2);
+  --sidebar-border: var(--line);
+  --sidebar-accent: var(--hover);
+  --sidebar-accent-foreground: var(--ink);
 }
 
 .dark {
-  --background: hsl(240 10% 4.5%);
-  --foreground: hsl(0 0% 96%);
-  --card: hsl(240 6% 7.5%);
-  --card-foreground: hsl(0 0% 96%);
-  --popover: hsl(240 6% 7.5%);
-  --popover-foreground: hsl(0 0% 96%);
-  --primary: hsl(0 0% 96%);
-  --primary-foreground: hsl(240 5.9% 10%);
-  --secondary: hsl(240 4% 14%);
-  --secondary-foreground: hsl(0 0% 96%);
-  --muted: hsl(240 4% 13%);
-  --muted-foreground: hsl(240 5% 64.9%);
-  --accent: hsl(240 4% 15%);
-  --accent-foreground: hsl(0 0% 96%);
-  --destructive: hsl(0 62.8% 52%);
-  --destructive-foreground: hsl(0 0% 98%);
-  --border: hsl(240 4% 16%);
-  --input: hsl(240 4% 18%);
-  --ring: hsl(240 4.9% 83.9%);
-  --sidebar: hsl(240 8% 5.8%);
-  --sidebar-foreground: hsl(240 4.8% 82%);
-  --sidebar-border: hsl(240 4% 14%);
-  --sidebar-accent: hsl(240 4% 13%);
-  --sidebar-accent-foreground: hsl(0 0% 96%);
+  /* Beautiful UI dark palette */
+  --page: oklch(20.9% 0.004 264.477);
+  --canvas: oklch(23.1% 0.004 264.487);
+  --surface: oklch(26% 0.006 271.191);
+  --inset: oklch(24.3% 0.004 264.492);
+  --hover: oklch(28.9% 0.006 271.22);
+  --hover-2: oklch(31.8% 0.007 274.747);
+  --field: oklch(29.3% 0.006 271.223);
+  --ink: oklch(96.4% 0.002 247.839);
+  --ink-2: oklch(73.1% 0.008 260.731);
+  --ink-3: oklch(54.1% 0.01 264.484);
+  --line: oklch(30.8% 0.006 258.354);
+  --line-strong: oklch(35.6% 0.007 264.474);
+  --line-soft: oklch(27.8% 0.006 258.354);
+  --grid-line: color-mix(in srgb, var(--line) 78%, transparent);
+
+  --brand: oklch(68% 0.173 253.301);
+  --brand-ink: oklch(78.8% 0.113 248.33);
+  --brand-tint: oklch(68% 0.173 253.301 / 0.16);
+  --green: oklch(70.5% 0.154 153.814);
+  --green-tint: oklch(70.5% 0.154 153.814 / 0.14);
+  --orange: oklch(74.6% 0.156 55.642);
+  --orange-tint: oklch(74.6% 0.156 55.642 / 0.14);
+  --red: oklch(66.6% 0.18 21.433);
+  --red-tint: oklch(66.6% 0.18 21.433 / 0.14);
+
+  --shadow-hairline: 0 0 0 1px var(--line);
+  --shadow-btn: 0 0 0 1px oklch(100% 0 0 / 0.1), 0 1px 2px oklch(0% 0 0 / 0.3);
+  --shadow-card:
+    0 0 0 1px oklch(100% 0 0 / 0.11),
+    0 1px 2px oklch(0% 0 0 / 0.2),
+    0 2px 6px oklch(0% 0 0 / 0.2);
+  --shadow-raised:
+    0 0 0 1px oklch(100% 0 0 / 0.13),
+    0 2px 10px oklch(0% 0 0 / 0.22);
+  --shadow-overlay:
+    0 0 0 1px oklch(100% 0 0 / 0.15),
+    0 8px 28px oklch(0% 0 0 / 0.34);
+  --shadow-inset-field: inset 0 1px 2px oklch(0% 0 0 / 0.4);
+
+  --primary-foreground: var(--page);
+  --destructive-foreground: oklch(98% 0 0);
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
+  html {
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
   body {
     @apply bg-background text-foreground font-sans antialiased;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--brand) 24%, transparent);
+  }
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"] {
+    accent-color: var(--brand);
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    cursor: pointer;
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+  .ease-strong {
+    transition-timing-function: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .surface-grid {
+    background-color: var(--canvas);
+    background-image: radial-gradient(var(--grid-line) 1px, transparent 1px);
+    background-size: 18px 18px;
+  }
+  .text-balance {
+    text-wrap: balance;
+  }
+  .text-pretty {
+    text-wrap: pretty;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes pixel-on {
+  0%,
+  100% {
+    opacity: 0.15;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes shimmer-text {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes caret-blink {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  51%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-fade-up {
+  animation: fade-up 360ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.animate-pop-in {
+  animation: pop-in 160ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.shimmer-text {
+  background-image: linear-gradient(
+    90deg,
+    var(--ink-3) 35%,
+    var(--ink) 50%,
+    var(--ink-3) 65%
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer-text 1.4s linear infinite;
+}
+.pixel-grid span {
+  animation: pixel-on 650ms ease-in-out infinite;
+}
+.pixel-caret {
+  animation: caret-blink 1s step-end infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-pop-in,
+  .pixel-grid span,
+  .shimmer-text,
+  .pixel-caret {
+    animation: none;
+  }
 }
 
 /* Subtle custom scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: hsl(240 5% 64% / 0.28);
+  background: color-mix(in oklab, var(--ink-3) 42%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: hsl(240 5% 64% / 0.48);
+  background: color-mix(in oklab, var(--ink-3) 65%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 
-/* React Flow dark mode Zinc styling */
-.dark .react-flow__controls {
-  border: 1px solid #27272a;
-  border-radius: 0.5rem;
+/* React Flow theming (light + dark via tokens) */
+.react-flow {
+  --xy-background-color-default: var(--canvas);
+  --xy-node-background-color-default: var(--surface);
+  --xy-edge-stroke-default: var(--line-strong);
+  --xy-edge-stroke-selected-default: var(--brand);
+  --xy-connectionline-stroke-default: var(--brand);
+  --xy-controls-button-background-color-default: var(--surface);
+  --xy-controls-button-background-color-hover-default: var(--hover);
+  --xy-controls-button-color-default: var(--ink-2);
+  --xy-controls-button-color-hover-default: var(--ink);
+  --xy-controls-button-border-color-default: var(--line);
+  --xy-controls-box-shadow-default: var(--shadow-raised);
+  --xy-minimap-background-color-default: var(--surface);
+  --xy-attribution-background-color-default: transparent;
+}
+.react-flow__controls {
+  border: 0;
+  border-radius: var(--radius-control);
   overflow: hidden;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-raised);
 }
-.dark .react-flow__controls-button {
-  background-color: #18181b;
-  border-bottom: 1px solid #27272a;
-  color: #e4e4e7;
-  fill: #e4e4e7;
+.react-flow__controls-button {
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-2);
+  fill: var(--ink-2);
 }
-.dark .react-flow__controls-button:hover {
-  background-color: #27272a;
+.react-flow__controls-button:last-child {
+  border-bottom: 0;
 }
-.dark .react-flow__controls-button svg {
-  fill: #e4e4e7;
+.react-flow__controls-button svg {
+  fill: currentColor;
 }
-.dark .react-flow__attribution {
-  background: rgba(24, 24, 27, 0.78);
-  color: #a1a1aa;
+.react-flow__attribution {
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 10px;
 }
-.dark .react-flow__attribution a {
-  color: #d4d4d8;
+.react-flow__attribution a {
+  color: var(--ink-3);
+}
+
+/* Sonner toast tuned to Beautiful UI tokens */
+[data-sonner-toaster] [data-sonner-toast] {
+  border-radius: var(--radius-card) !important;
+  border: 1px solid var(--line) !important;
+  background: var(--surface) !important;
+  color: var(--ink) !important;
+  box-shadow: var(--shadow-raised) !important;
+  font-family: var(--font-sans) !important;
 }

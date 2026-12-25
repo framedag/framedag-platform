@@ -5,6 +5,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Check, Cuboid, Download, Flag, Gauge, Play, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { EmptyState } from '@/components/EmptyState'
+import { PageHeader } from '@/components/PageHeader'
+import { StatCard } from '@/components/StatCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -249,34 +252,32 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
   )
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('Event Center & Hard-Example Loop')}</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t('Unified Event v1 search, analytics, WebSocket/Webhook notifications and YOLO / COCO hard-example export')}
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            {t('Refresh')}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={exporting}
-            onClick={() => void handleExport('yolo')}
-          >
-            <Download className="h-3.5 w-3.5 mr-1.5" />
-            {t('Export YOLO ZIP')}
-          </Button>
-          <Button size="sm" disabled={exporting} onClick={() => void handleExport('coco')}>
-            <Download className="h-3.5 w-3.5 mr-1.5" />
-            {t('Export COCO ZIP')}
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title={t('Event Center & Hard-Example Loop')}
+        description={t('Unified Event v1 search, analytics, WebSocket/Webhook notifications and YOLO / COCO hard-example export')}
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              <RefreshCw className="size-3.5" />
+              {t('Refresh')}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={exporting}
+              onClick={() => void handleExport('yolo')}
+            >
+              <Download className="size-3.5" />
+              {t('Export YOLO ZIP')}
+            </Button>
+            <Button size="sm" disabled={exporting} onClick={() => void handleExport('coco')}>
+              <Download className="size-3.5" />
+              {t('Export COCO ZIP')}
+            </Button>
+          </>
+        }
+      />
 
       <Tabs defaultValue="events">
         <TabsList>
@@ -286,16 +287,16 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
           <TabsTrigger value="hard">{t('Hard-Example Library')} ({hardExamples.length})</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="events" className="mt-4 space-y-4">
-          <div className="flex flex-wrap gap-2 items-center">
+        <TabsContent value="events" className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
-              className="w-60 h-8 text-xs"
+              className="h-8 w-60 text-xs"
               placeholder={t('Search label / payload / node...')}
               value={filters.search ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, search: e.target.value || undefined, offset: 0 }))}
             />
             <select
-              className="h-8 rounded-md border bg-background px-2 text-xs"
+              className="h-8 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
               value={filters.severity ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, severity: e.target.value || undefined, offset: 0 }))}
             >
@@ -305,7 +306,7 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
               <option value="critical">critical</option>
             </select>
             <select
-              className="h-8 rounded-md border bg-background px-2 text-xs"
+              className="h-8 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
               value={filters.category ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, category: e.target.value || undefined, offset: 0 }))}
             >
@@ -317,7 +318,7 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
               <option value="system">system</option>
             </select>
             <select
-              className="h-8 rounded-md border bg-background px-2 text-xs"
+              className="h-8 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
               value={filters.eventType ?? ''}
               onChange={(e) => setFilters((f) => ({ ...f, eventType: e.target.value || undefined, offset: 0 }))}
             >
@@ -332,27 +333,26 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
               <option value="rule.zone_intrusion">rule.zone_intrusion</option>
               <option value="system.hard_example">system.hard_example</option>
             </select>
-            <span className="text-xs text-muted-foreground">{t('{count} events', { count: totalEvents })}</span>
+            <span className="text-xs text-ink-3">{t('{count} events', { count: totalEvents })}</span>
           </div>
 
           {events.length === 0 ? (
-            <Card>
-              <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                {t('No matching events. Inference/detection results will automatically generate Event v1 events after a pipeline starts.')}
-              </CardContent>
-            </Card>
+            <EmptyState
+              icon={<Flag />}
+              title={t('No matching events. Inference/detection results will automatically generate Event v1 events after a pipeline starts.')}
+            />
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
               {events.map((ev) => (
-                <Card key={ev.id} className="overflow-hidden">
+                <Card key={ev.id} className="gap-3 overflow-hidden transition-shadow duration-200 hover:shadow-raised">
                   {ev.hasSnapshot && (
                     <AuthedImage
                       path={`/v1/events/${encodeURIComponent(ev.id)}/snapshot`}
                       alt={ev.label}
-                      className="h-40 w-full object-cover bg-zinc-950"
+                      className="aspect-video w-full bg-zinc-950 object-cover"
                     />
                   )}
-                  <CardHeader className="pb-2 pt-3">
+                  <CardHeader className="pb-1 pt-0">
                     <div className="flex items-center justify-between gap-2">
                       <CardTitle className="text-sm flex items-center gap-1.5 truncate">
                         <Flag className="h-3.5 w-3.5 text-amber-500 shrink-0" />
@@ -448,41 +448,28 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
           )}
         </TabsContent>
 
-        <TabsContent value="analytics" className="mt-4 space-y-4">
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-            <Card>
-              <CardHeader className="pb-1">
-                <CardDescription className="text-xs">{t('Total Events')}</CardDescription>
-                <CardTitle className="text-2xl flex items-center gap-2">
-                  <Gauge className="h-5 w-5 text-primary" />
-                  {stats?.total ?? 0}
-                </CardTitle>
-              </CardHeader>
-            </Card>
-            <Card>
-              <CardHeader className="pb-1">
-                <CardDescription className="text-xs">{t('Average Confidence')}</CardDescription>
-                <CardTitle className="text-2xl tabular-nums">
-                  {((stats?.confidence.avg ?? 0) * 100).toFixed(1)}%
-                </CardTitle>
-              </CardHeader>
-            </Card>
-            <Card>
-              <CardHeader className="pb-1">
-                <CardDescription className="text-xs">{t('Min Confidence')}</CardDescription>
-                <CardTitle className="text-2xl tabular-nums">
-                  {((stats?.confidence.min ?? 0) * 100).toFixed(1)}%
-                </CardTitle>
-              </CardHeader>
-            </Card>
-            <Card>
-              <CardHeader className="pb-1">
-                <CardDescription className="text-xs">{t('Max Confidence')}</CardDescription>
-                <CardTitle className="text-2xl tabular-nums">
-                  {((stats?.confidence.max ?? 0) * 100).toFixed(1)}%
-                </CardTitle>
-              </CardHeader>
-            </Card>
+        <TabsContent value="analytics" className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <StatCard
+              label={t('Total Events')}
+              value={stats?.total ?? 0}
+              icon={<Gauge />}
+              tone="brand"
+            />
+            <StatCard
+              label={t('Average Confidence')}
+              value={`${((stats?.confidence.avg ?? 0) * 100).toFixed(1)}%`}
+              tone="green"
+            />
+            <StatCard
+              label={t('Min Confidence')}
+              value={`${((stats?.confidence.min ?? 0) * 100).toFixed(1)}%`}
+              tone="orange"
+            />
+            <StatCard
+              label={t('Max Confidence')}
+              value={`${((stats?.confidence.max ?? 0) * 100).toFixed(1)}%`}
+            />
           </div>
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
             <StatBars title={t('By Event Type')} rows={(stats?.byEventType ?? [])} labelKey="eventType" />
@@ -516,7 +503,7 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
           </Card>
         </TabsContent>
 
-        <TabsContent value="notifications" className="mt-4 space-y-4">
+        <TabsContent value="notifications" className="space-y-4">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm flex items-center gap-1.5">
@@ -630,21 +617,20 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
           </div>
         </TabsContent>
 
-        <TabsContent value="hard" className="mt-4">
+        <TabsContent value="hard">
           {hardExamples.length === 0 ? (
-            <Card>
-              <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                {t('No hard examples yet. Use Add Hard Example on an event or enable automatic collection via sink.hard_example.')}
-              </CardContent>
-            </Card>
+            <EmptyState
+              icon={<PlusCircle />}
+              title={t('No hard examples yet. Use Add Hard Example on an event or enable automatic collection via sink.hard_example.')}
+            />
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
               {hardExamples.map((hx) => (
-                <Card key={hx.id} className="overflow-hidden">
+                <Card key={hx.id} className="gap-0 overflow-hidden transition-shadow duration-200 hover:shadow-raised">
                   <AuthedImage
                     path={`/v1/hard-examples/${encodeURIComponent(hx.id)}/image`}
                     alt={hx.label}
-                    className="h-36 w-full object-cover bg-zinc-950"
+                    className="aspect-video w-full bg-zinc-950 object-cover"
                   />
                   <CardContent className="p-3 space-y-1">
                     <div className="flex items-center justify-between">

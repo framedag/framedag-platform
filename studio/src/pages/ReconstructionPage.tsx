@@ -15,6 +15,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -391,60 +392,59 @@ export function ReconstructionPage({ initialEventId }: Props) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('3D Reconstruction Viewer')}</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t('View PLY / GLB point clouds and meshes, camera poses and depth statistics in the browser; load reconstruction events or drag in local files')}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            className="h-8 max-w-[360px] rounded-md border bg-background px-2 text-xs"
-            value={localMode ? '' : selectedId}
-            onChange={(e) => {
-              const v = e.target.value
-              setLocalMode(false)
-              setSelectedId(v)
-            }}
-          >
-            {localMode && <option value="">{t('Local file')}: {sourceName}</option>}
-            {!localMode && events.length === 0 && <option value="">{t('No reconstruction events')}</option>}
-            {events.map((ev) => {
-              const p = normalizeReconstructionPayload(ev.payload)
-              const pts = p.point_cloud?.sampled_points ?? 0
-              return (
-                <option key={ev.id} value={ev.id}>
-                  {fmtTime(ev.timestampMs)} · {pts} pts · {ev.id}
-                </option>
-              )
-            })}
-          </select>
-          <Button variant="outline" size="sm" onClick={() => void loadEvents()} disabled={busy}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            {t('Refresh')}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Upload className="h-3.5 w-3.5 mr-1.5" />
-            {t('Open Local PLY / GLB / JSON')}
-          </Button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept=".ply,.glb,.gltf,.json,model/gltf-binary,application/json"
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) void handleFiles(e.target.files)
-              e.target.value = ''
-            }}
-          />
-        </div>
-      </div>
+      <PageHeader
+        title={t('3D Reconstruction Viewer')}
+        description={t('View PLY / GLB point clouds and meshes, camera poses and depth statistics in the browser; load reconstruction events or drag in local files')}
+        icon={<Box />}
+        actions={
+          <>
+            <select
+              className="h-8 max-w-[360px] rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+              value={localMode ? '' : selectedId}
+              onChange={(e) => {
+                const v = e.target.value
+                setLocalMode(false)
+                setSelectedId(v)
+              }}
+            >
+              {localMode && <option value="">{t('Local file')}: {sourceName}</option>}
+              {!localMode && events.length === 0 && <option value="">{t('No reconstruction events')}</option>}
+              {events.map((ev) => {
+                const p = normalizeReconstructionPayload(ev.payload)
+                const pts = p.point_cloud?.sampled_points ?? 0
+                return (
+                  <option key={ev.id} value={ev.id}>
+                    {fmtTime(ev.timestampMs)} · {pts} pts · {ev.id}
+                  </option>
+                )
+              })}
+            </select>
+            <Button variant="outline" size="sm" onClick={() => void loadEvents()} disabled={busy}>
+              <RefreshCw className={`size-3.5 ${busy ? 'animate-spin' : ''}`} />
+              {t('Refresh')}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload className="size-3.5" />
+              {t('Open Local PLY / GLB / JSON')}
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".ply,.glb,.gltf,.json,model/gltf-binary,application/json"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) void handleFiles(e.target.files)
+                e.target.value = ''
+              }}
+            />
+          </>
+        }
+      />
 
       {!localMode && selectedEvent && previewArtifact && (
         <Card>
@@ -470,7 +470,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                 loop
                 muted
                 playsInline
-                className="w-full max-h-[480px] rounded-md bg-black"
+                className="max-h-[480px] w-full rounded-control bg-black"
               />
             ) : (
               <div className="text-xs text-muted-foreground">{t('Loading preview video...')}</div>
@@ -497,11 +497,11 @@ export function ReconstructionPage({ initialEventId }: Props) {
         <Card className="lg:col-span-3 overflow-hidden">
           <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-2">
             {(glbArtifact || plyArtifact) && !localMode && (
-              <div className="flex items-center gap-1 rounded-md border p-0.5">
+              <div className="flex items-center gap-1 rounded-full bg-field p-0.5 shadow-hairline">
                 <Button
                   size="sm"
                   variant={artifactKind === 'glb' ? 'default' : 'ghost'}
-                  className="h-6 px-2 text-[11px]"
+                  className="h-6 rounded-full px-2.5 text-[11px]"
                   disabled={!glbArtifact}
                   onClick={() => setArtifactKind('glb')}
                 >
@@ -510,7 +510,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                 <Button
                   size="sm"
                   variant={artifactKind === 'point_cloud' ? 'default' : 'ghost'}
-                  className="h-6 px-2 text-[11px]"
+                  className="h-6 rounded-full px-2.5 text-[11px]"
                   disabled={!plyArtifact}
                   onClick={() => setArtifactKind('point_cloud')}
                 >

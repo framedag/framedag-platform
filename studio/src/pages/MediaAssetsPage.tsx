@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
 import { CheckCircle2, Film, Play, Plus, RefreshCw, Scissors, Square, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
+import { EmptyState } from '@/components/EmptyState'
+import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -244,31 +246,28 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold flex items-center gap-2">
-            <Film className="h-5 w-5" /> {t('Media Library')}
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            {t('Recordings, playback, VOD assets and event-linked clips')}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('Search assets...')}
-            className="w-52"
-          />
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> {t('Refresh')}
-          </Button>
-          <Button size="sm" onClick={() => setCreateOpen(true)}>
-            <Plus className="h-3.5 w-3.5 mr-1.5" /> {t('New Recording')}
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title={t('Media Library')}
+        description={t('Recordings, playback, VOD assets and event-linked clips')}
+        icon={<Film />}
+        actions={
+          <>
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t('Search assets...')}
+              className="h-8 w-52 text-xs"
+            />
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} /> {t('Refresh')}
+            </Button>
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="size-3.5" /> {t('New Recording')}
+            </Button>
+          </>
+        }
+      />
 
       <Tabs defaultValue="recordings">
         <TabsList>
@@ -276,7 +275,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
           <TabsTrigger value="assets">{t('VOD Assets')} ({assets.length})</TabsTrigger>
           <TabsTrigger value="clips">{t('Clips')} ({clips.length})</TabsTrigger>
         </TabsList>
-        <TabsContent value="recordings" className="mt-4">
+        <TabsContent value="recordings">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-base">{t('Recordings')}</CardTitle>
@@ -284,7 +283,18 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
             </CardHeader>
             <CardContent className="p-0">
               {recordings.length === 0 ? (
-                <div className="py-10 text-center text-sm text-muted-foreground">{t('No recordings yet')}</div>
+                <div className="p-4">
+                  <EmptyState
+                    icon={<Film />}
+                    title={t('No recordings yet')}
+                    description={t('Start a segmented HLS recording from a platform stream, or import media through the API.')}
+                    action={
+                      <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
+                        <Plus className="size-3.5" /> {t('New Recording')}
+                      </Button>
+                    }
+                  />
+                </div>
               ) : (
                 <Table>
                   <TableHeader>
@@ -305,7 +315,19 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                           <div className="font-mono text-[10px] text-muted-foreground">{r.id}</div>
                         </TableCell>
                         <TableCell>
-                          <Badge variant={r.status === 'recording' ? 'default' : r.status === 'error' ? 'destructive' : 'secondary'}>{r.status}</Badge>
+                          <Badge
+                            variant={
+                              r.status === 'recording' || r.status === 'starting'
+                                ? 'info'
+                                : r.status === 'error'
+                                  ? 'destructive'
+                                  : r.status === 'completed'
+                                    ? 'success'
+                                    : 'secondary'
+                            }
+                          >
+                            {r.status}
+                          </Badge>
                         </TableCell>
                         <TableCell className="font-mono text-xs">{r.streamId || r.sessionId || '—'}</TableCell>
                         <TableCell className="tabular-nums text-xs">{formatDuration(r.durationMs)}</TableCell>
@@ -333,7 +355,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
             </CardContent>
           </Card>
         </TabsContent>
-        <TabsContent value="assets" className="mt-4">
+        <TabsContent value="assets">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-base">{t('VOD Assets')}</CardTitle>
@@ -341,7 +363,13 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
             </CardHeader>
             <CardContent className="p-0">
               {assets.length === 0 ? (
-                <div className="py-10 text-center text-sm text-muted-foreground">{t('No media assets yet')}</div>
+                <div className="p-4">
+                  <EmptyState
+                    icon={<Film />}
+                    title={t('No media assets yet')}
+                    description={t('Finalize a completed recording to create a playable VOD asset.')}
+                  />
+                </div>
               ) : (
                 <Table>
                   <TableHeader>
@@ -363,7 +391,9 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                         </TableCell>
                         <TableCell><Badge variant="outline">{a.kind}</Badge></TableCell>
                         <TableCell>
-                          <Badge variant={a.status === 'ready' ? 'default' : 'secondary'}>{a.status}</Badge>
+                          <Badge variant={a.status === 'ready' ? 'success' : a.status === 'error' ? 'destructive' : 'secondary'}>
+                            {a.status}
+                          </Badge>
                         </TableCell>
                         <TableCell className="tabular-nums text-xs">{formatDuration(a.durationMs)}</TableCell>
                         <TableCell className="font-mono text-[10px] text-muted-foreground">
@@ -390,7 +420,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
             </CardContent>
           </Card>
         </TabsContent>
-        <TabsContent value="clips" className="mt-4">
+        <TabsContent value="clips">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-base">{t('Clip Jobs')}</CardTitle>
@@ -398,7 +428,13 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
             </CardHeader>
             <CardContent className="p-0">
               {clips.length === 0 ? (
-                <div className="py-10 text-center text-sm text-muted-foreground">{t('No clip jobs yet')}</div>
+                <div className="p-4">
+                  <EmptyState
+                    icon={<Scissors />}
+                    title={t('No clip jobs yet')}
+                    description={t('Create a clip from a VOD asset or trigger an event-linked clip.')}
+                  />
+                </div>
               ) : (
                 <Table>
                   <TableHeader>
@@ -417,7 +453,21 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                         <TableCell className="font-mono text-xs">{c.recordingId}</TableCell>
                         <TableCell className="tabular-nums text-xs">{formatDuration(c.startMs)} - {formatDuration(c.endMs)}</TableCell>
                         <TableCell className="text-xs">{c.reason || '—'}</TableCell>
-                        <TableCell><Badge variant={c.status === 'error' ? 'destructive' : 'secondary'}>{c.status}</Badge></TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              c.status === 'error'
+                                ? 'destructive'
+                                : c.status === 'completed' || c.status === 'done'
+                                  ? 'success'
+                                  : c.status === 'running'
+                                    ? 'info'
+                                    : 'secondary'
+                            }
+                          >
+                            {c.status}
+                          </Badge>
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -489,7 +539,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
             </DialogDescription>
           </DialogHeader>
           {!playback?.playback.ready ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">{t('Playback is not ready for this asset')}</div>
+            <EmptyState compact icon={<Play />} title={t('Playback is not ready for this asset')} />
           ) : (
             <div className="space-y-3">
               <video ref={videoRef} controls className="w-full rounded-md bg-black max-h-[460px]" />

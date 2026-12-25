@@ -27,7 +27,7 @@ function DropdownMenuContent({
         sideOffset={sideOffset}
         align={align}
         className={cn(
-          'bg-popover text-popover-foreground z-50 min-w-[10rem] overflow-hidden rounded-md border p-1 shadow-md',
+          'bg-popover text-popover-foreground z-50 min-w-[10rem] overflow-hidden rounded-control p-1 shadow-overlay data-[state=open]:animate-pop-in',
           className,
         )}
         {...props}
@@ -46,8 +46,8 @@ function DropdownMenuItem({
   return (
     <DropdownMenuPrimitive.Item
       className={cn(
-        'relative flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none select-none transition-colors focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:size-4',
-        variant === 'destructive' && 'text-destructive focus:bg-destructive/10 focus:text-destructive',
+        'relative flex cursor-pointer items-center gap-2 rounded-chip px-2 py-1.5 text-[13px] outline-none select-none transition-colors focus:bg-hover focus:text-ink data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:size-4',
+        variant === 'destructive' && 'text-destructive focus:bg-red-tint focus:text-red',
         className,
       )}
       {...props}
@@ -61,7 +61,7 @@ function DropdownMenuSeparator({
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Separator>) {
   return (
     <DropdownMenuPrimitive.Separator
-      className={cn('bg-border -mx-1 my-1 h-px', className)}
+      className={cn('bg-line -mx-1 my-1 h-px', className)}
       {...props}
     />
   )

@@ -8,7 +8,7 @@ import * as TooltipPrimitive from '@radix-ui/react-tooltip'
 import { cn } from '@/lib/utils'
 
 function TooltipProvider({
-  delayDuration = 150,
+  delayDuration = 200,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Provider>) {
   return <TooltipPrimitive.Provider delayDuration={delayDuration} {...props} />
@@ -32,7 +32,7 @@ function TooltipContent({
       <TooltipPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'bg-primary text-primary-foreground z-50 rounded-md px-2.5 py-1 text-xs shadow-md',
+          'bg-ink text-surface z-50 rounded-chip px-2.5 py-1 text-[11px] font-medium shadow-raised data-[state=delayed-open]:animate-pop-in',
           className,
         )}
         {...props}

@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -126,12 +127,12 @@ function toDatetimeLocalValue(d: Date): string {
 function activationBadge(state: string, translate: (key: string) => string) {
   switch (state.toUpperCase()) {
     case 'ACTIVE':
-      return <Badge className="bg-emerald-600 text-white">ACTIVE · {translate('Active')}</Badge>
+      return <Badge variant="success">ACTIVE · {translate('Active')}</Badge>
     case 'MANUAL_FORCE_ON':
     case 'FORCED_ON':
-      return <Badge className="bg-sky-600 text-white">MANUAL_FORCE_ON · {translate('Forced On')}</Badge>
+      return <Badge variant="info">MANUAL_FORCE_ON · {translate('Forced On')}</Badge>
     case 'STANDBY':
-      return <Badge className="bg-amber-500 text-white">STANDBY · {translate('Standby')}</Badge>
+      return <Badge variant="warning">STANDBY · {translate('Standby')}</Badge>
     case 'MANUAL_SUPPRESSED':
     case 'SUPPRESSED':
       return <Badge variant="secondary">MANUAL_SUPPRESSED · {translate('Maintenance Muted')}</Badge>
@@ -448,25 +449,23 @@ export function PoliciesPage() {
   )
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('Activation Policies')}</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t('Configure 7×24 schedules, Webhook/PLC external events, motion pre-triggers, upstream cascading and Dry-Run simulation')}
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => void loadAll(true)}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            {t('Refresh')}
-          </Button>
-          <Button size="sm" onClick={startNewPolicy}>
-            <Plus className="h-3.5 w-3.5 mr-1.5" />
-            {t('New Policy')}
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title={t('Activation Policies')}
+        description={t('Configure 7×24 schedules, Webhook/PLC external events, motion pre-triggers, upstream cascading and Dry-Run simulation')}
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void loadAll(true)}>
+              <RefreshCw className="size-3.5" />
+              {t('Refresh')}
+            </Button>
+            <Button size="sm" onClick={startNewPolicy}>
+              <Plus className="size-3.5" />
+              {t('New Policy')}
+            </Button>
+          </>
+        }
+      />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left Policy List */}
@@ -698,7 +697,7 @@ export function PoliciesPage() {
                                 }}
                                 className={`h-6 rounded-[3px] border transition-colors ${
                                   on
-                                    ? 'bg-emerald-600 border-emerald-700/60 dark:bg-emerald-500/90 dark:border-emerald-400/50'
+                                    ? 'bg-green border-green/70'
                                     : 'bg-muted/40 border-border hover:bg-accent'
                                 }`}
                               />

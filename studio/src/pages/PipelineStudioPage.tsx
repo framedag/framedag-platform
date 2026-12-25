@@ -185,14 +185,15 @@ function JsonLiteralControl({
   disabled?: boolean
   compact?: boolean
 }) {
-  const [text, setText] = useState(() => JSON.stringify(value ?? {}, null, 2))
+  const serialized = JSON.stringify(value ?? {}, null, 2)
+  const [text, setText] = useState(() => serialized)
   useEffect(() => {
-    setText(JSON.stringify(value ?? {}, null, 2))
-  }, [value])
+    setText((prev) => (prev === serialized ? prev : serialized))
+  }, [serialized])
   return (
     <textarea
-      className={`nodrag nowheel w-full rounded border border-input bg-background font-mono ${
-        compact ? 'min-h-[48px] p-1 text-[10px]' : 'min-h-[76px] p-2 text-xs'
+      className={`nodrag nowheel w-full rounded-chip border border-line-strong/70 bg-surface font-mono text-ink shadow-inset-field transition-[border-color,box-shadow] outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 ${
+        compact ? 'min-h-[48px] p-1.5 text-[10px]' : 'min-h-[84px] p-2 text-xs'
       }`}
       value={text}
       disabled={disabled}
@@ -223,8 +224,8 @@ function LiteralControl({
   compact?: boolean
 }) {
   const inputClass = compact
-    ? 'nodrag nowheel h-6 w-full rounded border bg-background px-1 text-[10px]'
-    : 'nodrag nowheel h-8 text-xs'
+    ? 'nodrag nowheel h-6 w-full min-w-0 rounded-chip border border-line-strong/70 bg-surface px-1.5 text-[10px] text-ink shadow-inset-field outline-none transition-[border-color,box-shadow] focus:border-brand focus:ring-1 focus:ring-brand/20 disabled:opacity-60'
+    : 'nodrag nowheel h-8 w-full min-w-0 rounded-control border border-line-strong/70 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none transition-[border-color,box-shadow] focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:opacity-60'
   if (port.type === 'Bool') {
     return (
       <input
@@ -240,7 +241,7 @@ function LiteralControl({
     const options = port.valueSchema?.enum ?? []
     return (
       <select
-        className={`${inputClass} border-input`}
+        className={`${inputClass} border-line-strong/70`}
         value={String(value ?? '')}
         disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
@@ -257,7 +258,7 @@ function LiteralControl({
     return (
       <input
         type="number"
-        className={`${inputClass} border-input tabular-nums`}
+        className={`${inputClass} tabular-nums`}
         step={port.ui?.step ?? (port.type === 'Int' ? 1 : 'any')}
         min={port.valueSchema?.minimum}
         max={port.valueSchema?.maximum}
@@ -279,7 +280,7 @@ function LiteralControl({
   if (port.ui?.widget === 'textarea') {
     return (
       <textarea
-        className={`${inputClass} border-input min-h-[46px] font-mono`}
+        className={`${inputClass} min-h-[46px] font-mono`}
         value={String(value ?? '')}
         disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
@@ -289,7 +290,7 @@ function LiteralControl({
   return (
     <input
       type="text"
-      className={`${inputClass} border-input ${port.type === 'Color' ? 'font-mono' : ''}`}
+      className={`${inputClass} ${port.type === 'Color' ? 'font-mono' : ''}`}
       value={String(value ?? '')}
       disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
@@ -381,15 +382,15 @@ function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
   const outputs = data.outputPorts?.length ? data.outputPorts : FALLBACK_OUT
   return (
     <div
-      className={`min-w-[230px] max-w-[270px] rounded-lg border-2 bg-card pb-1.5 shadow-sm transition-shadow ${accent} ${
-        selected ? 'ring-2 ring-ring ring-offset-2 ring-offset-background' : ''
+      className={`min-w-[230px] max-w-[270px] rounded-control border bg-card pb-1.5 shadow-card transition-shadow ${accent} ${
+        selected ? 'ring-2 ring-brand/50 ring-offset-2 ring-offset-canvas' : ''
       }`}
     >
-      <div className="flex items-center justify-between gap-2 border-b px-2.5 py-1.5">
-        <span className="truncate text-xs font-semibold" title={t(data.description ?? data.label)}>
+      <div className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
+        <span className="truncate text-[11.5px] font-semibold text-ink" title={t(data.description ?? data.label)}>
           {t(data.label)}
         </span>
-        <Badge variant={data.runtime === 'python' ? 'outline' : 'secondary'} className="shrink-0 px-1.5 py-0 text-[9px]">
+        <Badge variant={data.runtime === 'python' ? 'info' : 'secondary'} className="shrink-0 px-1.5 py-0 text-[9px]">
           {data.runtime === 'python' ? 'Py' : data.category === 'group' ? 'G' : 'C++'}
         </Badge>
       </div>
@@ -403,15 +404,15 @@ function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
           />
         ))}
       </div>
-      <div className="mt-1 border-t border-dashed pt-1">
+      <div className="mt-1 border-t border-dashed border-line pt-1">
         {outputs.map((p) => (
           <OutputPortRow key={p.name} port={p} />
         ))}
       </div>
-      <div className="px-2.5 pt-1 font-mono text-[9px] text-muted-foreground/70">{data.typeId}</div>
+      <div className="px-2.5 pt-1 font-mono text-[9px] text-ink-3">{data.typeId}</div>
       {data.debugUs !== undefined && (
         <div className="mt-0.5 flex items-center justify-between px-2.5 text-[10px] tabular-nums">
-          <span className={data.debugError ? 'font-medium text-destructive' : 'text-emerald-600 dark:text-emerald-400'}>
+          <span className={data.debugError ? 'font-medium text-red' : 'font-medium text-green'}>
             {data.debugError ? 'ERROR' : `${(data.debugUs / 1000).toFixed(2)} ms`}
           </span>
         </div>
@@ -606,7 +607,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       setNodes(f.nodes)
       setEdges(f.edges)
       setSelectedNodeId(f.nodes[0]?.id ?? null)
-      setSelectedNodeIds([])
+      setSelectedNodeIds((prev) => (prev.length === 0 ? prev : []))
       setDebugRes(null)
       setActiveDebugNode(null)
       setActiveDebugPort(null)
@@ -644,6 +645,22 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? null,
     [nodes, selectedNodeId],
+  )
+
+  // React Flow calls onSelectionChange on every render with a fresh array.
+  // Compare IDs and keep the previous state reference when nothing changed,
+  // otherwise React 19 throws "Maximum update depth exceeded".
+  const handleSelectionChange = useCallback(
+    ({ nodes: selected }: { nodes: Array<{ id: string }> }) => {
+      const nextIds = selected.map((n) => n.id)
+      setSelectedNodeIds((prev) => {
+        if (prev.length === nextIds.length && prev.every((id, index) => id === nextIds[index])) {
+          return prev
+        }
+        return nextIds
+      })
+    },
+    [],
   )
 
   useEffect(() => {
@@ -1336,8 +1353,10 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <h1 className="text-xl font-semibold tracking-tight">{t('DAG Pipeline Studio')}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-ink">
+            {t('DAG Pipeline Studio')}
+          </h1>
           <Select
             value={selectedPipeId}
             onValueChange={(id) => {
@@ -1346,7 +1365,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               if (p) loadPipelineIntoCanvas(p, operators)
             }}
           >
-            <SelectTrigger className="w-[290px]">
+            <SelectTrigger className="h-8 w-[min(360px,60vw)] text-xs">
               <SelectValue placeholder={t('Select a pipeline')} />
             </SelectTrigger>
             <SelectContent>
@@ -1358,7 +1377,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             </SelectContent>
           </Select>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <label className="cursor-pointer">
             <input
               type="file"
@@ -1366,8 +1385,8 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               className="hidden"
               onChange={(e) => handleUploadImage(e.target.files?.[0] ?? null)}
             />
-            <span className="inline-flex h-8 items-center rounded-md border bg-background px-3 text-xs font-medium hover:bg-accent">
-              <Upload className="h-3.5 w-3.5 mr-1.5" />
+            <span className="inline-flex h-8 items-center gap-1.5 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs font-medium text-ink shadow-btn transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-hover active:scale-[0.98]">
+              <Upload className="h-3.5 w-3.5" />
               {customImageB64 ? t('Test Image Selected') : t('Load Test Image')}
             </span>
           </label>
@@ -1381,29 +1400,32 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             disabled={selectedNodeIds.length === 0}
             title={t('Wrap selected nodes into a reusable node group')}
           >
-            <Plus className="h-3.5 w-3.5 mr-1.5" />
+            <Plus className="h-3.5 w-3.5" />
             {t('Create Node Group')}
           </Button>
           <Button variant="outline" size="sm" onClick={() => void handleDebugFrame()} disabled={busy}>
-            <Bug className="h-3.5 w-3.5 mr-1.5" />
+            <Bug className="h-3.5 w-3.5" />
             {t('Step Debug Single Frame')}
           </Button>
           <Button variant="outline" size="sm" onClick={() => void handleSave()} disabled={busy}>
-            <Save className="h-3.5 w-3.5 mr-1.5" />
+            <Save className="h-3.5 w-3.5" />
             {t('Save')}
           </Button>
           <Button size="sm" onClick={openDeployDialog} disabled={busy}>
-            <Play className="h-3.5 w-3.5 mr-1.5" />
+            <Play className="h-3.5 w-3.5" />
             {t('Deploy and Run')}
           </Button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+      <div className="grid h-[calc(100vh-148px)] min-h-[600px] max-h-[1180px] grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Operator Palette */}
-        <Card className="lg:col-span-3">
-          <CardHeader className="py-3 px-3">
-            <CardTitle className="text-sm">{t('Node Library')} ({operators.length})</CardTitle>
+        <Card className="min-h-0 lg:col-span-3">
+          <CardHeader className="shrink-0 gap-0 px-4 pt-1 pb-0">
+            <CardTitle className="flex items-center justify-between text-sm">
+              {t('Node Library')}
+              <span className="font-mono text-[10.5px] font-normal text-ink-3">{allOperators.length}</span>
+            </CardTitle>
             <Input
               value={paletteSearch}
               onChange={(e) => setPaletteSearch(e.target.value)}
@@ -1411,12 +1433,12 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               className="mt-2 h-8 text-xs"
             />
           </CardHeader>
-          <CardContent className="p-0">
-            <ScrollArea className="h-[520px] px-3 pb-3">
+          <CardContent className="min-h-0 flex-1 p-0">
+            <ScrollArea className="h-full px-3 pb-3 pt-2">
               <div className="space-y-3">
                 {groupedOperators.map(([category, ops]) => (
                   <div key={category}>
-                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    <div className="mb-1 px-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">
                       {t(CATEGORY_LABELS[category] ?? category)}
                     </div>
                     <div className="space-y-1.5">
@@ -1425,19 +1447,19 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                           key={op.typeId}
                           type="button"
                           onClick={() => addOperatorNode(op)}
-                          className="w-full overflow-hidden rounded-md border bg-card p-2 text-left hover:bg-accent transition-colors"
+                          className="group w-full overflow-hidden rounded-control border border-line/80 bg-surface p-2 text-left shadow-hairline transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-hover hover:shadow-btn active:scale-[0.99]"
                         >
                           <div className="flex min-w-0 items-center justify-between gap-1">
-                            <span className="min-w-0 flex-1 text-xs font-medium truncate" title={t(op.displayName)}>
+                            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink" title={t(op.displayName)}>
                               {t(op.displayName)}
                             </span>
-                            <Plus className="h-3 w-3 shrink-0 text-muted-foreground" />
+                            <Plus className="h-3 w-3 shrink-0 text-ink-3 transition-colors group-hover:text-ink" />
                           </div>
                           <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
-                            <span className="min-w-0 flex-1 text-[10px] font-mono text-muted-foreground truncate">
+                            <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-3">
                               {op.typeId}
                             </span>
-                            <Badge variant="secondary" className="shrink-0 text-[9px] px-1 py-0 ml-1">
+                            <Badge variant={op.runtime === 'python' ? 'info' : 'secondary'} className="ml-1 shrink-0 px-1 py-0 text-[9px]">
                               {op.runtime === 'python' ? 'Py' : op.category === 'group' ? 'G' : 'C++'}
                             </Badge>
                           </div>
@@ -1452,8 +1474,8 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         </Card>
 
         {/* React Flow Canvas */}
-        <Card className="lg:col-span-6 overflow-hidden">
-          <div className="h-[560px] w-full">
+        <Card className="min-h-0 gap-0 overflow-hidden py-0 lg:col-span-6">
+          <div className="surface-grid h-full w-full">
             <ReactFlow
               nodes={nodes}
               edges={edges}
@@ -1462,19 +1484,19 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               onEdgesChange={onEdgesChange}
               onConnect={onConnect}
               isValidConnection={isValidConnection}
-              onSelectionChange={({ nodes: selected }) => setSelectedNodeIds(selected.map((n) => n.id))}
+              onSelectionChange={handleSelectionChange}
               onNodeClick={(_, n) => setSelectedNodeId(n.id)}
               fitView
             >
-              <Background gap={18} size={1} />
+              <Background gap={18} size={1} color="var(--line-strong)" />
               <Controls />
             </ReactFlow>
           </div>
         </Card>
 
         {/* Schema Inspector */}
-        <Card className="lg:col-span-3">
-          <CardHeader className="py-3 px-4 flex flex-row items-center justify-between space-y-0">
+        <Card className="min-h-0 lg:col-span-3">
+          <CardHeader className="shrink-0 flex flex-row items-center justify-between space-y-0 px-4 pt-1 pb-0">
             <CardTitle className="text-sm">{t('Node Properties')}</CardTitle>
             {selectedNode && (
               <div className="flex items-center gap-1">
@@ -1483,16 +1505,16 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                     {t('Expand Node Group')}
                   </Button>
                 )}
-                <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={deleteSelectedNode}>
+                <Button variant="ghost" size="icon-sm" className="size-7 text-destructive" onClick={deleteSelectedNode}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
               </div>
             )}
           </CardHeader>
-          <CardContent className="px-4 pb-4">
-            <ScrollArea className="h-[500px] pr-2">
+          <CardContent className="min-h-0 flex-1 px-4 pt-1 pb-1">
+            <ScrollArea className="h-full pr-2">
               {!selectedNode ? (
-                <p className="text-xs text-muted-foreground py-6">{t('Click an operator node on the canvas to edit parameters')}</p>
+                <p className="py-6 text-xs text-ink-3">{t('Click an operator node on the canvas to edit parameters')}</p>
               ) : (
                 <div className="space-y-4">
                   <div className="rounded-md bg-muted/60 p-2.5">

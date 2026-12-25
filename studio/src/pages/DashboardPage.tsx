@@ -18,6 +18,9 @@ import {
   Video,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { EmptyState } from '@/components/EmptyState'
+import { PageHeader } from '@/components/PageHeader'
+import { StatCard } from '@/components/StatCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -94,167 +97,202 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
       label: t('Managed Devices'),
       value: stats ? `${stats.onlineDevices ?? 0} / ${stats.devices ?? 0}` : '—',
       icon: HardDrive,
+      tone: 'brand' as const,
       hint: t('{count} synced channels', { count: stats?.deviceChannels ?? 0 }),
     },
     {
       label: t('Online Streams'),
       value: stats ? `${stats.onlineStreams ?? 0} / ${stats.streams ?? 0}` : '—',
       icon: Radio,
+      tone: 'green' as const,
       hint: t('Multi-protocol StreamHub ingest'),
     },
     {
       label: t('Active Policies'),
       value: stats?.policies ?? '—',
       icon: CalendarClock,
+      tone: 'orange' as const,
       hint: t('Time windows / events / cascades'),
     },
     {
       label: t('Running Tasks'),
       value: stats ? `${stats.activeDeployments} / ${stats.deployments}` : '—',
       icon: Activity,
+      tone: 'green' as const,
       hint: t('Live inference deployments'),
     },
     {
       label: t('Operator Pipelines'),
       value: stats?.pipelines ?? '—',
       icon: GitBranch,
+      tone: 'default' as const,
       hint: t('Registered DAG pipelines'),
     },
     {
       label: t('Model Assets'),
       value: stats?.models ?? '—',
       icon: Box,
-      hint: t('ONNX Runtime models'),
+      tone: 'default' as const,
+      hint: t('Registered model assets'),
     },
     {
       label: t('Alerts / Hard Examples'),
       value: stats ? `${stats.events} / ${stats.hardExamples}` : '—',
       icon: TriangleAlert,
+      tone: 'orange' as const,
       hint: t('Samples awaiting review'),
     },
   ]
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('Platform Overview')}</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t('C++20 engine nodes, live inference tasks and hard-example data loop status')}
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            {t('Refresh')}
-          </Button>
-          <Button size="sm" onClick={() => onNavigate('studio')}>
-            <GitBranch className="h-3.5 w-3.5 mr-1.5" />
-            {t('Open Pipeline Studio')}
-          </Button>
-        </div>
-      </div>
+  const runningDeployments = deployments.filter((d) => d.status === 'running').length
+  const onlineWorkers = workers.filter((w) => w.status === 'online').length
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title={t('Platform Overview')}
+        description={t('C++20 engine nodes, live inference tasks and hard-example data loop status')}
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
+              {t('Refresh')}
+            </Button>
+            <Button size="sm" onClick={() => onNavigate('studio')}>
+              <GitBranch className="size-3.5" />
+              {t('Open Pipeline Studio')}
+            </Button>
+          </>
+        }
+      />
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7">
         {kpis.map((k) => {
           const Icon = k.icon
           return (
-            <Card key={k.label}>
-              <CardHeader className="flex flex-row items-center justify-between pb-2 space-y-0">
-                <CardDescription className="text-xs font-medium">{k.label}</CardDescription>
-                <Icon className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-semibold tabular-nums">{k.value}</div>
-                <p className="text-xs text-muted-foreground mt-1">{k.hint}</p>
-              </CardContent>
-            </Card>
+            <StatCard
+              key={k.label}
+              label={k.label}
+              value={k.value}
+              hint={k.hint}
+              tone={k.tone}
+              icon={<Icon />}
+            />
           )
         })}
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base">{t('Deployments')}</CardTitle>
-            <CardDescription>{t('Open Live Monitor to view Canvas overlays, policy gating and hot-updated ROIs')}</CardDescription>
+          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2 pb-2">
+            <div className="space-y-1">
+              <CardTitle className="flex items-center gap-2">
+                {t('Deployments')}
+                <Badge variant="secondary" className="font-mono">
+                  {runningDeployments} {t('running')}
+                </Badge>
+              </CardTitle>
+              <CardDescription>
+                {t('Open Live Monitor to view Canvas overlays, policy gating and hot-updated ROIs')}
+              </CardDescription>
+            </div>
           </CardHeader>
           <CardContent className="p-0">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>{t('Name')}</TableHead>
+                  <TableHead className="pl-5">{t('Name')}</TableHead>
                   <TableHead>{t('Bound Stream')}</TableHead>
                   <TableHead>{t('Worker')}</TableHead>
                   <TableHead>{t('Status / Policy')}</TableHead>
-                  <TableHead className="text-right">{t('Actions')}</TableHead>
+                  <TableHead className="pr-5 text-right">{t('Actions')}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {deployments.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
-                      {t('No deployments yet. Deploy one from Pipeline Studio.')}
+                    <TableCell colSpan={5} className="py-4">
+                      <EmptyState
+                        compact
+                        title={t('No deployments yet. Deploy one from Pipeline Studio.')}
+                        action={
+                          <Button size="sm" variant="outline" onClick={() => onNavigate('studio')}>
+                            <GitBranch className="size-3.5" />
+                            {t('Open Pipeline Studio')}
+                          </Button>
+                        }
+                      />
                     </TableCell>
                   </TableRow>
                 ) : (
                   deployments.map((d) => (
                     <TableRow key={d.id}>
-                      <TableCell>
-                        <div className="font-medium text-sm">{d.name}</div>
-                        <div className="text-[11px] font-mono text-muted-foreground">
+                      <TableCell className="pl-5">
+                        <div className="text-[13px] font-medium text-ink">{d.name}</div>
+                        <div className="mt-0.5 text-[10.5px] font-mono text-ink-3">
                           {d.pipelineId}
                         </div>
                       </TableCell>
-                      <TableCell className="text-xs font-mono text-muted-foreground">
+                      <TableCell className="font-mono text-[11.5px] text-ink-2">
                         {d.streamId || t('Built-in source')}
                       </TableCell>
-                      <TableCell className="text-xs font-mono">{d.workerId}</TableCell>
+                      <TableCell className="font-mono text-[11.5px] text-ink-2">
+                        {d.workerId}
+                      </TableCell>
                       <TableCell>
-                        <div className="flex flex-wrap items-center gap-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Badge
-                            variant={d.status === 'running' ? 'default' : 'secondary'}
-                            className={
+                            variant={
                               d.status === 'running'
-                                ? 'bg-emerald-600 hover:bg-emerald-600 text-white'
-                                : ''
+                                ? 'success'
+                                : d.status === 'error'
+                                  ? 'destructive'
+                                  : 'secondary'
                             }
                           >
-                            {d.status === 'running' ? t('Running') : d.status === 'error' ? t('Error') : t('Stopped')}
+                            {d.status === 'running'
+                              ? t('Running')
+                              : d.status === 'error'
+                                ? t('Error')
+                                : t('Stopped')}
                           </Badge>
                           {d.activationState && d.status === 'running' && (
-                            <Badge variant="outline" className="text-[10px] font-mono">
+                            <Badge variant="outline" className="font-mono text-[10px]">
                               {d.activationState}
                             </Badge>
                           )}
                         </div>
                       </TableCell>
-                      <TableCell className="text-right space-x-1.5">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void handleToggle(d)}
-                        >
-                          {d.status === 'running' ? (
-                            <>
-                              <Square className="h-3 w-3 mr-1" />
-                              {t('Stop')}
-                            </>
-                          ) : (
-                            <>
-                              <Play className="h-3 w-3 mr-1" />
-                              {t('Start')}
-                            </>
-                          )}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => onOpenMonitor(d.id)}
-                        >
-                          <Video className="h-3 w-3 mr-1" />
-                          {t('Monitor')}
-                        </Button>
+                      <TableCell className="pr-5 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() => void handleToggle(d)}
+                          >
+                            {d.status === 'running' ? (
+                              <>
+                                <Square className="size-3" />
+                                {t('Stop')}
+                              </>
+                            ) : (
+                              <>
+                                <Play className="size-3" />
+                                {t('Start')}
+                              </>
+                            )}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() => onOpenMonitor(d.id)}
+                          >
+                            <Video className="size-3" />
+                            {t('Monitor')}
+                          </Button>
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))
@@ -265,40 +303,66 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
         </Card>
 
         <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base">{t('Compute Nodes (Workers)')}</CardTitle>
-            <CardDescription>{t('C++20 engine + ONNX Runtime + Python sandbox')}</CardDescription>
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <Cpu className="size-4 text-ink-3" />
+                {t('Compute Nodes (Workers)')}
+              </span>
+              <Badge variant={onlineWorkers > 0 ? 'success' : 'secondary'}>
+                {onlineWorkers} / {workers.length} {t('online')}
+              </Badge>
+            </CardTitle>
+            <CardDescription>{t('C++20 engine + plugin SDK workers + Python sandbox')}</CardDescription>
           </CardHeader>
-          <CardContent className="space-y-3">
+          <CardContent className="space-y-2.5">
             {workers.length === 0 ? (
-              <p className="text-sm text-muted-foreground py-4">{t('No online Worker nodes')}</p>
+              <EmptyState
+                compact
+                icon={<Cpu />}
+                title={t('No online Worker nodes')}
+                description={t('Start a Worker with plugin directories to expose operators and backends.')}
+              />
             ) : (
               workers.map((w) => (
-                <div key={w.id} className="rounded-lg border p-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-medium text-sm">
-                      <Cpu className="h-4 w-4 text-muted-foreground" />
-                      {w.id}
+                <div
+                  key={w.id}
+                  className="space-y-2.5 rounded-control bg-inset p-3 shadow-hairline"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-ink">
+                      <Cpu className="size-3.5 shrink-0 text-ink-3" />
+                      <span className="truncate font-mono text-xs">{w.id}</span>
                     </div>
-                    <Badge
-                      variant={w.status === 'online' ? 'default' : 'outline'}
-                      className={
-                        w.status === 'online'
-                          ? 'bg-emerald-600 hover:bg-emerald-600 text-white'
-                          : ''
-                      }
-                    >
+                    <Badge variant={w.status === 'online' ? 'success' : 'secondary'}>
                       {w.status === 'online' ? t('Online') : t('Offline')}
                     </Badge>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 text-xs text-muted-foreground tabular-nums">
-                    <div>{t('Operators')}: {w.operatorCount}</div>
-                    <div>{t('Tasks')}: {w.activeDeployments}</div>
-                    <div>FPS: {w.totalFps.toFixed(1)}</div>
+                  <div className="grid grid-cols-3 gap-2 text-[11px] text-ink-2 tabular-nums">
+                    <div className="rounded-chip bg-surface px-2 py-1.5 shadow-hairline">
+                      <div className="text-[9.5px] tracking-wide text-ink-3 uppercase">
+                        {t('Operators')}
+                      </div>
+                      <div className="mt-0.5 text-[13px] font-semibold text-ink">{w.operatorCount}</div>
+                    </div>
+                    <div className="rounded-chip bg-surface px-2 py-1.5 shadow-hairline">
+                      <div className="text-[9.5px] tracking-wide text-ink-3 uppercase">
+                        {t('Tasks')}
+                      </div>
+                      <div className="mt-0.5 text-[13px] font-semibold text-ink">
+                        {w.activeDeployments}
+                      </div>
+                    </div>
+                    <div className="rounded-chip bg-surface px-2 py-1.5 shadow-hairline">
+                      <div className="text-[9.5px] tracking-wide text-ink-3 uppercase">FPS</div>
+                      <div className="mt-0.5 text-[13px] font-semibold text-ink">
+                        {w.totalFps.toFixed(1)}
+                      </div>
+                    </div>
                   </div>
                   <div className="flex flex-wrap gap-1">
                     {w.backends.map((b) => (
-                      <Badge key={b} variant="secondary" className="text-[10px] font-mono">
+                      <Badge key={b} variant="outline" className="bg-surface font-mono text-[10px]">
                         {b}
                       </Badge>
                     ))}

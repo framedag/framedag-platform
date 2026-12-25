@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { BrandMark } from '@/components/BrandMark'
 import { LanguageSwitcher } from '@/components/LanguageSwitcher'
+import { LoadingState } from '@/components/LoadingState'
 import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { useAuth } from '@/lib/auth-context'
@@ -40,20 +41,38 @@ import { SettingsPage } from '@/pages/SettingsPage'
 import { StreamsPage } from '@/pages/StreamsPage'
 import { TrainingPage } from '@/pages/TrainingPage'
 
-const NAV_ITEMS = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'devices', label: 'Devices', icon: HardDrive },
-  { id: 'streams', label: 'Streams', icon: Radio },
-  { id: 'policies', label: 'Policies', icon: CalendarClock },
-  { id: 'studio', label: 'Pipeline Studio', icon: GitBranch },
-  { id: 'training', label: 'Training', icon: GraduationCap },
-  { id: 'monitor', label: 'Live Monitor', icon: Video },
-  { id: 'media', label: 'Media Library', icon: Film },
-  { id: 'reconstruction', label: '3D Reconstruction', icon: Cuboid },
-  { id: 'models', label: 'Models', icon: Box },
-  { id: 'events', label: 'Events & Hard Examples', icon: TriangleAlert },
-  { id: 'settings', label: 'Settings', icon: Settings },
-]
+const NAV_GROUPS = [
+  {
+    label: 'Workspace',
+    items: [
+      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+      { id: 'devices', label: 'Devices', icon: HardDrive },
+      { id: 'streams', label: 'Streams', icon: Radio },
+      { id: 'policies', label: 'Policies', icon: CalendarClock },
+    ],
+  },
+  {
+    label: 'Build & Operate',
+    items: [
+      { id: 'studio', label: 'Pipeline Studio', icon: GitBranch },
+      { id: 'training', label: 'Training', icon: GraduationCap },
+      { id: 'models', label: 'Models', icon: Box },
+      { id: 'media', label: 'Media Library', icon: Film },
+      { id: 'reconstruction', label: '3D Reconstruction', icon: Cuboid },
+    ],
+  },
+  {
+    label: 'Observe',
+    items: [
+      { id: 'monitor', label: 'Live Monitor', icon: Video },
+      { id: 'events', label: 'Events & Hard Examples', icon: TriangleAlert },
+    ],
+  },
+  {
+    label: 'System',
+    items: [{ id: 'settings', label: 'Settings', icon: Settings }],
+  },
+] as const
 
 export function App() {
   const { t } = useI18n()
@@ -68,12 +87,18 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
+    try {
+      localStorage.setItem('framedag_theme', dark ? 'dark' : 'light')
+    } catch {
+      // ignore storage errors
+    }
   }, [dark])
 
   if (loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-sm text-muted-foreground">
-        {t('Initializing FrameDAG Studio...')}
+      <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-page text-foreground">
+        <BrandMark className="h-11 w-11 shadow-card rounded-[10px]" />
+        <LoadingState label={t('Initializing FrameDAG Studio...')} />
       </div>
     )
   }
@@ -82,7 +107,7 @@ export function App() {
     return (
       <>
         <LoginPage />
-        <Toaster richColors position="top-right" />
+        <Toaster />
       </>
     )
   }
@@ -109,68 +134,97 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen flex bg-background text-foreground">
-      <aside className="w-56 shrink-0 border-r bg-card flex flex-col">
-        <div className="h-14 px-4 flex items-center gap-2.5 border-b">
-          <BrandMark className="h-7 w-7 shrink-0" />
-          <div className="leading-tight">
-            <div className="text-sm font-semibold tracking-tight">FrameDAG</div>
-            <div className="text-[10px] text-muted-foreground">Visual DAG Studio</div>
+    <div className="flex min-h-screen bg-page text-foreground">
+      <aside className="sticky top-0 flex h-screen w-[248px] shrink-0 flex-col border-r border-line bg-page">
+        <div className="flex h-16 shrink-0 items-center gap-2.5 border-b border-line px-4">
+          <BrandMark className="h-8 w-8 shrink-0 rounded-[9px] shadow-btn" />
+          <div className="min-w-0 leading-tight">
+            <div className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink">
+              FrameDAG
+            </div>
+            <div className="truncate text-[10.5px] font-medium tracking-[0.01em] text-ink-3">
+              {t('Visual DAG Studio')}
+            </div>
           </div>
         </div>
 
-        <nav className="flex-1 p-2.5 space-y-1">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon
-            const active = tab === item.id
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  if (item.id === 'streams') setStreamsFilterDeviceId(undefined)
-                  if (item.id === 'reconstruction') setReconstructionEventId(undefined)
-                  setTab(item.id)
-                }}
-                className={`w-full flex items-center gap-2.5 rounded-md px-3 py-2 text-sm transition-colors ${
-                  active
-                    ? 'bg-accent text-accent-foreground font-medium'
-                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                {t(item.label)}
-              </button>
-            )
-          })}
+        <div className="mx-3 mt-3 mb-1 flex shrink-0 items-center gap-2 rounded-control bg-surface px-2.5 py-1.5 text-[11px] font-medium text-ink-2 shadow-hairline">
+          <span className="relative flex size-1.5">
+            <span className="absolute inline-flex size-full rounded-full bg-green opacity-60" />
+            <span className="relative inline-flex size-1.5 rounded-full bg-green" />
+          </span>
+          {t('Local workspace')}
+        </div>
+
+        <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-2">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label}>
+              <div className="mb-1 px-2.5 text-[10px] font-semibold tracking-[0.12em] text-ink-3 uppercase">
+                {t(group.label)}
+              </div>
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon
+                  const active = tab === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        if (item.id === 'streams') setStreamsFilterDeviceId(undefined)
+                        if (item.id === 'reconstruction') setReconstructionEventId(undefined)
+                        setTab(item.id)
+                      }}
+                      aria-current={active ? 'page' : undefined}
+                      className={`group flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-[13px] whitespace-nowrap transition-[background-color,color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.985] ${
+                        active
+                          ? 'bg-surface font-medium text-ink shadow-btn'
+                          : 'text-ink-2 hover:bg-hover hover:text-ink'
+                      }`}
+                    >
+                      <Icon
+                        className={`size-4 shrink-0 transition-colors ${
+                          active ? 'text-brand-ink' : 'text-ink-3 group-hover:text-ink-2'
+                        }`}
+                      />
+                      <span className="truncate">{t(item.label)}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
         </nav>
 
-        <div className="border-t p-3 space-y-2">
-          <LanguageSwitcher className="w-full justify-center" />
-          <div className="flex items-center justify-between px-1">
-            <div className="text-xs truncate">
-              <div className="font-medium truncate">{user.username}</div>
-              <div className="text-[10px] text-muted-foreground">{user.role}</div>
+        <div className="shrink-0 space-y-2.5 border-t border-line p-3">
+          <LanguageSwitcher className="w-full" />
+          <div className="flex items-center gap-2 rounded-control bg-surface px-2.5 py-2 shadow-hairline">
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-field text-[11px] font-semibold text-ink-2 uppercase">
+              {user.username.slice(0, 1)}
+            </span>
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="truncate text-[12px] font-medium text-ink">{user.username}</div>
+              <div className="truncate text-[10.5px] text-ink-3">{user.role}</div>
             </div>
             <Button
               variant="ghost"
-              size="icon"
-              className="h-7 w-7"
+              size="icon-sm"
+              className="size-7 shrink-0 text-ink-2"
               title={dark ? t('Switch to light mode') : t('Switch to dark mode')}
               onClick={() => setDark((d) => !d)}
             >
-              {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
             </Button>
           </div>
-          <Button variant="outline" size="sm" className="w-full" onClick={() => void logout()}>
-            <LogOut className="h-3.5 w-3.5 mr-1.5" />
+          <Button variant="outline" size="sm" className="w-full justify-center" onClick={() => void logout()}>
+            <LogOut className="size-3.5" />
             {t('Sign out')}
           </Button>
         </div>
       </aside>
 
-      <main className="flex-1 overflow-auto p-6">
-        <div className="mx-auto max-w-[1440px]">
+      <main className="min-w-0 flex-1 overflow-auto">
+        <div className="mx-auto w-full max-w-[1600px] p-5 sm:p-6 xl:p-7">
           {tab === 'overview' && (
             <DashboardPage onOpenMonitor={openMonitor} onNavigate={setTab} />
           )}
@@ -198,7 +252,7 @@ export function App() {
         </div>
       </main>
 
-      <Toaster richColors position="top-right" />
+      <Toaster />
     </div>
   )
 }

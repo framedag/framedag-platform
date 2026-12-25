@@ -314,9 +314,9 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
     switch (activationState.toUpperCase()) {
       case 'MANUAL_FORCE_ON':
       case 'FORCED_ON':
-        return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">{t('Forced On')}</Badge>
+        return <Badge variant="info">{t('Forced On')}</Badge>
       case 'STANDBY':
-        return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{t('Standby')}</Badge>
+        return <Badge variant="warning">{t('Standby')}</Badge>
       case 'MANUAL_SUPPRESSED':
       case 'SUPPRESSED':
         return <Badge variant="secondary">{t('Maintenance Muted')}</Badge>
@@ -324,7 +324,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         return <Badge variant="destructive">{t('Suspended (Stream Offline)')}</Badge>
       case 'ACTIVE':
       default:
-        return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{t('Active')}</Badge>
+        return <Badge variant="success">{t('Active')}</Badge>
     }
   })()
 
@@ -342,10 +342,12 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-xl font-semibold tracking-tight">{t('Live Monitor & Overlays')}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-ink">
+            {t('Live Monitor & Overlays')}
+          </h1>
           <Select value={selectedId} onValueChange={setSelectedId}>
-            <SelectTrigger className="w-[280px]">
+            <SelectTrigger className="h-8 w-[min(300px,60vw)] text-xs">
               <SelectValue placeholder={t('Select a deployment')} />
             </SelectTrigger>
             <SelectContent>
@@ -356,8 +358,8 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
               ))}
             </SelectContent>
           </Select>
-          <Badge variant={connected ? 'default' : 'outline'} className={connected ? 'bg-emerald-600 text-white' : ''}>
-            {connected ? <Wifi className="h-3 w-3 mr-1" /> : <WifiOff className="h-3 w-3 mr-1" />}
+          <Badge variant={connected ? 'success' : 'outline'}>
+            {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
             {connected ? t('WS Connected') : t('Disconnected')}
           </Badge>
           {selectedDep && (
@@ -367,8 +369,8 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-2 rounded-md border px-2.5 py-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn">
             <Switch id="roi-draw" checked={drawMode} onCheckedChange={setDrawMode} />
             <Label htmlFor="roi-draw" className="text-xs cursor-pointer">
               {t('Draw ROI Polygon')}
@@ -377,11 +379,11 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
           {roiPoints.length > 0 && (
             <>
               <Button variant="outline" size="sm" onClick={() => setRoiPoints([])}>
-                <Eraser className="h-3.5 w-3.5 mr-1" />
+                <Eraser className="h-3.5 w-3.5" />
                 {t('Clear')} ({roiPoints.length})
               </Button>
               <Button size="sm" onClick={() => void handleApplyRoi()}>
-                <Save className="h-3.5 w-3.5 mr-1" />
+                <Save className="h-3.5 w-3.5" />
                 {t('Hot Update ROI')}
               </Button>
             </>
@@ -390,12 +392,12 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
             <Button variant="outline" size="sm" onClick={() => void handleToggleRun()}>
               {selectedDep.status === 'running' ? (
                 <>
-                  <Square className="h-3.5 w-3.5 mr-1" />
+                  <Square className="h-3.5 w-3.5" />
                   {t('Stop')}
                 </>
               ) : (
                 <>
-                  <Play className="h-3.5 w-3.5 mr-1" />
+                  <Play className="h-3.5 w-3.5" />
                   {t('Start')}
                 </>
               )}
@@ -404,21 +406,31 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-4">
-        <Card className="lg:col-span-3 overflow-hidden">
-          <CardContent className="p-0 bg-zinc-950 flex items-center justify-center min-h-[380px]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-4">
+        <Card className="overflow-hidden lg:col-span-3">
+          <CardContent className="relative flex min-h-[520px] items-center justify-center bg-zinc-950 p-0">
             {frame ? (
               <canvas
                 ref={canvasRef}
                 onClick={handleCanvasClick}
-                className={`max-h-[540px] w-full object-contain ${drawMode ? 'cursor-crosshair' : ''}`}
+                className={`max-h-[620px] w-full object-contain ${drawMode ? 'cursor-crosshair' : ''}`}
               />
             ) : (
-              <p className="text-sm text-zinc-400">
-                {selectedDep?.status === 'running'
-                  ? t('Waiting for the first engine frame...')
-                  : t('Start or select a running deployment first')}
-              </p>
+              <div className="flex max-w-xs flex-col items-center gap-3 px-6 text-center">
+                <span className="flex size-11 items-center justify-center rounded-control bg-white/5 text-zinc-300 ring-1 ring-white/10">
+                  <WifiOff className="size-5" />
+                </span>
+                <div className="space-y-1">
+                  <p className="text-[13px] font-medium text-zinc-200">
+                    {selectedDep?.status === 'running'
+                      ? t('Waiting for the first engine frame...')
+                      : t('Start or select a running deployment first')}
+                  </p>
+                  <p className="text-[11.5px] leading-relaxed text-zinc-500">
+                    {t('Overlay frames stream over WebSocket once an inference deployment is running.')}
+                  </p>
+                </div>
+              </div>
             )}
           </CardContent>
         </Card>
@@ -560,33 +572,25 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                 Frame #{frame?.frameId ?? 0}
               </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-2 text-sm tabular-nums">
-              <div className="flex justify-between">
+            <CardContent className="divide-y divide-line/70 py-1 text-xs tabular-nums">
+              <div className="flex items-center justify-between py-2">
                 <span className="text-muted-foreground">{t('Processing FPS')}</span>
-                <span className="font-semibold">{frame ? frame.fps.toFixed(1) : '0.0'} FPS</span>
+                <span className="font-semibold text-ink">{frame ? frame.fps.toFixed(1) : '0.0'} FPS</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex items-center justify-between py-2">
                 <span className="text-muted-foreground">{t('Dropped Frames')}</span>
-                <span className="font-mono">{frame?.droppedFrames ?? 0}</span>
+                <span className="font-mono text-ink">{frame?.droppedFrames ?? 0}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex items-center justify-between py-2">
                 <span className="text-muted-foreground">{t('Detected Objects')}</span>
-                <span className="font-mono">{frame?.annotations?.detections?.length ?? 0}</span>
+                <span className="font-mono text-ink">{frame?.annotations?.detections?.length ?? 0}</span>
               </div>
-              <div className="flex justify-between items-center">
+              <div className="flex items-center justify-between py-2">
                 <span className="text-muted-foreground">{t('Quality Verdict')}</span>
                 {isOk !== null ? (
-                  <Badge
-                    className={
-                      isOk
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-red-600 text-white'
-                    }
-                  >
-                    {isOk ? 'OK' : 'NG'}
-                  </Badge>
+                  <Badge variant={isOk ? 'success' : 'destructive'}>{isOk ? 'OK' : 'NG'}</Badge>
                 ) : (
-                  <span className="text-xs text-muted-foreground">—</span>
+                  <span className="text-xs text-ink-3">—</span>
                 )}
               </div>
             </CardContent>
@@ -619,7 +623,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                 {frame?.annotations?.measurements?.slice(0, 5).map((m, idx) => (
                   <div key={`${m.name}-${idx}`} className="flex justify-between text-xs tabular-nums">
                     <span className="truncate text-muted-foreground">{m.name}</span>
-                    <span className={m.pass === false ? 'text-red-500 font-medium' : 'text-emerald-600'}>
+                    <span className={m.pass === false ? 'font-medium text-red' : 'font-medium text-green'}>
                       {m.value.toFixed(2)} {m.unit ?? 'mm'}
                     </span>
                   </div>

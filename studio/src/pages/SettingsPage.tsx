@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { CopyButton } from '@/components/CopyButton'
+import { EmptyState } from '@/components/EmptyState'
+import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -191,13 +193,11 @@ export function SettingsPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{t('Settings & Nodes')}</h1>
-        <p className="text-sm text-muted-foreground mt-0.5">
-          {t('Worker cluster status, prefixed API Keys (framedag_sk_...), audit logs and Prometheus metrics')}
-        </p>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title={t('Settings & Nodes')}
+        description={t('Worker cluster status, prefixed API Keys (framedag_sk_...), audit logs and Prometheus metrics')}
+      />
 
       <Tabs defaultValue="workers">
         <TabsList>
@@ -208,7 +208,7 @@ export function SettingsPage() {
           <TabsTrigger value="framedag">FrameDAG</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="workers" className="mt-4">
+        <TabsContent value="workers">
           <Card>
             <CardContent className="p-0">
               <Table>
@@ -225,8 +225,8 @@ export function SettingsPage() {
                 <TableBody>
                   {workers.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
-                        {t('No registered Workers')}
+                      <TableCell colSpan={6} className="py-4">
+                        <EmptyState compact title={t('No registered Workers')} />
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -250,7 +250,7 @@ export function SettingsPage() {
                           {w.totalFps.toFixed(1)} FPS / {w.activeDeployments} {t('deployments')}
                         </TableCell>
                         <TableCell>
-                          <Badge className={w.status === 'online' ? 'bg-emerald-600 text-white' : ''}>
+                          <Badge variant={w.status === 'online' ? 'success' : 'secondary'}>
                             {w.status === 'online' ? t('Online') : t('Offline')}
                           </Badge>
                         </TableCell>
@@ -263,7 +263,7 @@ export function SettingsPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="keys" className="mt-4">
+        <TabsContent value="keys">
           <Card>
             <CardHeader className="flex flex-row items-center justify-between pb-3 space-y-0">
               <div>
@@ -298,8 +298,8 @@ export function SettingsPage() {
                 <TableBody>
                   {keys.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
-                        {t('No API Keys')}
+                      <TableCell colSpan={5} className="py-4">
+                        <EmptyState compact icon={<KeyRound />} title={t('No API Keys')} />
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -317,7 +317,7 @@ export function SettingsPage() {
                           </div>
                         </TableCell>
                         <TableCell>
-                          <Badge variant={k.revoked ? 'destructive' : 'secondary'}>
+                          <Badge variant={k.revoked ? 'destructive' : 'success'}>
                             {k.revoked ? t('Revoked') : t('Active')}
                           </Badge>
                         </TableCell>
@@ -342,7 +342,7 @@ export function SettingsPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="audit" className="mt-4">
+        <TabsContent value="audit">
           <Card>
             <CardContent className="p-0">
               <Table>
@@ -381,7 +381,7 @@ export function SettingsPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="framedag" className="mt-4">
+        <TabsContent value="framedag">
           <Card>
             <CardHeader>
               <CardTitle className="text-base">{t('FrameDAG Integration')}</CardTitle>
@@ -453,10 +453,7 @@ export function SettingsPage() {
                       <div>
                         <div className="text-muted-foreground">{t('Connection Status')}</div>
                         <div className="mt-0.5 flex items-center gap-1.5">
-                          <Badge
-                            variant={fdSettings.status.reachable ? 'secondary' : 'outline'}
-                            className={fdSettings.status.reachable ? 'bg-emerald-600 text-white' : ''}
-                          >
+                          <Badge variant={fdSettings.status.reachable ? 'success' : 'outline'}>
                             {fdSettings.status.reachable
                               ? t('Reachable')
                               : t('Not Checked / Unreachable')}
@@ -505,7 +502,7 @@ export function SettingsPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="metrics" className="mt-4">
+        <TabsContent value="metrics">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm">/metrics</CardTitle>

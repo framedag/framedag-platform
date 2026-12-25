@@ -16,11 +16,14 @@ export function LanguageSwitcher({ className }: { className?: string }) {
   const { locale, setLocale, t } = useI18n()
   return (
     <div
-      className={cn('inline-flex items-center gap-0.5 rounded-md border bg-muted/40 p-0.5', className)}
+      className={cn(
+        'inline-flex items-center gap-0.5 rounded-full bg-field p-0.5 shadow-hairline',
+        className,
+      )}
       role="group"
       aria-label={t('Language')}
     >
-      <Languages className="mx-1 size-3.5 text-muted-foreground" aria-hidden="true" />
+      <Languages className="mx-1 size-3 text-ink-3" aria-hidden="true" />
       {LOCALES.map((item) => (
         <button
           key={item.id}
@@ -30,10 +33,10 @@ export function LanguageSwitcher({ className }: { className?: string }) {
           aria-pressed={locale === item.id}
           onClick={() => setLocale(item.id)}
           className={cn(
-            'rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+            'flex-1 rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-[background-color,color,box-shadow] duration-150 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-brand/30',
             locale === item.id
-              ? 'bg-background text-foreground shadow-xs'
-              : 'text-muted-foreground hover:text-foreground',
+              ? 'bg-surface text-ink shadow-btn'
+              : 'text-ink-3 hover:text-ink',
           )}
         >
           {item.label}

@@ -5,7 +5,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Ban, Database, GraduationCap, Play, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { Badge } from '@/components/ui/badge'
+import { EmptyState } from '@/components/EmptyState'
+import { PageHeader } from '@/components/PageHeader'
+import { Badge, type BadgeProps } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -38,10 +40,11 @@ import {
 import { useI18n } from '@/i18n/I18nContext'
 import type { DatasetInfo, TrainingJobInfo } from '@/lib/types'
 
-function jobBadgeVariant(status: string): 'default' | 'secondary' | 'destructive' | 'outline' {
-  if (status === 'succeeded') return 'default'
+function jobBadgeVariant(status: string): NonNullable<BadgeProps['variant']> {
+  if (status === 'succeeded') return 'success'
   if (status === 'failed') return 'destructive'
-  if (status === 'running') return 'secondary'
+  if (status === 'running') return 'info'
+  if (status === 'queued') return 'warning'
   return 'outline'
 }
 
@@ -79,15 +82,15 @@ export function TrainingPage() {
       const [ds, js] = await Promise.all([fetchDatasets(), fetchTrainingJobs()])
       setDatasets(ds)
       setJobs(js)
-      if (ds.length > 0 && !ds.some((d) => d.id === selectedDatasetId)) {
-        setSelectedDatasetId(ds[0].id)
-      }
+      setSelectedDatasetId((current) =>
+        current && ds.some((d) => d.id === current) ? current : (ds[0]?.id ?? ''),
+      )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('Failed to load training data'))
     } finally {
       setLoading(false)
     }
-  }, [selectedDatasetId, t])
+  }, [t])
 
   useEffect(() => {
     void load()
@@ -214,27 +217,24 @@ export function TrainingPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
-            <GraduationCap className="h-6 w-6" /> {t('Training Workflows')}
-          </h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t('Dataset → classification training → metrics/model registration → deploy inference workflow')}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> {t('Refresh')}
-          </Button>
-          <Button size="sm" onClick={openDatasetDialog}>
-            <Plus className="h-3.5 w-3.5 mr-1.5" /> {t('New Dataset')}
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title={t('Training Workflows')}
+        description={t('Dataset → classification training → metrics/model registration → deploy inference workflow')}
+        icon={<GraduationCap />}
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} /> {t('Refresh')}
+            </Button>
+            <Button size="sm" onClick={openDatasetDialog}>
+              <Plus className="size-3.5" /> {t('New Dataset')}
+            </Button>
+          </>
+        }
+      />
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
         <Card className="xl:col-span-5">
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
@@ -256,20 +256,20 @@ export function TrainingPage() {
                 {datasets.map((ds) => (
                   <TableRow
                     key={ds.id}
-                    className={selectedDatasetId === ds.id ? 'bg-muted/50 cursor-pointer' : 'cursor-pointer'}
+                    className={selectedDatasetId === ds.id ? 'cursor-pointer bg-hover/70' : 'cursor-pointer'}
                     onClick={() => setSelectedDatasetId(ds.id)}
                   >
                     <TableCell>
-                      <div className="text-xs font-medium">{ds.name}</div>
-                      <div className="font-mono text-[10px] text-muted-foreground">{ds.id}</div>
+                      <div className="text-xs font-medium text-ink">{ds.name}</div>
+                      <div className="font-mono text-[10px] text-ink-3">{ds.id}</div>
                     </TableCell>
-                    <TableCell className="text-xs">{(ds.labels ?? []).join(', ')}</TableCell>
+                    <TableCell className="text-xs text-ink-2">{(ds.labels ?? []).join(', ')}</TableCell>
                     <TableCell className="text-right text-xs tabular-nums">{ds.sampleCount ?? 0}</TableCell>
                     <TableCell>
                       <Button
                         variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 text-destructive"
+                        size="icon-sm"
+                        className="size-7 text-destructive"
                         onClick={(e) => {
                           e.stopPropagation()
                           void handleDatasetDelete(ds)
@@ -282,8 +282,17 @@ export function TrainingPage() {
                 ))}
                 {datasets.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-8">
-                      {t('No datasets yet. Create one first.')}
+                    <TableCell colSpan={4} className="py-4">
+                      <EmptyState
+                        compact
+                        icon={<Database />}
+                        title={t('No datasets yet. Create one first.')}
+                        action={
+                          <Button size="sm" variant="outline" onClick={openDatasetDialog}>
+                            <Plus className="size-3.5" /> {t('New Dataset')}
+                          </Button>
+                        }
+                      />
                     </TableCell>
                   </TableRow>
                 )}
@@ -306,7 +315,7 @@ export function TrainingPage() {
               <div className="col-span-2 space-y-1.5">
                 <Label className="text-xs">{t('Dataset')}</Label>
                 <select
-                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
                   value={selectedDatasetId}
                   onChange={(e) => setSelectedDatasetId(e.target.value)}
                 >
@@ -349,7 +358,7 @@ export function TrainingPage() {
               <div className="space-y-1.5">
                 <Label className="text-xs">{t('Training Device')}</Label>
                 <select
-                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
                   value={device}
                   onChange={(e) => setDevice(e.target.value)}
                 >
@@ -361,10 +370,10 @@ export function TrainingPage() {
             </div>
             <div className="flex justify-end">
               <Button size="sm" onClick={() => void handleCreateJob()} disabled={submitting || !selectedDatasetId}>
-                <Play className="h-3.5 w-3.5 mr-1.5" /> {t('Submit Training Job')}
+                <Play className="size-3.5" /> {t('Submit Training Job')}
               </Button>
             </div>
-            <div className="rounded-md border bg-muted/30 p-3 text-[11px] text-muted-foreground">
+            <div className="rounded-control bg-inset px-3 py-2.5 text-[11px] leading-relaxed text-ink-2 shadow-hairline">
               {t('Default training workflow: dataset.version → dataset.split → model.classifier / train.cross_entropy / train.adamw → train.fit → train.evaluate → model.register')}
             </div>
           </CardContent>
@@ -395,9 +404,9 @@ export function TrainingPage() {
                 return (
                   <TableRow key={job.id} className="cursor-pointer" onClick={() => setDetailJob(job)}>
                     <TableCell>
-                      <div className="text-xs font-medium">{job.name}</div>
-                      <div className="font-mono text-[10px] text-muted-foreground">{job.id}</div>
-                      {job.error && <div className="text-[10px] text-destructive mt-0.5">{job.error}</div>}
+                      <div className="text-xs font-medium text-ink">{job.name}</div>
+                      <div className="font-mono text-[10px] text-ink-3">{job.id}</div>
+                      {job.error && <div className="mt-0.5 text-[10px] text-red">{job.error}</div>}
                     </TableCell>
                     <TableCell>
                       <Badge variant={jobBadgeVariant(job.status)} className="text-[10px]">
@@ -440,8 +449,13 @@ export function TrainingPage() {
               })}
               {jobs.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} className="text-center text-xs text-muted-foreground py-8">
-                    {t('No training jobs')}
+                  <TableCell colSpan={6} className="py-4">
+                    <EmptyState
+                      compact
+                      icon={<Play />}
+                      title={t('No training jobs')}
+                      description={t('Submit a classification job to train and register a model.')}
+                    />
                   </TableCell>
                 </TableRow>
               )}
@@ -477,7 +491,7 @@ export function TrainingPage() {
                 type="file"
                 accept="image/*"
                 multiple
-                className="block w-full text-xs"
+                className="block w-full cursor-pointer text-xs text-ink-2 file:mr-3 file:cursor-pointer file:rounded-control file:border-0 file:bg-secondary file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-ink file:shadow-btn hover:file:bg-hover"
                 onChange={(e) => {
                   const fs = Array.from(e.target.files ?? [])
                   setFiles(fs.map((f) => ({ file: f, label: labels[0] ?? '' })))
@@ -490,7 +504,7 @@ export function TrainingPage() {
                   <div key={`${item.file.name}-${idx}`} className="flex items-center justify-between gap-2 text-xs">
                     <span className="truncate font-mono text-[11px]">{item.file.name}</span>
                     <select
-                      className="h-7 rounded border border-input bg-background px-1 text-[11px]"
+                      className="h-7 rounded-chip border border-line-strong/70 bg-surface px-1.5 text-[11px] text-ink outline-none focus:border-brand"
                       value={item.label}
                       onChange={(e) => {
                         const next = [...files]

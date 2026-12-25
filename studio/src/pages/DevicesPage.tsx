@@ -30,9 +30,12 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { EmptyState } from '@/components/EmptyState'
+import { PageHeader } from '@/components/PageHeader'
+import { StatCard } from '@/components/StatCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card'
+import { Card, CardContent } from '@/components/ui/card'
 import {
   Dialog,
   DialogContent,
@@ -157,17 +160,17 @@ const SCAN_PROTO_OPTIONS = [
 
 function statusBadge(status: string, translate: (key: string) => string, activated = true) {
   if (!activated) {
-    return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Unactivated')}</Badge>
+    return <Badge variant="warning">{translate('Unactivated')}</Badge>
   }
   switch (status) {
     case 'online':
-      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{translate('Online')}</Badge>
+      return <Badge variant="success">{translate('Online')}</Badge>
     case 'offline':
       return <Badge variant="secondary">{translate('Offline')}</Badge>
     case 'error':
       return <Badge variant="destructive">{translate('Error')}</Badge>
     case 'unactivated':
-      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Unactivated')}</Badge>
+      return <Badge variant="warning">{translate('Unactivated')}</Badge>
     default:
       return <Badge variant="outline">{status || translate('Unknown')}</Badge>
   }
@@ -181,12 +184,12 @@ function matchStatusBadge(
     case 'adopted':
       return <Badge variant="secondary">{translate('Managed')}</Badge>
     case 'ip_changed':
-      return <Badge className="bg-sky-600 hover:bg-sky-600 text-white">{translate('IP Changed')}</Badge>
+      return <Badge variant="info">{translate('IP Changed')}</Badge>
     case 'unactivated':
-      return <Badge className="bg-amber-500 hover:bg-amber-500 text-white">{translate('Unactivated')}</Badge>
+      return <Badge variant="warning">{translate('Unactivated')}</Badge>
     case 'new':
     default:
-      return <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white">{translate('New Device')}</Badge>
+      return <Badge variant="success">{translate('New Device')}</Badge>
   }
 }
 
@@ -666,56 +669,52 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
     ).length
     const mappedStreams = devices.reduce((sum, d) => sum + (d.streamCount || 0), 0)
     return [
-      { label: t('Total Devices'), value: total, icon: HardDrive, hint: t('Managed multi-protocol frontend devices') },
-      { label: t('Online Devices'), value: online, icon: Wifi, hint: t('Healthy heartbeat or reachable by probe') },
-      { label: t('Offline or Error'), value: fault, icon: WifiOff, hint: t('Includes unactivated and offline alert linkage') },
-      { label: t('Mapped Streams'), value: mappedStreams, icon: Link2, hint: 'Device → Channel → Stream' },
+      { label: t('Total Devices'), value: total, icon: HardDrive, tone: 'default' as const, hint: t('Managed multi-protocol frontend devices') },
+      { label: t('Online Devices'), value: online, icon: Wifi, tone: 'green' as const, hint: t('Healthy heartbeat or reachable by probe') },
+      { label: t('Offline or Error'), value: fault, icon: WifiOff, tone: 'orange' as const, hint: t('Includes unactivated and offline alert linkage') },
+      { label: t('Mapped Streams'), value: mappedStreams, icon: Link2, tone: 'brand' as const, hint: 'Device → Channel → Stream' },
     ]
   }, [devices, t])
 
   const currentMeta = PROTOCOL_META[form.protocol] ?? PROTOCOL_META.rtsp_manual
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t('Device Management')}</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {t('Automatic LAN discovery (Hikvision SADP / ONVIF / GB28181 / Dahua DHIP / mDNS / V4L2), channel mapping and PTZ maintenance')}
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
-            {t('Refresh')}
-          </Button>
-          <Button variant="secondary" size="sm" onClick={openScanDialog}>
-            <Radar className="h-3.5 w-3.5 mr-1.5" />
-            {t('Scan LAN Devices')}
-          </Button>
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="h-3.5 w-3.5 mr-1.5" />
-            {t('Add Device Manually')}
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title={t('Device Management')}
+        description={t('Automatic LAN discovery (Hikvision SADP / ONVIF / GB28181 / Dahua DHIP / mDNS / V4L2), channel mapping and PTZ maintenance')}
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} />
+              {t('Refresh')}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={openScanDialog}>
+              <Radar className="size-3.5" />
+              {t('Scan LAN Devices')}
+            </Button>
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="size-3.5" />
+              {t('Add Device Manually')}
+            </Button>
+          </>
+        }
+      />
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {kpis.map((k) => {
           const Icon = k.icon
           return (
-            <Card key={k.label}>
-              <CardHeader className="flex flex-row items-center justify-between pb-2 space-y-0">
-                <CardDescription className="text-xs font-medium">{k.label}</CardDescription>
-                <Icon className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-semibold tabular-nums">{k.value}</div>
-                <p className="text-xs text-muted-foreground mt-1">{k.hint}</p>
-              </CardContent>
-            </Card>
+            <StatCard
+              key={k.label}
+              label={k.label}
+              value={k.value}
+              hint={k.hint}
+              tone={k.tone}
+              icon={<Icon />}
+            />
           )
         })}
       </div>
@@ -768,8 +767,12 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
             <TableBody>
               {filtered.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={7} className="text-center text-muted-foreground py-10">
-                    {t('No matching devices. Click Scan LAN Devices or Add Device Manually to manage frontend cameras / NVRs.')}
+                  <TableCell colSpan={7} className="py-4">
+                    <EmptyState
+                      compact
+                      icon={<HardDrive />}
+                      title={t('No matching devices. Click Scan LAN Devices or Add Device Manually to manage frontend cameras / NVRs.')}
+                    />
                   </TableCell>
                 </TableRow>
               ) : (
@@ -1074,10 +1077,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     {t('Built-in GB/T 28181 SIP Signaling Service')}
                   </div>
                   <div className="flex items-center gap-2">
-                    <Badge
-                      variant={gbInfo?.enabled ? 'default' : 'secondary'}
-                      className={gbInfo?.enabled ? 'bg-emerald-600 text-white' : ''}
-                    >
+                    <Badge variant={gbInfo?.enabled ? 'success' : 'secondary'}>
                       {gbInfo?.enabled ? t('Running') : t('Disabled')}
                     </Badge>
                     <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadGbInfo()} disabled={loadingGb}>
@@ -1699,10 +1699,10 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                     </div>
                     {maintOutput && (
                       <div
-                        className={`rounded-md border px-3 py-2 text-xs font-mono ${
+                        className={`rounded-control px-3 py-2 text-xs font-mono ${
                           maintOutput.ok
-                            ? 'border-emerald-600/30 bg-emerald-600/10 text-emerald-700 dark:text-emerald-400'
-                            : 'border-destructive/40 bg-destructive/10 text-destructive'
+                            ? 'bg-green-tint text-green'
+                            : 'bg-red-tint text-red'
                         }`}
                       >
                         [{maintOutput.action}] {maintOutput.message}

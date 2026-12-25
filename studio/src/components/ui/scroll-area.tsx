@@ -21,8 +21,17 @@ function ScrollArea({
       <ScrollAreaPrimitive.Viewport className="size-full rounded-[inherit]">
         {children}
       </ScrollAreaPrimitive.Viewport>
-      <ScrollAreaPrimitive.Scrollbar className="flex touch-none select-none p-px transition-colors">
-        <ScrollAreaPrimitive.Thumb className="relative flex-1 rounded-full bg-border" />
+      <ScrollAreaPrimitive.Scrollbar
+        orientation="vertical"
+        className="flex touch-none select-none p-px transition-colors"
+      >
+        <ScrollAreaPrimitive.Thumb className="relative flex-1 rounded-full bg-ink-3/40" />
+      </ScrollAreaPrimitive.Scrollbar>
+      <ScrollAreaPrimitive.Scrollbar
+        orientation="horizontal"
+        className="flex touch-none select-none flex-col p-px transition-colors"
+      >
+        <ScrollAreaPrimitive.Thumb className="relative flex-1 rounded-full bg-ink-3/40" />
       </ScrollAreaPrimitive.Scrollbar>
       <ScrollAreaPrimitive.Corner />
     </ScrollAreaPrimitive.Root>

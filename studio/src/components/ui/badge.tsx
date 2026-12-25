@@ -8,19 +8,17 @@ import { cva, type VariantProps } from 'class-variance-authority'
 import { cn } from '@/lib/utils'
 
 const badgeVariants = cva(
-  'inline-flex items-center justify-center rounded-md border px-2 py-0.5 text-xs font-medium w-fit whitespace-nowrap shrink-0 [&>svg]:size-3 gap-1 [&>svg]:pointer-events-none transition-colors',
+  'inline-flex items-center justify-center gap-1 rounded-chip border px-2 py-0.5 text-[11px] leading-4 font-medium w-fit whitespace-nowrap shrink-0 [&>svg]:size-3 [&>svg]:pointer-events-none transition-colors',
   {
     variants: {
       variant: {
-        default: 'border-transparent bg-primary text-primary-foreground',
-        secondary: 'border-transparent bg-secondary text-secondary-foreground',
-        destructive: 'border-transparent bg-destructive/15 text-destructive dark:bg-destructive/25',
-        outline: 'text-foreground border-border',
-        success:
-          'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 dark:border-emerald-500/30',
-        warning:
-          'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400 dark:border-amber-500/30',
-        info: 'border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-400 dark:border-sky-500/30',
+        default: 'border-transparent bg-primary text-primary-foreground shadow-btn',
+        secondary: 'border-transparent bg-secondary text-ink-2',
+        destructive: 'border-transparent bg-red-tint text-red',
+        outline: 'border-line-strong/70 bg-transparent text-ink-2',
+        success: 'border-transparent bg-green-tint text-green',
+        warning: 'border-transparent bg-orange-tint text-orange',
+        info: 'border-transparent bg-brand-tint text-brand-ink',
       },
     },
     defaultVariants: {

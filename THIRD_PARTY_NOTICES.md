@@ -69,6 +69,15 @@ non-commercial VGGT-1B checkpoint (CC-BY-NC-4.0); see that repository's
 `NOTICE.md` and `THIRD_PARTY_NOTICES.md`. Nothing in this repository grants
 rights beyond those upstream model/dataset licenses.
 
+## Studio design-system inspiration
+
+FrameDAG Studio's light/dark surface tokens, hairline shadows, segmented
+controls, empty states and pixel-grid loading state are adapted from the visual
+language of [Beautiful UI](https://www.beautifului.dev/) (MIT License,
+Copyright (c) 2026 Shane Levine). No upstream component source is vendored; the
+theme is implemented locally in `studio/src/index.css` and
+`studio/src/components/`.
+
 ## FFmpeg license boundary
 
 `services/engine_worker` & `libs/framedag_core` dynamically link against system
