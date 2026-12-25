@@ -6,7 +6,7 @@ pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 find_program(GRPC_CPP_PLUGIN grpc_cpp_plugin REQUIRED)
 find_program(PROTOC protoc REQUIRED)
 
-set(PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(PROTO_DIR "${FRAMEDAG_CONTRACTS_ROOT}/proto")
 set(PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 
 set(PROTO_FILES

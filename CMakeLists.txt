@@ -71,6 +71,10 @@ find_library(FRAMEDAG_ORT_LIBRARY NAMES onnxruntime HINTS "${FRAMEDAG_ORT_DIR}/l
 pkg_check_modules(GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
 pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
 
+set(FRAMEDAG_CONTRACTS_ROOT "${CMAKE_SOURCE_DIR}/../framedag-contracts" CACHE PATH "Path to framedag-contracts repository")
+if(NOT EXISTS "${FRAMEDAG_CONTRACTS_ROOT}/proto/framedag_common.proto")
+  message(FATAL_ERROR "framedag-contracts not found at ${FRAMEDAG_CONTRACTS_ROOT}; set -DFRAMEDAG_CONTRACTS_ROOT=...")
+endif()
 add_subdirectory(proto)
 add_subdirectory(libs/framedag_infer)
 add_subdirectory(libs/framedag_ort)

@@ -134,7 +134,7 @@
 
 ### 3.3 `PlatformAgent` gRPC 服务设计
 
-新增 `source/protos/platform_agent.proto`（framedag repo，`framedag.platform_agent` 包）：
+在独立 `framedag-contracts` 仓库中维护 `proto/platform_agent.proto`（`framedag.platform_agent` 包）：
 
 ```proto
 syntax = "proto3";
@@ -470,7 +470,7 @@ PlatformAgentService::StartMediaSession(req)
 ### 13.1 已实现
 
 - **framedag 侧**
-  - `source/protos/platform_agent.proto`：`PlatformAgent` gRPC 服务（`StartMediaSession` / `StopMediaSession` / `GetMediaSession` / `ListMediaSessions`）。
+  - `framedag-contracts/proto/platform_agent.proto`：`PlatformAgent` gRPC 服务（`StartMediaSession` / `StopMediaSession` / `GetMediaSession` / `ListMediaSessions`）。
   - `media_hub.proto` 扩展：`MediaSubscription.PlatformSubInfo`、`ServerMediaSubscriptionRequest.SubscribeInfo.platform_stream_id/agent_id/generation/options_json`。
   - `MediaHubService`：`AddServerSideMediaSubscription("platform")` 解析音视频 InternalSource、通过 Cluster Manager/直连地址定位 PlatformAgent 并下发媒体会话；`DeleteMediaSubscription` 回收；`MediaAgentBridge` 新增 `resolvePlatformAgent/startPlatformMediaSession/stopPlatformMediaSession`；支持 `--platform <addr>`/`[media].platform_address` 直连测试。
   - `ManagementApiServer`：新增 `/v1/sessions/:session/platform-sources`（POST/GET/GET :id/DELETE），透传 `platformMediaStreamId/targetAgentId/generation/options`。

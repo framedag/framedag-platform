@@ -5,7 +5,7 @@
 set(FRAMEDAG_AGENT_ROOT "" CACHE PATH "Path to framedag source root")
 set(FRAMEDAG_AGENT_BUILD "" CACHE PATH "Path to framedag build dir")
 
-if(NOT EXISTS "${FRAMEDAG_AGENT_ROOT}/source/protos/platform_agent.proto" OR
+if(NOT EXISTS "${FRAMEDAG_CONTRACTS_ROOT}/proto/platform_agent.proto" OR
    NOT EXISTS "${FRAMEDAG_AGENT_BUILD}/source/protos/platform_agent.grpc.pb.h")
   message(STATUS "framedag platform agent skipped (set FRAMEDAG_AGENT_ROOT and FRAMEDAG_AGENT_BUILD)")
   return()

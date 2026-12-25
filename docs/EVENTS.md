@@ -6,7 +6,7 @@ FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT
 
 ## 1. 事件结构
 
-协议定义见 `proto/framedag_common.proto` 的 `FrameDAGEvent`（字段 1–14 保持对原始告警事件
+协议定义见 `framedag-contracts/proto/framedag_common.proto` 的 `FrameDAGEvent`（字段 1–14 保持对原始告警事件
 的向后兼容，字段 15+ 为统一事件扩展），JSON 结构见 `libs/framedag_core/Event.h`。
 
 ```json

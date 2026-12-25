@@ -136,10 +136,10 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
 | 组件 | 位置（建议） | 职责 |
 | --- | --- | --- |
 | `framedag_source_gateway` | 新二进制 `source/source_gateway/cpp/` | 面向可信上游的媒体出口：源发现、解析、会话租约、音视频子系统订阅、媒体流、源事件流；不承担算法，不做默认转码 |
-| `source_gateway.proto` | `source/protos/` | 控制面 API + 媒体流 API 契约 |
+| `source_gateway.proto` | 独立 `framedag-contracts` 仓库 `proto/` | 控制面 API + 媒体流 API 契约 |
 | MediaHub 扩展 | `source/agent/media_hub/` | `AddServerSideMediaSubscription` 支持新 `serverSubType="platform"`（或 `"egress"`）；沿用 MediaStreaming/Recording 相同的内部订阅机制；`DeleteMediaSubscription` 时释放并通知 gateway |
 | InternalClient 复用 | `source/core` / internal | gateway 作为内部客户端连接 MediaHub 的内部分发端口，接收压缩视频帧与音频帧（含时间戳/格式/附加信息）；不经过 Portal WHEP/端点路径 |
-| 认证/审计 | `frame edge_api`/auth 库 | 为 gateway 增加 scoped API Key 校验或内部 mTLS；记录源订阅审计 |
+| 认证/审计 | `framedag_edge_api` / auth 库 | 为 gateway 增加 scoped API Key 校验或内部 mTLS；记录源订阅审计 |
 
 > 说明：framedag 现有 `MediaStreamingAgentService` / Recording Agent 已展示如何通过 `AddServerSideMediaSubscription` 获得 `InternalSource{ip,port}` 再用 `InternalClient` 接收 `Frame`，gateway 应复用该模式，避免直接解析 MediaHub 私有状态。`Frame` 包含 `format`、`timeStamp`、`additionalInfo.audio` 与压缩/解码格式（H264/H265/VP8/VP9/AV1/Opus/PCMU/PCMA/PCM_48000_2 等），可作为透传基础。
 
@@ -151,7 +151,7 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
 | `ControlPlaneConfig` | framedag 实例注册表（可配置文件或新增 SQLite 表）：`id`、`displayName`、`gatewayEndpoint`、`managementEndpoint`、`portalEndpoint`、`region/zone`、`tls`、`authMode`、`capabilities`；密钥只存环境/密钥文件/CredentialVault |
 | `ControlPlaneServer` | 新增 `/v1/framedag/instances`、`/v1/framedag/sources` 发现代理；扩展 `/v1/streams` 校验与 `source` 字段；严格模式拒绝本地协议；probe 传递源描述；删除/停止时释放上游会话（由 Worker 执行） |
 | `MetadataStore` | `streams` 表新增 `source_json`（或 `framedag_source_json`）与 `source_status_json`；迁移兼容旧行；`auth` 仍走 `CredentialVault` 加密；脱敏输出不泄露 token |
-| `proto/framedag_worker.proto` | `MediaStreamConfigRequest` 追加 `string source_json = 11;`（向后兼容，旧 Worker 忽略/旧控制面不发送）；`WorkerInfo` 追加 `repeated string source_providers = 12;`（如 `framedag`）用于按能力路由；`MediaStreamStatusUpdate`/`ProbeMediaStreamReply` 追加可选音视频轨道信息 |
+| `framedag-contracts/proto/framedag_worker.proto` | `MediaStreamConfigRequest` 追加 `string source_json = 11;`（向后兼容，旧 Worker 忽略/旧控制面不发送）；`WorkerInfo` 追加 `repeated string source_providers = 12;`（如 `framedag`）用于按能力路由；`MediaStreamStatusUpdate`/`ProbeMediaStreamReply` 追加可选音视频轨道信息 |
 | `services/engine_worker/FramedagConnectorConfig` | Worker 启动参数/环境变量：实例、网关地址、mTLS/凭据文件、租约 TTL、抖动缓冲、最大并发上游会话等 |
 | `services/engine_worker/stream/FramedagMediaStreamIn.{h,cpp}` | 新 `IMediaStreamIn` 实现：解析源、租约、媒体流、音视频解码、时间对齐、状态与重试；内部可切换 `GatewayTransport` / `WhepTransport` |
 | `services/engine_worker/stream/WhepMediaStreamIn` | 抽取通用 WebRTC/DTLS-SRTP/SDP 传输能力；补齐音频轨道 SDP、Opus/AAC/PCMU/PCMA depacketizer、流选择 URL 与资源 DELETE；保留通用 `whep` 协议行为 |
