@@ -1,6 +1,6 @@
 # FrameDAG 统一事件模型 (Event v1)
 
-FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT、Python 沙箱、SAM、VGGT）
+FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT、Python 沙箱及外部扩展示例）
 与检测/测量/规则算法的输出统一建模为 **Event v1** 事件。事件既可在 Worker 节点内作为
 `annotations["events"]` 流转，也会上报控制面完成持久化、实时推送、Webhook 通知与统计分析。
 
@@ -68,8 +68,8 @@ FrameDAG 将各类推理平台/框架输出（ONNX Runtime、OpenVINO、TensorRT
 | --- | --- | --- |
 | `inference.detection` | inference | `ort.yolo_detect` / `ov.yolo_detect` / `trt.yolo_detect` / Python 检测算子 |
 | `inference.classification` | inference | `*.classifier` 等分类输出 |
-| `inference.segmentation` | inference | `sam_segment_py` 或输出 `annotations.segmentations` 的算子 |
-| `inference.reconstruction` | inference | `vggt_reconstruct_py` 或输出 `annotations.reconstruction` 的算子 |
+| `inference.segmentation` | inference | 输出 `annotations.segmentations` 的算子（如外部示例 `sam_segment_py`） |
+| `inference.reconstruction` | inference | 输出 `annotations.reconstruction` 的算子（如外部示例 `vggt_reconstruct_py`） |
 | `inference.ocr` | inference | 输出 `annotations.ocr` 的算子 |
 | `algorithm.detection` | algorithm | `cv.threshold_contour`、`edge_defect_py`、`color_anomaly_py` 等传统/算法检测 |
 | `algorithm.measurement` | algorithm | `cv.threshold_contour` / `cv.geometry_measure` 等测量输出 |
@@ -276,6 +276,7 @@ CTest 中包含真实链路验证：
 - `control_plane_integration`：`EventEnvelopeQueryAnalyticsWebhookAndWs` 验证 gRPC 上报、
   SQLite 持久化、过滤分页查询、统计聚合、NDJSON 导出、快照/Artifact 下载、
   WebSocket 实时流、Webhook 签名投递与订阅 CRUD。
-- `foundation_models`：验证 SAM 输出 `inference.segmentation`（含 mask artifact）、
-  VGGT 输出 `inference.reconstruction`（含 PLY / GLB / camera_poses artifacts）事件；
-  Studio「三维重建」页面可直接在浏览器查看这些结果，见 [`3D_VIEWER.md`](3D_VIEWER.md)。
+- 外部扩展示例（非核心默认 CTest，见 `examples/foundation_models/`）：SAM 输出
+  `inference.segmentation`、VGGT / 4DGS 输出 `inference.reconstruction`（含 PLY / GLB /
+  camera_poses / preview_video 等 artifacts）；Studio「三维重建」页面可直接查看这些结果，
+  见 [`3D_VIEWER.md`](3D_VIEWER.md)。

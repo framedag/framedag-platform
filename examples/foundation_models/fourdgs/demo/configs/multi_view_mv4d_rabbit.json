@@ -1,0 +1,35 @@
+{
+  "operator": "fourdgs_reconstruct_py",
+  "timeout_ms": 300000,
+  "params": {
+    "mode": "multi_view",
+    "video_paths": [
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az000.mp4",
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az090.mp4",
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az180.mp4",
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az270.mp4"
+    ],
+    "view_names": [
+      "az000",
+      "az090",
+      "az180",
+      "az270"
+    ],
+    "cameras_path": "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_meta.json",
+    "focal_px": 1120.0,
+    "focal_ref_width": 1024,
+    "temporal_frames": 11,
+    "train_size": 128,
+    "iterations": 300,
+    "num_gaussians": 4000,
+    "init_mode": "auto",
+    "background": "white",
+    "preview_size": 256,
+    "preview_fps": 16,
+    "preview_seconds": 4.0,
+    "preview_time_cycles": 2.0,
+    "export_keyframes": 16,
+    "output_prefix": "fourdgs_demo_multi_view",
+    "output_dir": "/tmp/framedag_4dgs_demo_output"
+  }
+}

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Run the FrameDAG 4DGS demo configs end-to-end and copy outputs to docs.
+"""Run the external 4DGS example configs end-to-end and copy demo outputs.
 
 Usage (from the repository root):
-    /opt/framedag-python/bin/python scripts/run_fourdgs_demo.py
+    /opt/framedag-python/bin/python examples/foundation_models/fourdgs/scripts/run_fourdgs_demo.py
 
-The script invokes the same Python sandbox operator function used by
-``python.sandbox_op`` (``fourdgs_reconstruct_py``) for both configs:
-``single_view_dnerf_bouncingballs.json`` and ``multi_view_mv4d_rabbit.json``.
+The demo configs target the generic ``python.custom_op`` node and live under
+``examples/foundation_models/fourdgs/demo/configs``.  This script loads the
+operator source from ``examples/foundation_models/operators`` directly (no
+model/algorithm code is bundled in the platform sandbox host) and runs both
+the single-view and multi-view demos.
 """
 
 from __future__ import annotations
@@ -20,30 +22,34 @@ import time
 
 import numpy as np
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..")
+)
 SANDBOX = os.path.join(ROOT, "python_sandbox")
-if SANDBOX not in sys.path:
-    sys.path.insert(0, SANDBOX)
+OPERATOR_DIR = os.path.join(ROOT, "examples", "foundation_models", "operators")
+for path in (SANDBOX, OPERATOR_DIR):
+    if path not in sys.path:
+        sys.path.insert(0, path)
 
 from framedag_sandbox.sdk import FrameView  # noqa: E402
-from operators.fourdgs_reconstruct_py import fourdgs_reconstruct_py  # noqa: E402
+from fourdgs_reconstruct_py import fourdgs_reconstruct_py  # noqa: E402
 
 
-def _resolve_config(cfg: dict) -> dict:
-    resolved = dict(cfg)
+def _resolve_params(raw: dict) -> dict:
+    params = dict(raw.get("params") or {})
     for key in ("video_path", "cameras_path", "output_dir", "init_ply"):
-        if isinstance(resolved.get(key), str) and not os.path.isabs(resolved[key]):
-            resolved[key] = os.path.abspath(os.path.join(os.getcwd(), resolved[key]))
-    if isinstance(resolved.get("video_paths"), list):
-        resolved["video_paths"] = [
+        if isinstance(params.get(key), str) and not os.path.isabs(params[key]):
+            params[key] = os.path.abspath(os.path.join(os.getcwd(), params[key]))
+    if isinstance(params.get("video_paths"), list):
+        params["video_paths"] = [
             p if os.path.isabs(p) else os.path.abspath(os.path.join(os.getcwd(), p))
-            for p in resolved["video_paths"]
+            for p in params["video_paths"]
         ]
-    return resolved
+    return params
 
 
 def run_config(config_path: str, copy_to: str) -> None:
-    cfg = _resolve_config(json.load(open(config_path, "r", encoding="utf-8")))
+    cfg = _resolve_params(json.load(open(config_path, "r", encoding="utf-8")))
     out_dir = cfg["output_dir"]
     os.makedirs(out_dir, exist_ok=True)
     fv = FrameView(frame_id=0, array=np.zeros((8, 8, 3), dtype=np.uint8), annotations={})
@@ -70,12 +76,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--configs",
-        default=os.path.join(ROOT, "docs/demo/fourdgs/configs"),
+        default=os.path.join(ROOT, "examples", "foundation_models", "fourdgs", "demo", "configs"),
         help="Directory with demo config JSON files",
     )
     ap.add_argument(
         "--copy-to",
-        default=os.path.join(ROOT, "docs/demo/fourdgs/outputs"),
+        default=os.path.join(ROOT, "examples", "foundation_models", "fourdgs", "demo", "outputs"),
     )
     args = ap.parse_args()
     configs = [

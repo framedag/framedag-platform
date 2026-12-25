@@ -1,7 +1,13 @@
-# 4D 高斯泼溅（4D Gaussian Splatting）接入与演示
+# 4D 高斯泼溅（4D Gaussian Splatting）扩展示例与演示
+
+> **External example, not platform core.** `fourdgs_reconstruct_py` 是放在
+> `examples/foundation_models/` 的外部验证算子，用于验证平台的自定义 Python
+> 算子、多输入、Event v1、Artifact 与 Studio 预览能力；不在平台核心沙箱、
+> C++ 节点 schema 或默认依赖中。通过 `python.custom_op` + `operator_dir` /
+> 控制面自定义算子注册表 + `params` 接入。
 
 本文档回答「FrameDAG 能否增加 4D 高斯泼溅算法，并用配套视频完成单视图 / 多视图演示」：
-先给出可行性分析，再说明已落地的算子、产物格式、演示数据、验证结果与限制。
+先给出可行性分析，再说明外部示例算子、产物格式、演示数据、验证结果与限制。
 
 ## 1. 可行性分析
 
@@ -12,7 +18,7 @@
 
 | 维度 | 现有能力 | 4DGS 复用方式 |
 | --- | --- | --- |
-| 执行隔离 | `python.sandbox_op` 独立子进程 + UDS + POSIX `/dev/shm` 零拷贝 | 直接把 4DGS 放在沙箱算子内，按节点超时熔断 |
+| 执行隔离 | `python.custom_op` / `python.sandbox_op` 独立子进程 + UDS + POSIX `/dev/shm` 零拷贝 | 4DGS 作为外部算子经 `operator_dir` / registry 加载，按节点超时熔断 |
 | 多视图输入 | 部署 `inputs: [{name, streamId}]` + 多流 barrier + `FrameView.inputs` | 多视图视频/多流同步帧组成 `[T, V, H, W, 3]` 张量 |
 | 单视图输入 | 单流 / 本地视频文件 | 单目视频 + 相机位姿（数据集 JSON、`framedag.cameras.v1` 或 VGGT 估计） |
 | 可微高斯栅格化 | 平台无内置 CUDA 栅格器 | 使用 `gsplat` 的 CUDA 差分高斯栅格化（`rasterization`） |
@@ -58,36 +64,39 @@
 - 单视图：D-NeRF `bouncingballs` 单目序列（官方 4DGS 训练数据集之一，自带逐帧 `transform_matrix` / `time`），
   抽取 16 帧生成 `single_view_bouncingballs.mp4` + `single_view_bouncingballs_cameras.json`；
 - 多视图：MV4DBench `rabbit_rigged` 4 路同步视频（`az000/az090/az180/az270`，自带 `meta.json`
-  的 8 个相机矩阵，取 0/90/180/270 索引），原样拷贝到 `docs/demo/fourdgs/inputs/`。
+  的 8 个相机矩阵，取 0/90/180/270 索引），原样拷贝到 `examples/foundation_models/fourdgs/demo/inputs/`。
 
 算子本身也支持 `video_path` / `video_paths` 指向任意本地/下载视频（含官方仓库 assets 视频），
 只要同时提供相机参数或用 `pose_mode = "vggt"`。
 
-## 2. 算子配置（`python.sandbox_op`，`operator = fourdgs_reconstruct_py`）
+## 2. 算子配置（`python.custom_op`，`params` 透传）
 
 ### 2.1 离线视频模式（单视图）
 
 ```json
 {
   "operator": "fourdgs_reconstruct_py",
-  "mode": "single_view",
+  "operator_dir": "examples/foundation_models/operators",
   "timeout_ms": 300000,
-  "video_path": "docs/demo/fourdgs/inputs/single_view_bouncingballs.mp4",
-  "cameras_path": "docs/demo/fourdgs/inputs/single_view_bouncingballs_cameras.json",
-  "temporal_frames": 16,
-  "train_size": 128,
-  "iterations": 300,
-  "num_gaussians": 4000,
-  "init_mode": "auto",
-  "scene_bounds": [[-1.3, -1.3, -0.05], [1.3, 1.3, 1.25]],
-  "floor_fraction": 0.55,
-  "background": "black",
-  "preview_size": 256,
-  "preview_fps": 16,
-  "preview_seconds": 3.0,
-  "export_keyframes": 16,
-  "output_prefix": "fourdgs_demo_single_view",
-  "output_dir": "/tmp/framedag_4dgs_demo_output"
+  "params": {
+    "mode": "single_view",
+    "video_path": "examples/foundation_models/fourdgs/demo/inputs/single_view_bouncingballs.mp4",
+    "cameras_path": "examples/foundation_models/fourdgs/demo/inputs/single_view_bouncingballs_cameras.json",
+    "temporal_frames": 16,
+    "train_size": 128,
+    "iterations": 300,
+    "num_gaussians": 4000,
+    "init_mode": "auto",
+    "scene_bounds": [[-1.3, -1.3, -0.05], [1.3, 1.3, 1.25]],
+    "floor_fraction": 0.55,
+    "background": "black",
+    "preview_size": 256,
+    "preview_fps": 16,
+    "preview_seconds": 3.0,
+    "export_keyframes": 16,
+    "output_prefix": "fourdgs_demo_single_view",
+    "output_dir": "/tmp/framedag_4dgs_demo_output"
+  }
 }
 ```
 
@@ -96,31 +105,34 @@
 ```json
 {
   "operator": "fourdgs_reconstruct_py",
-  "mode": "multi_view",
+  "operator_dir": "examples/foundation_models/operators",
   "timeout_ms": 300000,
-  "video_paths": [
-    "docs/demo/fourdgs/inputs/multi_view_rabbit_az000.mp4",
-    "docs/demo/fourdgs/inputs/multi_view_rabbit_az090.mp4",
-    "docs/demo/fourdgs/inputs/multi_view_rabbit_az180.mp4",
-    "docs/demo/fourdgs/inputs/multi_view_rabbit_az270.mp4"
-  ],
-  "view_names": ["az000", "az090", "az180", "az270"],
-  "cameras_path": "docs/demo/fourdgs/inputs/multi_view_rabbit_meta.json",
-  "focal_px": 1120.0,
-  "focal_ref_width": 1024,
-  "temporal_frames": 11,
-  "train_size": 128,
-  "iterations": 300,
-  "num_gaussians": 4000,
-  "init_mode": "auto",
-  "background": "white",
-  "preview_size": 256,
-  "preview_fps": 16,
-  "preview_seconds": 4.0,
-  "preview_time_cycles": 2.0,
-  "export_keyframes": 16,
-  "output_prefix": "fourdgs_demo_multi_view",
-  "output_dir": "/tmp/framedag_4dgs_demo_output"
+  "params": {
+    "mode": "multi_view",
+    "video_paths": [
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az000.mp4",
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az090.mp4",
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az180.mp4",
+      "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az270.mp4"
+    ],
+    "view_names": ["az000", "az090", "az180", "az270"],
+    "cameras_path": "examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_meta.json",
+    "focal_px": 1120.0,
+    "focal_ref_width": 1024,
+    "temporal_frames": 11,
+    "train_size": 128,
+    "iterations": 300,
+    "num_gaussians": 4000,
+    "init_mode": "auto",
+    "background": "white",
+    "preview_size": 256,
+    "preview_fps": 16,
+    "preview_seconds": 4.0,
+    "preview_time_cycles": 2.0,
+    "export_keyframes": 16,
+    "output_prefix": "fourdgs_demo_multi_view",
+    "output_dir": "/tmp/framedag_4dgs_demo_output"
+  }
 }
 ```
 
@@ -137,7 +149,10 @@
 
 ### 2.4 关键参数
 
-| 参数 | 说明 | 默认 |
+当算子已通过控制面自定义算子注册表保存后，`operator_dir` 可省略，控制面会自动把源码打包到 Worker；
+`max_inputs` 为通用端口（多视图在线部署时设为视图数；4DGS 内部时间步使用 `params.temporal_frames`）。
+
+| 参数（`params` 内） | 说明 | 默认 |
 | --- | --- | --- |
 | `mode` | `auto / single_view / multi_view` | `auto` |
 | `temporal_frames` | 离线采样帧数 / 在线窗口时间步数 | `12`（在线 `8`） |
@@ -161,35 +176,35 @@
 演示脚本：
 
 ```bash
-# 准备 docs/demo/fourdgs/inputs 与 configs（依赖本机已下载的 D-NeRF / MV4DBench）
-/opt/framedag-python/bin/python scripts/prepare_fourdgs_demo.py
+# 准备 examples/foundation_models/fourdgs/demo/inputs 与 configs（依赖本机已下载的 D-NeRF / MV4DBench）
+/opt/framedag-python/bin/python examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py
 
-# 运行两种模式的 4DGS 并复制产物到 docs/demo/fourdgs/outputs
-/opt/framedag-python/bin/python scripts/run_fourdgs_demo.py
+# 运行两种模式的 4DGS 并复制产物到 examples/foundation_models/fourdgs/demo/outputs
+/opt/framedag-python/bin/python examples/foundation_models/fourdgs/scripts/run_fourdgs_demo.py
 ```
 
 ### 3.1 单视图演示：D-NeRF `bouncingballs`
 
-- 输入：`docs/demo/fourdgs/inputs/single_view_bouncingballs.mp4`（16 帧 256×256）+ 相机 JSON
+- 输入：`examples/foundation_models/fourdgs/demo/inputs/single_view_bouncingballs.mp4`（16 帧 256×256）+ 相机 JSON
 - 结果：重建单目动态场景（小球弹跳 + 白色圆台），预览为 3 秒 16fps MP4
 - 指标：`loss ≈ 0.0068`，`4000` 高斯，`300` 迭代，`elapsed_ms ≈ 5.7s`（RTX 4080）
-- 产物：`docs/demo/fourdgs/outputs/fourdgs_demo_single_view_*`
-- 预览：[fourdgs_demo_single_view_preview.mp4](demo/fourdgs/outputs/fourdgs_demo_single_view_preview.mp4)
+- 产物：`examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_single_view_*`
+- 预览：[fourdgs_demo_single_view_preview.mp4](../fourdgs/demo/outputs/fourdgs_demo_single_view_preview.mp4)
 - 对比图：
 
-![4DGS single-view contact sheet](demo/fourdgs/outputs/fourdgs_demo_single_view_contact.jpg)
+![4DGS single-view contact sheet](../fourdgs/demo/outputs/fourdgs_demo_single_view_contact.jpg)
 
 ### 3.2 多视图演示：MV4DBench `rabbit_rigged`（4 视角）
 
-- 输入：`docs/demo/fourdgs/inputs/multi_view_rabbit_az{000,090,180,270}.mp4`
+- 输入：`examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az{000,090,180,270}.mp4`
   （4 视角 × 11 帧 1024×1024）+ `multi_view_rabbit_meta.json`
 - 结果：4 视角同步动态兔子重建，预览为 2×2 多视角时间插值 4 秒 16fps MP4
 - 指标：`loss ≈ 0.0023`，`4000` 高斯，`300` 迭代，`elapsed_ms ≈ 3.7s`（RTX 4080）
-- 产物：`docs/demo/fourdgs/outputs/fourdgs_demo_multi_view_*`
-- 预览：[fourdgs_demo_multi_view_preview.mp4](demo/fourdgs/outputs/fourdgs_demo_multi_view_preview.mp4)
+- 产物：`examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_multi_view_*`
+- 预览：[fourdgs_demo_multi_view_preview.mp4](../fourdgs/demo/outputs/fourdgs_demo_multi_view_preview.mp4)
 - 对比图（每行同一时刻 4 视角，上排 GT / 下排重建；3 个时刻）：
 
-![4DGS multi-view contact sheet](demo/fourdgs/outputs/fourdgs_demo_multi_view_contact.jpg)
+![4DGS multi-view contact sheet](../fourdgs/demo/outputs/fourdgs_demo_multi_view_contact.jpg)
 
 ### 3.3 产物清单
 
@@ -208,33 +223,33 @@
 `num_gaussians`、`times`、`bounds`、`background`，顶层 `scales/opacities`（base64 float32-le），
 以及 `keyframes[]`（`time` + `positions` base64 float32-le + `colors` base64 uint8）。
 
-## 4. 平台集成改动
+## 4. 平台扩展点
 
-- 新算子：`python_sandbox/operators/fourdgs_reconstruct_py.py`
-- Python 沙箱注册：`python_sandbox/framedag_sandbox/host.py` 自动加载该算子
-- C++ 节点参数：`plugins/builtin_python_proxy/PythonProxyPlugin.cpp` 增加 4DGS 参数端口
-  （`mode / video_path / video_paths / cameras_path / pose_mode / focal_px / train_size /
-  temporal_frames / iterations / num_gaussians / init_mode / scene_bounds / preview_* /
-  export_keyframes / output_prefix / learning_rates / deform_regularization ...`）
-- 依赖：`python_sandbox/pyproject.toml` 新增 `fourdgs` optional extra
-  （`torch`, `gsplat`, `opencv-python-headless`, `imageio`, `imageio-ffmpeg`, `plyfile`）
-- Studio：`ReconstructionPage` 支持 `preview_video` 自动加载播放，展示 4DGS 模式、高斯数量、
-  关键帧、训练损失与耗时，新增 `4dgs` 相关中英文文案
-- 测试：`tests/test_fourdgs.cpp`，CTest 名称 `four_d_gaussian_splatting`
+4DGS 不改动平台核心，只通过通用扩展机制接入：
+
+- 算子源码：`examples/foundation_models/operators/fourdgs_reconstruct_py.py`
+- 加载：`python.custom_op`（或 `python.sandbox_op`）的 `operator_dir` /
+  控制面自定义算子注册表；`params` 中的键合并为 Python `config`
+- 依赖：`examples/foundation_models/requirements/fourdgs.txt`（不进入
+  `python_sandbox/pyproject.toml` 核心依赖）
+- 通用基础设施：Python SDK（`@operator`、`emit_event`、`with_image`）、
+  多输入 `FrameView.inputs`、SHM 零拷贝、Event v1、Artifact 服务、Studio 通用
+  视频 Artifact 预览（通过 MIME `video/mp4` 识别）
+- 演示数据/配置/输出/脚本均位于 `examples/foundation_models/fourdgs/`
 
 ## 5. 验证
 
 ```bash
-# 构建（需 GCC 13+）
-cmake -S . -B build -G Ninja
+# 4DGS 示例测试不在默认核心 CTest 中，需要显式开启
+cmake -S . -B build -G Ninja -DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON
 cmake --build build -j$(nproc)
 
-# 仅跑 4DGS 集成测试（通过真实 python.sandbox_op + POSIX /dev/shm 调用）
+# 仅跑 4DGS 扩展示例测试（通过真实 python.custom_op + POSIX /dev/shm 调用）
 FRAMEDAG_PYTHON_BIN=/opt/framedag-python/bin/python \
   build/tests/test_fourdgs --gtest_color=no
 
-# 或 CTest
-ctest --test-dir build -R four_d_gaussian_splatting --output-on-failure --verbose
+# 或 CTest（标签 examples）
+ctest --test-dir build -R four_d_gaussian_splatting_example --output-on-failure --verbose
 ```
 
 测试覆盖：
@@ -245,9 +260,10 @@ ctest --test-dir build -R four_d_gaussian_splatting --output-on-failure --verbos
 
 当前结果（本机实测）：
 
-- `FourDGSTest.SingleViewBouncingBallsRealInference`：OK（约 2.6s，CTest 快速配置）
+- `FourDGSTest.SingleViewBouncingBallsRealInference`：OK（约 2.6s，示例测试快速配置）
 - `FourDGSTest.MultiViewRabbitRealInference`：OK（约 2.9s）
-- `ctest -R four_d_gaussian_splatting`：passed
+- 示例可选 CTest `four_d_gaussian_splatting_example`：passed（默认 OFF）
+- 核心 `python_shm_sandbox` 等 CTest 不依赖 4DGS/GPU/模型
 - `studio`：`npm run build` 通过
 
 ## 6. 运行环境与依赖

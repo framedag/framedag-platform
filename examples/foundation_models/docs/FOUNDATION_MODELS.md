@@ -1,10 +1,20 @@
-# FrameDAG Foundation Model Operators (SAM / VGGT)
+# FrameDAG Foundation Model Examples (SAM / VGGT)
+
+> **External examples, not platform core.** SAM and VGGT are integration
+> examples that validate the platform's generic Python extension capability.
+> Their source lives in `examples/foundation_models/operators/`, outside the
+> sandbox runtime; operator-specific parameters are passed through the generic
+> `params` JSON port, and dependencies are installed per example.
+>
+> Load an operator by registering it through the Studio Custom Python Operator
+> editor / `POST /v1/custom-operators` (the control plane bundles the source to
+> workers), or configure a `python.custom_op` node with
+> `operator_dir = examples/foundation_models/operators` and `params = {...}`.
 
 FrameDAG's Python sandbox provides an isolated process, POSIX shared memory
-zero-copy input and UDS control channel (`python.sandbox_op`). Foundation
-models are integrated as stateful Python operators on top of this sandbox so
-they keep the DAG operator ABI and can be scheduled by the worker like any
-other operator.
+zero-copy input and UDS control channel. Foundation model examples are
+implemented as stateful Python operators on top of this generic sandbox so
+they can be scheduled by the worker like any other custom operator.
 
 ## Why two operator patterns
 
@@ -13,21 +23,24 @@ other operator.
 | SAM (Segment Anything) | Single frame + point/box prompts or detection boxes | Per-object masks (bbox, area, RLE, optional PNG mask) | Stateless single-frame operator `sam_segment_py` |
 | VGGT-1B (Visual Geometry Grounded Transformer) | Multiple views / frames from one stream or multiple streams | Camera extrinsics/intrinsics, depth statistics, sampled 3D point cloud (PLY/GLB), camera poses JSON | Stateful multi-frame/multi-input window operator `vggt_reconstruct_py` |
 
-## Operator configuration
+## Operator configuration (`python.custom_op`)
 
-### SAM: `python.sandbox_op` with `operator = sam_segment_py`
+### SAM: `operator = sam_segment_py`
 
 ```json
 {
   "operator": "sam_segment_py",
+  "operator_dir": "examples/foundation_models/operators",
   "timeout_ms": 120000,
-  "model_dir": "/opt/framedag-models/slimsam",
-  "encoder_path": "/opt/framedag-models/slimsam/vision_encoder.onnx",
-  "decoder_path": "/opt/framedag-models/slimsam/prompt_encoder_mask_decoder.onnx",
-  "device": "cpu",
-  "box": [180, 110, 460, 330],
-  "label": "widget",
-  "mask_output_dir": "/var/lib/framedag/sam_masks"
+  "params": {
+    "model_dir": "/opt/framedag-models/slimsam",
+    "encoder_path": "/opt/framedag-models/slimsam/vision_encoder.onnx",
+    "decoder_path": "/opt/framedag-models/slimsam/prompt_encoder_mask_decoder.onnx",
+    "device": "cpu",
+    "box": [180, 110, 460, 330],
+    "label": "widget",
+    "mask_output_dir": "/var/lib/framedag/sam_masks"
+  }
 }
 ```
 
@@ -37,7 +50,7 @@ Prompt modes:
 - `points`: `[[x, y], [x, y, label], ...]` (`1` foreground, `0` background)
 - `prompts_from_detections: true`: runs one box prompt per existing
   `annotations.detections[*].bbox` (for example chaining `ort.yolo_detect` →
-  `python.sandbox_op`).
+  `python.custom_op`).
 
 Output is appended to `annotations.segmentations`:
 
@@ -59,21 +72,24 @@ Tested model: `Xenova/slimsam-77-uniform` ONNX (`vision_encoder.onnx` ~22 MB,
 use the same encoder/decoder input/output convention and can be substituted via
 `encoder_path`/`decoder_path`.
 
-### VGGT: `python.sandbox_op` with `operator = vggt_reconstruct_py`
+### VGGT: `operator = vggt_reconstruct_py`
 
 ```json
 {
   "operator": "vggt_reconstruct_py",
-  "timeout_ms": 240000,
-  "model_path": "/opt/framedag-models/vggt-1b/model.safetensors",
-  "code_dir": "/opt/framedag-models/vggt-src",
-  "device": "cuda",
-  "dtype": "bf16",
-  "num_frames": 2,
+  "operator_dir": "examples/foundation_models/operators",
   "max_inputs": 2,
-  "preprocess_mode": "pad",
-  "max_points": 12000,
-  "output_dir": "/var/lib/framedag/vggt_output"
+  "timeout_ms": 240000,
+  "params": {
+    "model_path": "/opt/framedag-models/vggt-1b/model.safetensors",
+    "code_dir": "/opt/framedag-models/vggt-src",
+    "device": "cuda",
+    "dtype": "bf16",
+    "num_frames": 2,
+    "preprocess_mode": "pad",
+    "max_points": 12000,
+    "output_dir": "/var/lib/framedag/vggt_output"
+  }
 }
 ```
 
@@ -93,11 +109,12 @@ use the same encoder/decoder input/output convention and can be substituted via
   `inputs: [{name, streamId}, ...]` and the engine barrier-syncs one frame per
   input into a single multi-input call (`frame.inputs`).  With two streams and
   `num_frames: 2`, one synchronized call fills the whole reconstruction window.
-  See `docs/MULTI_STREAM_MULTI_INPUT.md`.
+  See `../../../docs/MULTI_STREAM_MULTI_INPUT.md`.
 - The buffered frames are cleared after a window is processed; subsequent
   frames start a new reconstruction window.
-- `max_inputs` (1..16) controls how many SHM input slots the Python sandbox
-  allocates; VGGT defaults it to `num_frames` when unset.
+- `max_inputs` (1..16, generic `python.custom_op` port) controls how many SHM
+  input slots the Python sandbox allocates; set it to the number of views when
+  using multi-input deployments.
 - Model/source are loaded lazily and cached per sandbox process; GPU memory is
   released after each window. No standalone VGGT service is required.
 
@@ -148,9 +165,11 @@ Environment overrides used by the operators:
 - `FRAMEDAG_VGGT_OUTPUT_DIR`
 - `FRAMEDAG_PYTHON_BIN`
 
-## Testing
+## Testing (optional examples)
 
-`tests/test_foundation_models.cpp` (CTest: `foundation_models`) runs:
+`examples/foundation_models/tests/test_foundation_models.cpp` is an optional
+example test, not part of the default platform CTest suite. Enable it with
+`-DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON`. It runs:
 
 1. `sam_segment_py` on a synthetic 640×480 image with a box prompt, verifying
    non-empty masks, bbox/area, mask RLE and saved PNG mask.
@@ -175,7 +194,7 @@ Environment applied on this workstation:
 
 Measured results:
 
-- `python_shm_sandbox` / `foundation_models` CTest: **passed**
+- `python_shm_sandbox` (platform core CTest) / `foundation_models` (optional example CTest): **passed**
 - `sam_segment_py` on a 640×480 frame (box prompt, CPU ONNX Runtime):
   ~2.4 s end-to-end, non-empty mask + bbox + RLE + PNG written.
 - `vggt_reconstruct_py` on two 518×518 views (VGGT-1B, CUDA bf16 autocast):
@@ -184,14 +203,14 @@ Measured results:
 
 ## 事件输出
 
-SAM / VGGT 算子同时通过 Python SDK `emit_event` 输出规范 Event v1 事件：
+SAM / VGGT 示例算子同样通过通用 Python SDK `emit_event` 输出规范 Event v1 事件：
 
 - `sam_segment_py` → `inference.segmentation`（bbox/area/score、`mask_path` 作为 `mask` artifact）
 - `vggt_reconstruct_py` → `inference.reconstruction`（相机内外参/深度统计、`point_cloud` PLY、`glb` 场景、`camera_poses` JSON artifacts；多流场景携带 `views` / `stream_ids` / `input_names`）
 
-事件由 `DagExecutor` 归一化并附带节点/运行时来源信息后上报控制面，可查询、分析、WebSocket/Webhook 通知，详见 [`EVENTS.md`](EVENTS.md)。
+事件由 `DagExecutor` 归一化并附带节点/运行时来源信息后上报控制面，可查询、分析、WebSocket/Webhook 通知，详见 [`../../../docs/EVENTS.md`](../../../docs/EVENTS.md)。
 
-三维结果的浏览器查看方式、GLB 与镜头位姿 JSON 格式见 [`3D_VIEWER.md`](3D_VIEWER.md)。
+三维结果的浏览器查看方式、GLB 与镜头位姿 JSON 格式见 [`../../../docs/3D_VIEWER.md`](../../../docs/3D_VIEWER.md)。
 
 ## 4D 高斯泼溅（4DGS）：`fourdgs_reconstruct_py`
 

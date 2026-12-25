@@ -30,7 +30,8 @@ framedag-platform/
 │   ├── builtin_tensorrt/       # trt.yolo_detect, trt.classifier (NVIDIA TensorRT + CUDA，可选构建)
 │   ├── builtin_tracking/       # track.bytetrack, rule.polygon_zone, sink.hard_example
 │   └── builtin_python_proxy/   # python.sandbox_op (UDS + /dev/shm 零拷贝代理, 超时熔断与自动拉起)
-├── python_sandbox/             # 独立 Python 算子宿主与 SDK (@operator, SAM/VGGT/4DGS 基础模型算子)
+├── python_sandbox/             # 独立 Python 算子宿主与 SDK (@operator, 通用探针算子；模型算法不内置)
+├── examples/foundation_models/ # 非核心内置扩展示例：SAM / VGGT / 4DGS（python.custom_op + 外部算子源码）
 ├── services/
 │   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (MediaStreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
 │   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
@@ -83,7 +84,7 @@ cmake --build build -j$(nproc)
 未找到 LibTorch 时会跳过 `framedag_torch` / `framedag_trainer` / `framedag_plugin_torch`，
 其余推理功能保持可用。
 
-包含 15 个测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据、基础模型算子、4D 高斯泼溅、类型化图像节点图与 LibTorch 训练/推理工作流）：
+包含 13 个核心测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据、Python 沙箱/自定义算子、类型化图像节点图与 LibTorch 训练/推理工作流）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
 - `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）、Event v1 派生/来源归因/`event_policy` 开关与 `BenchmarkModel`
 - `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、旧插件混排与 per-port 调试输出
@@ -95,8 +96,6 @@ cmake --build build -j$(nproc)
 - `onvif_and_isapi_clients`：Mock 海康 ISAPI HTTP MD5 Digest 与 ONVIF SOAP `WS-UsernameToken` SHA-1 Digest（含探测、通道/Profile、PTZ 与校时/重启）
 - `gb28181_native_sip_and_ps`：内置 `Gb28181SipServer` 全链路（`REGISTER` 401 MD5 Digest / `Catalog` / `DeviceControl` PTZ / `INVITE` / `Gb28181StreamIn` RTP MPEG-PS H.264 解复用与解码 / `BYE`）
 - `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / 统一事件检索统计与 NDJSON 导出 / WebSocket 事件流 / HMAC Webhook 投递 / YOLO & COCO ZIP 导出
-- `foundation_models`：真实 SAM / VGGT 基础模型推理与三维重建产物
-- `four_d_gaussian_splatting`：单视图 D-NeRF 与多视图 MV4DBench 的 4DGS 真实训练/预览/事件产物
 - `libtorch_workflow`：真实 LibTorch 分类模型 CPU/GPU 训练、指标收敛、模型保存/加载、推理一致性
 - `training_workflow_e2e`：数据集上传 → LibTorch GPU 训练任务 → 模型自动注册 → `torch.classifier` 推理部署 → 分类事件
 - Playwright UI 实测与中间过程截图：[`docs/e2e/training-gpu/REPORT.md`](docs/e2e/training-gpu/REPORT.md)
@@ -113,14 +112,19 @@ cd studio && npm install && npm run dev
 
 Studio 与算子目录元数据支持 **English / 简体中文** 双语：默认英文，界面与登录页均提供语言切换，选择持久化在 `localStorage`（`framedag_locale`）。所有 `t(...)` 文案位于 `studio/src/i18n/zh.ts`。
 
-## 基础模型算子（SAM / VGGT / 4DGS）
+## 扩展示例（非核心内置）：SAM / VGGT / 4DGS
 
-Python 沙箱在 NumPy 算子之外提供基础模型适配：
+平台核心只提供通用 Python 沙箱、`python.custom_op` / `python.sandbox_op`、`operator_dir` 加载、控制面自定义算子注册表以及 `params` 参数透传。**SAM / VGGT / 4DGS 不属于平台内置算子**，它们作为验证平台扩展能力的外部示例放在
+[`examples/foundation_models/`](examples/foundation_models/)，包含独立算子源码、依赖清单、配置、测试与许可证说明：
 
-- `sam_segment_py`：ONNX Runtime 运行 SlimSAM/SAM 编码器 + 提示/掩码解码器，支持点/框提示及从检测框自动生成提示，输出 `annotations.segmentations`（bbox、面积、RLE 与可选 PNG 掩码）。
-- `vggt_reconstruct_py`：缓冲多帧后运行 VGGT-1B，输出 `annotations.reconstruction`（相机外参/内参、深度统计、PLY/GLB 点云与镜头位姿 JSON）；支持多流多视角输入。
-- `fourdgs_reconstruct_py`：4D 高斯泼溅（4DGS）动态重建，支持**单视图**（单目视频 + 相机/VGGT 位姿）与**多视图**（同步多相机视频/多流输入），使用 `gsplat` CUDA 差分高斯栅格化优化时间基高斯轨迹，输出 PLY/GLB、`framedag.4dgs.v1` 动态高斯 JSON、相机 JSON、预览 MP4 与 GT 对比图，事件类型 `inference.reconstruction`。
-- 模型与运行环境可从 ModelScope / HuggingFace 镜像下载，详细配置、安装步骤和许可证说明见 [`docs/FOUNDATION_MODELS.md`](docs/FOUNDATION_MODELS.md)；4DGS 原理、配置与单视图/多视图演示见 [`docs/4D_GAUSSIAN_SPLATTING.md`](docs/4D_GAUSSIAN_SPLATTING.md)。
+- `examples/foundation_models/operators/sam_segment_py.py`：SlimSAM/SAM ONNX 分割示例。
+- `examples/foundation_models/operators/vggt_reconstruct_py.py`：VGGT-1B 多帧/多视图三维重建示例。
+- `examples/foundation_models/operators/fourdgs_reconstruct_py.py`：4D 高斯泼溅单视图/多视图动态重建示例。
+- 接入方式：通过 Studio 自定义算子或 `POST /v1/custom-operators` 保存算子源码（控制面自动下发到 Worker），或 `python.custom_op` 配置 `operator_dir` + `params`；节点 schema 不再包含任何模型专用字段。
+- 示例文档、依赖和演示：
+  - [`examples/foundation_models/README.md`](examples/foundation_models/README.md)
+  - [`examples/foundation_models/docs/FOUNDATION_MODELS.md`](examples/foundation_models/docs/FOUNDATION_MODELS.md)
+  - [`examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md`](examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md)
 
 ## 图像处理节点与自定义算法节点
 
@@ -165,7 +169,7 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 
 - **部署多流绑定**：`POST /v1/deployments` 支持 `inputs: [{name, streamId}, ...]`（兼容 `streamId` / `streamIds`），一个部署可同时订阅多路 MediaStreamHub 视频流，Worker gRPC `DeployRequest.inputs` 传递完整绑定。
 - **引擎同步与多输入 ABI**：`DagExecutor::bindStreams()` 对多流做 barrier/latest 同步，输出携带命名 `inputs` 的 `FramePacket`；`FrameDAGFrameContext` 追加 `inputs` / `input_count`，Python 沙箱通过多 SHM 槽位向 `FrameView.inputs` 提供多输入视图（`max_inputs` 可配置）。
-- **多视角基础模型**：VGGT 可直接接收来自多路相机的命名视图并联合重建，输出 `views` / `stream_ids` / `input_names` 与多相机 camera JSON；无需启动 VGGT 独立服务。
+- **多视角扩展示例**：外部示例 VGGT 算子（`examples/foundation_models`）可通过 `python.custom_op` 接收多路命名视图并联合重建，输出 `views` / `stream_ids` / `input_names` 与多相机 camera JSON。
 - 详细设计、API、算子 ABI 与验证说明见 [`docs/MULTI_STREAM_MULTI_INPUT.md`](docs/MULTI_STREAM_MULTI_INPUT.md)。
 
 ## 推理运行时与加速
@@ -181,21 +185,23 @@ FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，
 
 详细配置、算子配置示例、构建选项与缓存策略见 [`docs/INFERENCE_BACKENDS.md`](docs/INFERENCE_BACKENDS.md)。
 
-## 4D 高斯泼溅（4DGS）动态重建演示
+## 扩展示例演示：4D 高斯泼溅（4DGS）
 
-- 单视图演示：D-NeRF `bouncingballs` 单目序列（`docs/demo/fourdgs/inputs/single_view_bouncingballs.mp4`），
-  预览 [fourdgs_demo_single_view_preview.mp4](docs/demo/fourdgs/outputs/fourdgs_demo_single_view_preview.mp4)；
-- 多视图演示：MV4DBench `rabbit_rigged` 4 视角同步视频（`docs/demo/fourdgs/inputs/multi_view_rabbit_az*.mp4`），
-  预览 [fourdgs_demo_multi_view_preview.mp4](docs/demo/fourdgs/outputs/fourdgs_demo_multi_view_preview.mp4)；
-- 复现脚本：`scripts/prepare_fourdgs_demo.py` 与 `scripts/run_fourdgs_demo.py`；Studio 重建页会自动播放
-  `preview_video` 并展示高斯数量、关键帧、损失与训练耗时。详见 [`docs/4D_GAUSSIAN_SPLATTING.md`](docs/4D_GAUSSIAN_SPLATTING.md)。
+- 示例位置：[`examples/foundation_models/fourdgs/`](examples/foundation_models/fourdgs/)（外部算子，不在 `python_sandbox` 核心路径中）。
+- 单视图演示：D-NeRF `bouncingballs` 单目序列（`examples/foundation_models/fourdgs/demo/inputs/single_view_bouncingballs.mp4`），
+  预览 [fourdgs_demo_single_view_preview.mp4](examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_single_view_preview.mp4)；
+- 多视图演示：MV4DBench `rabbit_rigged` 4 视角同步视频（`examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az*.mp4`），
+  预览 [fourdgs_demo_multi_view_preview.mp4](examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_multi_view_preview.mp4)；
+- 复现脚本：`examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py` 与 `run_fourdgs_demo.py`；演示配置使用
+  `python.custom_op` + `params`，Studio 重建页对事件中的 `preview_video` Artifact 做通用视频预览。
+- 详见 [`examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md`](examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md)。
 
 ## 浏览器三维重建查看器
 
 Studio 内置「三维重建」页面，可直接在浏览器查看 **PLY 点云 / GLB 模型 / 镜头位姿**：
 
-- VGGT 算子同时输出 `point_cloud` (PLY)、`glb` (glTF 2.0 binary) 与 `camera_poses` (JSON) Artifact；
-  4DGS 算子额外输出 `four_d_gaussians`（`framedag.4dgs.v1`）与 `preview_video`（MP4 动态预览）。
+- 示例重建算子可输出 `point_cloud` (PLY)、`glb` (glTF 2.0 binary)、`camera_poses` (JSON) 与 `preview_video` (MP4) 等 Artifact；
+  Studio 对事件中的视频 Artifact 提供通用预览播放。
 - 浏览器端基于 Three.js 解析 PLY / GLB，绘制相机中心、视锥、帧号与运动轨迹，支持自动适配、
   旋转/平移/缩放、点大小、网格/坐标轴开关与 PNG 截图。
 - 支持从重建事件列表或事件卡片「3D 查看」进入，也支持拖拽本地 `.ply` / `.glb` / `.json` 文件预览。
@@ -209,7 +215,7 @@ Studio 内置「三维重建」页面，可直接在浏览器查看 **PLY 点云
 
 ## 统一事件模型 (Event v1)
 
-FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等推理输出，
+FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱自定义算子等推理输出，
 以及 OpenCV/规则等检测算法输出统一为 **Event v1** 事件：
 
 - **结构化 Envelope**：`schemaVersion / eventType / category / severity / source{runtime,backend,precision,operatorType,nodeId,modelId} / frameId / groupKey / tags / artifacts / payload / notify`。
@@ -239,12 +245,12 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
 - **算法生效策略引擎 (`PolicyEngine`)**：
   - 支持 **7×24 跨零点时间窗**（时区 + `exclude_dates` 节假日排除）、**Webhook/PLC 外部事件**（`POST /v1/triggers/fire`，支持 `hold_sec`/`cooldown_sec`/`pre_roll_sec`）、**Worker 轻量运动侦测预触发**（`MotionDetector`）及 **跨流视觉事件级联**。
   - 支持 `ANY` / `ALL` / `NOT` 组合逻辑、`compute_gate` / `fps_profile` / `alert_gate` 三种门控模式，以及人工覆写（`MANUAL_FORCE_ON` / `MANUAL_SUPPRESSED` / 清除覆写）与 **Dry-Run 仿真评估器**。
-- **多流多输入编排**：一个部署可绑定多路 MediaStreamHub 流，引擎按输入名 barrier 同步为多输入帧包，Python 沙箱与 C ABI 插件可同时读取多路图像，VGGT 等多视角模型可联合重建。
+- **多流多输入编排**：一个部署可绑定多路 MediaStreamHub 流，引擎按输入名 barrier 同步为多输入帧包，Python 沙箱与 C ABI 插件可同时读取多路图像，多视角扩展示例可联合重建。
 - **双执行模式**：`realtime_stream`（`drop_oldest` 有界队列保低延迟）与 `strict_deterministic`（`block_and_preserve` 无丢帧保质检完整性）。
 - **单帧步进调试**：Studio 中一键执行 `DebugSingleFrame`，查看每个节点的耗时、预览图与标注 JSON。
 - **在线热更新**：在监控页鼠标绘制 ROI 多边形，通过 `PATCH /v1/deployments/:id/nodes/:nodeId` 不断流生效。
 - **统一事件与通知**：推理框架/检测算法输出自动生成结构化 Event v1（事件类型/来源/节点/帧/置信度/Artifacts），控制面 SQLite 落库并提供多条件检索、统计分析、NDJSON 导出、`WS /v1/ws/events` 实时推送与带 HMAC 签名的 Webhook 订阅通知。
-- **浏览器三维重建查看**：VGGT 输出 PLY / GLB 点云与 `framedag.cameras.v1` 镜头位姿 JSON，Studio 内置 Three.js 查看器支持事件 Artifact 与本地文件预览、相机视锥/轨迹可视化与截图；4DGS 事件额外提供 `preview_video` 动态预览与 4D 高斯关键帧 JSON。
+- **浏览器三维重建查看**：重建类事件输出 PLY / GLB 点云与 `framedag.cameras.v1` 镜头位姿 JSON，Studio 内置 Three.js 查看器支持事件 Artifact 与本地文件预览、相机视锥/轨迹可视化与截图，并通用支持事件视频 Artifact 预览。
 - **难例数据闭环**：支持置信度区间自动回流（`sink.hard_example`）与告警人工标注（确认/误报/加难例），一键导出标准 **YOLO** / **COCO** ZIP 包。
 - **安全认证**：访问令牌仅驻留内存，Refresh Token 经 `HttpOnly` Cookie 轮换与家族吊销；服务间调用使用 `framedag_sk_<id>.<secret>` 前缀化 Scoped API Key。
 

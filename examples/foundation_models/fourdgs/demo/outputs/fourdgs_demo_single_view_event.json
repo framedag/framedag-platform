@@ -4,10 +4,10 @@
   "category": "inference",
   "kind": "inference.reconstruction",
   "severity": "info",
-  "label": "4dgs_multi_view",
+  "label": "4dgs_single_view",
   "subject": "dynamic_4d_reconstruction",
   "confidence": 1.0,
-  "objectCount": 44,
+  "objectCount": 16,
   "unit": "gaussians",
   "notify": true,
   "source": {
@@ -18,9 +18,9 @@
     "modelId": "4dgs-gsplat-fourier"
   },
   "payload": {
-    "mode": "multi_view",
-    "frame_count": 11,
-    "view_count": 4,
+    "mode": "single_view",
+    "frame_count": 16,
+    "view_count": 1,
     "frame_ids": [
       0,
       1,
@@ -32,86 +32,67 @@
       7,
       8,
       9,
-      10
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
     ],
     "views": [
       {
-        "name": "az000",
-        "stream_id": "",
-        "frame_id": 0,
-        "timestamp_ns": 0
-      },
-      {
-        "name": "az090",
-        "stream_id": "",
-        "frame_id": 0,
-        "timestamp_ns": 0
-      },
-      {
-        "name": "az180",
-        "stream_id": "",
-        "frame_id": 0,
-        "timestamp_ns": 0
-      },
-      {
-        "name": "az270",
+        "name": "view0",
         "stream_id": "",
         "frame_id": 0,
         "timestamp_ns": 0
       }
     ],
     "stream_ids": [
-      "",
-      "",
-      "",
       ""
     ],
     "input_names": [
-      "az000",
-      "az090",
-      "az180",
-      "az270"
+      "view0"
     ],
     "num_gaussians": 4000,
-    "loss": 0.002256,
-    "elapsed_ms": 3745,
-    "training_ms": 3425,
+    "loss": 0.006886,
+    "elapsed_ms": 6395,
+    "training_ms": 5368,
     "point_cloud": {
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view.ply",
-      "glb_path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view.glb",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view.ply",
+      "glb_path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view.glb",
       "sampled_points": 4000,
       "total_valid_points": 4000,
       "canonical_time": 0.5
     },
     "camera_poses": {
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_cameras.json",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_cameras.json",
       "schema": "framedag.cameras.v1",
-      "frame_count": 44,
-      "mode": "multi_view",
-      "view_count": 4,
-      "frame_count_time": 11
+      "frame_count": 16,
+      "mode": "single_view",
+      "view_count": 1,
+      "frame_count_time": 16
     },
     "four_d_gaussians": {
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_4d.json",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_4d.json",
       "schema": "framedag.4dgs.v1",
       "keyframes": 16,
       "num_gaussians": 4000
     },
     "preview_video": {
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_preview.mp4",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_preview.mp4",
       "mime_type": "video/mp4",
       "fps": 16,
-      "frames": 64,
+      "frames": 48,
       "size": 256,
-      "kind": "multi_view_grid",
+      "kind": "source_frames",
       "orbit_path": ""
     },
-    "contact_sheet": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_contact.jpg"
+    "contact_sheet": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_contact.jpg"
   },
   "artifacts": [
     {
       "kind": "point_cloud",
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view.ply",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view.ply",
       "mimeType": "application/x-ply",
       "metadata": {
         "sampled_points": 4000,
@@ -120,7 +101,7 @@
     },
     {
       "kind": "glb",
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view.glb",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view.glb",
       "mimeType": "model/gltf-binary",
       "metadata": {
         "sampled_points": 4000
@@ -128,40 +109,40 @@
     },
     {
       "kind": "camera_poses",
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_cameras.json",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_cameras.json",
       "mimeType": "application/json",
       "metadata": {
-        "frame_count": 44,
-        "mode": "multi_view"
+        "frame_count": 16,
+        "mode": "single_view"
       }
     },
     {
       "kind": "four_d_gaussians",
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_4d.json",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_4d.json",
       "mimeType": "application/json",
       "metadata": {
         "schema": "framedag.4dgs.v1",
         "keyframes": 16,
         "num_gaussians": 4000,
-        "mode": "multi_view"
+        "mode": "single_view"
       }
     },
     {
       "kind": "preview_video",
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_preview.mp4",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_preview.mp4",
       "mimeType": "video/mp4",
       "metadata": {
         "fps": 16,
-        "frames": 64,
-        "mode": "multi_view"
+        "frames": 48,
+        "mode": "single_view"
       }
     },
     {
       "kind": "contact_sheet",
-      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_multi_view_contact.jpg",
+      "path": "/tmp/framedag_4dgs_demo_output/fourdgs_demo_single_view_contact.jpg",
       "mimeType": "image/jpeg",
       "metadata": {
-        "mode": "multi_view"
+        "mode": "single_view"
       }
     }
   ],
@@ -169,8 +150,8 @@
     "reconstruction",
     "4d",
     "4dgs",
-    "multi_view"
+    "single_view"
   ],
   "value": 4000.0,
-  "groupKey": "fourdgs:multi_view:fourdgs_demo_multi_view"
+  "groupKey": "fourdgs:single_view:fourdgs_demo_single_view"
 }

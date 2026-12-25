@@ -21,7 +21,14 @@ namespace {
 using namespace framedag_test;
 
 std::filesystem::path demoRoot() {
-    return std::filesystem::path(FRAMEDAG_SOURCE_DIR) / "docs" / "demo" / "fourdgs";
+    return std::filesystem::path(FRAMEDAG_SOURCE_DIR) / "examples" / "foundation_models" /
+           "fourdgs" / "demo";
+}
+
+std::string operatorDir() {
+    return (std::filesystem::path(FRAMEDAG_SOURCE_DIR) / "examples" / "foundation_models" /
+            "operators")
+        .string();
 }
 
 bool gpuAvailable() {
@@ -39,22 +46,28 @@ nlohmann::json loadDemoConfig(const std::string& filename, const std::string& ou
     std::ifstream ifs(path);
     if (!ifs) return {};
     nlohmann::json cfg = nlohmann::json::parse(ifs, nullptr, false);
-    if (cfg.is_discarded()) return {};
-    if (cfg.contains("video_path")) cfg["video_path"] = absPath(cfg["video_path"].get<std::string>());
-    if (cfg.contains("video_paths")) {
-        for (auto& p : cfg["video_paths"]) p = absPath(p.get<std::string>());
+    if (cfg.is_discarded() || !cfg.contains("params") || !cfg["params"].is_object()) return {};
+    cfg["operator_dir"] = operatorDir();
+    auto& params = cfg["params"];
+    if (params.contains("video_path")) {
+        params["video_path"] = absPath(params["video_path"].get<std::string>());
     }
-    if (cfg.contains("cameras_path")) cfg["cameras_path"] = absPath(cfg["cameras_path"].get<std::string>());
-    cfg["output_dir"] = outputDir;
-    // Keep the CTest fast while exercising the full artifact/event pipeline.
-    cfg["iterations"] = 24;
-    cfg["train_size"] = 64;
-    cfg["temporal_frames"] = 8;
-    cfg["num_gaussians"] = 900;
-    cfg["preview_size"] = 96;
-    cfg["preview_seconds"] = 0.5;
-    cfg["preview_fps"] = 8;
-    cfg["export_keyframes"] = 6;
+    if (params.contains("video_paths")) {
+        for (auto& p : params["video_paths"]) p = absPath(p.get<std::string>());
+    }
+    if (params.contains("cameras_path")) {
+        params["cameras_path"] = absPath(params["cameras_path"].get<std::string>());
+    }
+    params["output_dir"] = outputDir;
+    // Keep the example test fast while exercising the full artifact/event pipeline.
+    params["iterations"] = 24;
+    params["train_size"] = 64;
+    params["temporal_frames"] = 8;
+    params["num_gaussians"] = 900;
+    params["preview_size"] = 96;
+    params["preview_seconds"] = 0.5;
+    params["preview_fps"] = 8;
+    params["export_keyframes"] = 6;
     cfg["timeout_ms"] = 240000;
     return cfg;
 }
@@ -63,7 +76,7 @@ nlohmann::json runFourDgsConfig(const nlohmann::json& cfg, const std::string& ta
     framedag_core::PluginLoader loader;
     std::vector<std::string> loadErrors;
     if (loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors) < 4) return {};
-    const auto* op = loader.findOperator("python.sandbox_op");
+    const auto* op = loader.findOperator("python.custom_op");
     if (!op) return {};
     PluginHandle handle = PluginHandle::create(op);
     if (!handle.get()) return {};

@@ -174,4 +174,4 @@ def my_threshold_py(frame: FrameView, config):
 - 自定义 Python 算子输出图像和 annotations
 - 节点组展开、字面值传递与递归检测
 
-其他套件覆盖多流/多输入、SAM/VGGT 基础模型、Among 控制面事件/部署/热更新等完整回归。
+其他套件覆盖多流/多输入、Python 自定义算子、控制面事件/部署/热更新等完整回归；SAM/VGGT/4DGS 作为外部扩展示例位于 `examples/foundation_models/`，不进入默认核心测试。

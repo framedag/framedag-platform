@@ -60,9 +60,6 @@ def _load_builtin_operators() -> None:
     for mod_name in (
         "operators.edge_defect_py",
         "operators.color_anomaly_py",
-        "operators.sam_segment_py",
-        "operators.vggt_reconstruct_py",
-        "operators.fourdgs_reconstruct_py",
         "operators.multi_input_probe_py",
         "operators.audio_probe_py",
     ):

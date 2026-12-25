@@ -1,7 +1,7 @@
 # 引擎多流与多输入编排
 
 FrameDAG 引擎支持把一个部署实例绑定到 **多个 MediaStreamHub 视频流**，并通过 **多输入算子 ABI**
-把命名后的多路图像同时交给一个算子（典型场景：VGGT 多视角三维重建）。本文说明设计、
+把命名后的多路图像同时交给一个算子（典型场景：多视角三维重建示例）。本文说明设计、
 API/配置用法、算子接口与验证方式。
 
 ## 1. 总体设计
@@ -39,8 +39,8 @@ MediaStreamHub
   1080p BGR8），UDS 控制消息按输入传递 `name / stream_id / frame_id / timestamp_ns /
   offset / data_size / annotations`。Python SDK 的 `FrameView` 新增 `inputs:
   List[InputView]`，单个输入也可通过 `frame.array` 访问。
-- **VGGT 多视角**：`vggt_reconstruct_py` 从 `frame.inputs` 收集视图；即使一次调用传入
-  多个流的多张图，也会按 `num_frames` 窗口累积，满窗后联合重建。
+- **多视角示例**：外部示例算子（如 `examples/foundation_models` 中的 VGGT）从 `frame.inputs`
+  收集视图；即使一次调用传入多个流的多张图，也会按算子内部窗口累积，满窗后联合重建。
 
 ## 2. 部署 API 用法
 
@@ -167,10 +167,10 @@ typedef struct FrameDAGFrameContext {
 } FrameDAGFrameContext;
 ```
 
-`python.sandbox_op` 配置新增 `max_inputs`（1..16，默认 4；若未显式设置且配置了
-`num_frames`，VGGT 场景会自动采用 `num_frames` 作为槽位数）。超过槽位数会返回明确错误
-`input_count exceeds configured max_inputs`。修改 `max_inputs` 会重启沙箱子进程重新映射
-共享内存。
+通用 `python.custom_op` / `python.sandbox_op` 节点提供 `max_inputs` 端口（1..16，默认 4）。
+超过槽位数会返回明确错误 `input_count exceeds configured max_inputs`。修改 `max_inputs`
+会重启沙箱子进程重新映射共享内存。算法内部窗口大小等参数通过通用 `params` JSON 传入，
+不再占用 C++ 节点 schema。
 
 ### 4.2 Python SDK
 
@@ -199,28 +199,34 @@ def my_multi_input_op(frame: FrameView, config):
   `algorithm.multi_input` 事件（包含每个输入的 name / stream_id / frame_id / 尺寸 /
   均值 / checksum），适合调试多流同步。
 
-## 5. VGGT 多视角重建
+## 5. 多视角重建扩展示例（VGGT，非核心内置）
+
+VGGT 是外部扩展示例（源码见 `examples/foundation_models/operators/vggt_reconstruct_py.py`），
+通过通用 `python.custom_op` + `params` 接入：
 
 ```json
 {
   "id": "vggt",
-  "type": "python.sandbox_op",
+  "type": "python.custom_op",
   "inputs": {
     "operator": "vggt_reconstruct_py",
-    "timeout_ms": 240000,
-    "model_path": "/opt/framedag-models/vggt-1b/model.safetensors",
-    "code_dir": "/opt/framedag-models/vggt-src",
-    "device": "cuda",
-    "dtype": "bf16",
-    "num_frames": 2,
+    "operator_dir": "examples/foundation_models/operators",
     "max_inputs": 2,
-    "max_points": 4000,
-    "output_dir": "/var/lib/framedag/vggt_output"
+    "timeout_ms": 240000,
+    "params": {
+      "model_path": "/opt/framedag-models/vggt-1b/model.safetensors",
+      "code_dir": "/opt/framedag-models/vggt-src",
+      "device": "cuda",
+      "dtype": "bf16",
+      "num_frames": 2,
+      "max_points": 4000,
+      "output_dir": "/var/lib/framedag/vggt_output"
+    }
   }
 }
 ```
 
-- 单流时：每次调用传入一帧，按 `num_frames` 缓冲多帧后重建（与之前一致）。
+- 单流时：每次调用传入一帧，按 `params.num_frames` 缓冲多帧后重建。
 - 多流时：一次 barrier 同步包携带 N 个输入（例如两路相机），本次调用即收集 N 个视图；
   若 `num_frames > N`，继续累积后续同步包直到满窗。
 - `annotations.reconstruction` 新增：
@@ -230,8 +236,9 @@ def my_multi_input_op(frame: FrameView, config):
 - `vggt_cameras_*.json` 新增可选 `inputNames` / `streamIds` 字段，多相机场景可追踪每帧
   对应哪路输入。
 - 事件 payload 同步包含 `views` / `stream_ids` / `input_names`。
-- 不需要启动 VGGT 独立服务：Worker 仍通过 `python.sandbox_op` 自动拉起独立 Python 沙箱
-  子进程加载 checkpoint 与 `vggt-src` 推理。
+- 无需启动独立服务：Worker 仍通过通用 Python 沙箱自动拉起独立子进程加载外部算子源码、
+  checkpoint 与 `vggt-src` 推理。生产部署时通过控制面自定义算子注册表保存算子源码，由控制面
+  随 DAG 下发给 Worker。
 
 ## 6. 验证
 
@@ -243,10 +250,10 @@ def my_multi_input_op(frame: FrameView, config):
   启动两个真实 `test_pattern` MediaStreamHub 流（160×120 与 200×140），通过
   `DagExecutor::bindStreams()` 同步为一个多输入包送入 `multi_input_probe_py`，校验
   双流尺寸、名称、stream id、快照标注和事件 payload，并验证 `stop()` 正确退订所有流。
-- `foundation_models`：真实 VGGT-1B 推理测试除原有单流窗口外，增加一次多输入 ABI 调用
-  （`cam_left` / `cam_right` 两路 518×518 视图），校验多输入触发重建、`views` /
-  `stream_ids` / `input_names`、camera JSON 的 `streamIds`/`inputNames`、PLY/GLB 产物与
-  事件 payload。
+- 可选扩展示例测试（`-DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON`，默认关闭）：
+  `examples/foundation_models/tests/test_foundation_models.cpp` 中 VGGT 多输入调用校验
+  `views` / `stream_ids` / `input_names`、camera JSON 的 `streamIds` / `inputNames`、
+  PLY/GLB 产物与事件 payload。
 - `control_plane_integration`：通过 HTTP `POST /v1/deployments` 创建双流绑定部署，
   经控制面 → Worker gRPC → `DagExecutor` → Python 沙箱全链路收到 `algorithm.multi_input`
   事件，并验证 stop/start 恢复绑定与删除。

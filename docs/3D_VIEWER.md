@@ -15,7 +15,7 @@ FrameDAG Studio 内置基于 Three.js 的三维查看器，可在浏览器中直
 
 ## 2. 后端产物
 
-### VGGT (`vggt_reconstruct_py`)
+### 重建算子示例：VGGT (`vggt_reconstruct_py`，外部示例)
 
 多帧重建完成后在 `output_dir` 生成：
 
@@ -43,7 +43,7 @@ FrameDAG Studio 内置基于 Three.js 的三维查看器，可在浏览器中直
 
 多流多相机场景会额外写入 `inputNames` 与 `streamIds`，用于追踪每帧视角对应的输入与视频流。
 约定：`extrinsics` 为 OpenCV 坐标系（x 右、y 下、z 前）下的 world-to-camera 变换
-`Xc = R * Xw + t`，与 VGGT 官方 `pose_enc`/`geometry` 输出一致；`intrinsics` 为像素单位。
+`Xc = R * Xw + t`，与 VGGT 官方 `pose_enc`/`geometry` 输出一致；`intrinsics` 为像素单位。该算子为外部示例，见 `examples/foundation_models/`。
 
 可通过算子配置关闭 GLB 导出：`export_glb: false`。自定义算子只要在
 `annotations["reconstruction"]` 中输出以下字段，引擎同样会自动生成并关联对应 Artifact：
@@ -86,20 +86,17 @@ GET /v1/events/:id/artifacts/:kind
 
 ## 4. 验证
 
-- `test_foundation_models` 真实运行 VGGT 后校验：
-  - PLY 存在；
-  - GLB 文件头为 `glTF` 且体积非空；
-  - `vggt_cameras_*.json` 含 `extrinsics`/`intrinsics`/`frameIds`；
-  - 事件 Artifact 同时包含 `point_cloud`、`glb`、`camera_poses`。
-- `studio` TypeScript + Vite 构建通过，页面集成 `Viewer3D` 组件。
+- 核心 `studio` TypeScript + Vite 构建通过，页面集成 `Viewer3D` 组件。
+- 外部扩展示例测试（`-DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON`，默认关闭，
+  位于 `examples/foundation_models/tests/`）校验 VGGT / 4DGS 的 PLY、GLB、相机 JSON 与
+  Event artifact。
 
-## 5. 4DGS 预览与动态产物
+## 5. 事件视频预览
 
-`fourdgs_reconstruct_py` 事件额外携带：
+平台对事件携带的视频类 Artifact 提供通用预览：Studio 重建页检测 `preview_video` 或
+`mimeType` 以 `video/` 开头的 Artifact，经认证接口拉取后通过 `<video controls loop muted>`
+播放，并在信息区展示 MIME / FPS / 帧数 / 大小等 Artifact 元数据。
 
-- `preview_video`（`video/mp4`）：单视图重建回放 / 多视图同步网格动态预览，Studio 重建页自动加载并通过
-  `<video>` 播放；
-- `four_d_gaussians`（`framedag.4dgs.v1` JSON）：16 个时间关键帧的 base64 float32 位置与颜色；
-- `contact_sheet`（JPEG）：GT 与重建对比图。
-
-同时仍输出中值时刻 `point_cloud`（PLY）与 `glb`，可直接在现有 3D 查看器中查看。
+示例：`examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md` 中的 4DGS 外部示例输出
+`preview_video`（MP4）以及 PLY / GLB / cameras / `four_d_gaussians` JSON 等自定义 Artifact；
+Artifact kind 与内容由外部算子自定义，平台只负责通用存储、鉴权与展示。

@@ -4,24 +4,3 @@ version = "0.1.0"
 description = "Isolated Python operator sandbox for FrameDAG (UDS + POSIX SHM zero-copy)"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
-
-[project.optional-dependencies]
-foundation = [
-  "numpy>=1.24,<2",
-  "Pillow>=10",
-  "onnxruntime>=1.20",
-  "torch>=2.3",
-  "torchvision>=0.18",
-  "safetensors",
-  "einops",
-  "huggingface_hub",
-]
-fourdgs = [
-  "numpy>=1.24",
-  "torch>=2.3",
-  "gsplat>=1.5",
-  "opencv-python-headless",
-  "imageio",
-  "imageio-ffmpeg",
-  "plyfile",
-]

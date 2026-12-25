@@ -27,6 +27,12 @@ std::string envOr(const char* key, const std::string& fallback) {
     return (v && *v) ? std::string(v) : fallback;
 }
 
+std::string operatorDir() {
+    return (std::filesystem::path(FRAMEDAG_SOURCE_DIR) / "examples" / "foundation_models" /
+            "operators")
+        .string();
+}
+
 } // namespace
 
 TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
@@ -43,19 +49,23 @@ TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
     std::vector<std::string> loadErrors;
     ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 4)
         << (loadErrors.empty() ? "" : loadErrors.front());
-    const auto* op = loader.findOperator("python.sandbox_op");
+    const auto* op = loader.findOperator("python.custom_op");
     ASSERT_NE(op, nullptr);
     PluginHandle handle = PluginHandle::create(op);
     ASSERT_NE(handle.get(), nullptr);
 
     nlohmann::json cfg = {
         {"operator", "sam_segment_py"},
-        {"model_dir", modelDir},
-        {"device", "cpu"},
-        {"box", nlohmann::json::array({180, 110, 460, 330})},
-        {"label", "cyan_widget"},
-        {"mask_output_dir", outDir.string()},
+        {"operator_dir", operatorDir()},
         {"timeout_ms", 120000},
+        {"params",
+         {
+             {"model_dir", modelDir},
+             {"device", "cpu"},
+             {"box", nlohmann::json::array({180, 110, 460, 330})},
+             {"label", "cyan_widget"},
+             {"mask_output_dir", outDir.string()},
+         }},
     };
     const std::string cfgStr = cfg.dump();
     std::array<char, 1024> err{};
@@ -125,22 +135,27 @@ TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
     std::vector<std::string> loadErrors;
     ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 4)
         << (loadErrors.empty() ? "" : loadErrors.front());
-    const auto* op = loader.findOperator("python.sandbox_op");
+    const auto* op = loader.findOperator("python.custom_op");
     ASSERT_NE(op, nullptr);
     PluginHandle handle = PluginHandle::create(op);
     ASSERT_NE(handle.get(), nullptr);
 
     nlohmann::json cfg = {
         {"operator", "vggt_reconstruct_py"},
-        {"model_path", modelPath},
-        {"code_dir", codeDir},
-        {"device", "cuda"},
-        {"dtype", "bf16"},
-        {"num_frames", 2},
-        {"preprocess_mode", "pad"},
-        {"max_points", 4000},
-        {"output_dir", outDir.string()},
+        {"operator_dir", operatorDir()},
+        {"max_inputs", 2},
         {"timeout_ms", 240000},
+        {"params",
+         {
+             {"model_path", modelPath},
+             {"code_dir", codeDir},
+             {"device", "cuda"},
+             {"dtype", "bf16"},
+             {"num_frames", 2},
+             {"preprocess_mode", "pad"},
+             {"max_points", 4000},
+             {"output_dir", outDir.string()},
+         }},
     };
     const std::string cfgStr = cfg.dump();
     std::array<char, 1024> err{};
