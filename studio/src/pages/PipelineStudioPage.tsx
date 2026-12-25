@@ -1922,39 +1922,49 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               {t('Define operator code and save it to the control plane. When debugging or deploying a graph containing python.custom_op, the control plane automatically sends the code to the Worker.')}
             </DialogDescription>
           </DialogHeader>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-[220px_1fr]">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
+          <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-[240px_minmax(0,1fr)] lg:grid-cols-[260px_minmax(0,1fr)]">
+            <div className="flex min-w-0 flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
                 <Label className="text-xs">{t('Saved Operators')}</Label>
-                <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={startNewCustomOperator}>
+                <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={startNewCustomOperator}>
                   {t('New')}
                 </Button>
               </div>
-              <ScrollArea className="h-[330px] rounded-md border p-2">
-                <div className="space-y-1.5">
+              <ScrollArea className="h-[220px] min-w-0 rounded-control bg-inset p-2 shadow-hairline md:h-[330px]">
+                <div className="space-y-1.5 pr-1">
                   {customOperators.length === 0 ? (
-                    <p className="text-[11px] text-muted-foreground">{t('No custom operators yet')}</p>
+                    <p className="px-1 py-2 text-[11px] text-muted-foreground">{t('No custom operators yet')}</p>
                   ) : (
                     customOperators.map((op) => (
                       <button
                         key={op.id}
                         type="button"
                         onClick={() => selectCustomOperator(op)}
-                        className={`w-full rounded border px-2 py-1.5 text-left text-xs hover:bg-accent ${
-                          customId === op.id ? 'border-primary bg-accent' : ''
+                        title={op.name || op.id}
+                        className={`w-full min-w-0 rounded-control border px-2.5 py-2 text-left transition-colors ${
+                          customId === op.id
+                            ? 'border-brand/40 bg-brand-tint'
+                            : 'border-transparent bg-surface shadow-hairline hover:bg-hover'
                         }`}
                       >
-                        <div className="truncate font-medium">{op.name || op.id}</div>
-                        <div className="truncate font-mono text-[10px] text-muted-foreground">{op.id}</div>
+                        <div className="line-clamp-2 text-xs leading-snug font-medium text-ink break-words">
+                          {op.name || op.id}
+                        </div>
+                        <div
+                          className="mt-0.5 truncate font-mono text-[10px] text-ink-3"
+                          title={op.id}
+                        >
+                          {op.id}
+                        </div>
                       </button>
                     ))
                   )}
                 </div>
               </ScrollArea>
             </div>
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="space-y-1.5">
+            <div className="min-w-0 space-y-3">
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="min-w-0 space-y-1.5">
                   <Label className="text-xs">{t('Operator ID (@operator name)')}</Label>
                   <Input
                     value={customId}
@@ -1963,7 +1973,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                     placeholder="my_operator"
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className="min-w-0 space-y-1.5">
                   <Label className="text-xs">{t('Display Name')}</Label>
                   <Input
                     value={customName}
@@ -1985,7 +1995,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 <Textarea
                   value={customSource}
                   onChange={(e) => setCustomSource(e.target.value)}
-                  className="h-[280px] resize-y font-mono text-[11px] leading-relaxed"
+                  className="h-[240px] resize-y font-mono text-[11px] leading-relaxed lg:h-[280px]"
                   spellCheck={false}
                 />
               </div>
