@@ -417,6 +417,28 @@ export async function createStream(payload: Record<string, unknown>): Promise<St
   })
 }
 
+export async function importFramedagLocalVideo(payload: {
+  name?: string
+  filename: string
+  contentBase64: string
+  workerId?: string
+  transportProtocol?: string
+  id?: string
+  autoStart?: boolean
+}): Promise<{
+  id: string
+  stream: StreamInfo
+  sessionId: string
+  streamingInId: string
+  mediaStreamId: string
+  createdSession: boolean
+}> {
+  return requestJson('/v1/framedag/local-video', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function updateStream(id: string, payload: Record<string, unknown>): Promise<StreamInfo> {
   return requestJson(`/v1/streams/${encodeURIComponent(id)}`, {
     method: 'PUT',

@@ -319,7 +319,18 @@ PlatformAgentService::StartMediaSession(req)
 - 超时、重试、脱敏日志、幂等键（`platformMediaStreamId + generation`）；失败映射为平台错误码（`framedag_unavailable`、`source_not_found`、`source_not_published`、`agent_unavailable`、`unauthorized` 等）。
 - 认证：服务账号 API Key/JWT（scoped），不在 URI 中带 token；TLS 可配置。
 
-### 5.3 控制面流程改造
+### 5.3 本地视频经 FrameDAG 导入
+
+控制面提供 `POST /v1/framedag/local-video`（scope `streams:write`）并已在 Studio 视频流页面提供“导入本地视频”入口：
+
+1. 接收本地视频（`contentBase64`，Studio 文件选择器使用；或 `localPath` 由控制面读取后转发；或 `url` 直接交给 Edge API）。
+2. 若未提供 `sessionId`，调用 Edge API `POST /v1/sessions` 创建会话并标记 `ownedSession=true`。
+3. 调用 Edge API `POST /v1/sessions/:session/streaming-ins`；`contentBase64` 会由 Edge API 保存到 `upload_dir`（默认 `<db 目录>/uploads`）并作为本地文件启动 StreamingAgent。
+4. 创建 `protocol=framedag` 的平台流（`source.type=framedag`、`sessionId`、`mediaStreamId`、`tracks`），默认 `autoStart=true` 调用 `startFramedagStream` 建立 `platform-sources` 订阅。
+5. 任何失败步骤都会回滚：删除已创建的 streaming-in / media stream，以及平台拥有的 session；`DELETE /v1/streams/:id` 会清理带 `managedStreamingIn` 标记的 media stream 和平台创建的 session。
+6. 校验错误：缺少视频源返回 `400 missing_video_source`，无效 base64 返回 `400 invalid_base64`，空内容返回 `400 empty_video_content`，无可用 Platform Agent 返回 `503 no_platform_agent_available`，Edge 失败返回 `502 framedag_*_failed`。
+
+### 5.4 控制面流程改造
 
 - **流 CRUD**：`POST/PUT /v1/streams` 校验 `source` schema、instance 存在、严格模式协议检查；可选调用 `listMediaStreams` 预校验；`GET /v1/streams/:id` 返回 `source`、`sourceStatus`（订阅 ID、Agent、解析流、轨道、错误）。
 - **源发现/Studio**：`GET /v1/framedag/instances`、`GET /v1/framedag/instances/:id/sessions`、`.../sessions/:session/media-streams`、`.../endpoints` 代理；Studio 新增“FrameDAG 媒体源”选择器，默认 production 类型；本地协议收起到本地模式。
@@ -531,4 +542,5 @@ PASS: framedag PlatformAgent -> MediaStreamHub video+audio -> DAG/events end-to-
 - 多 Agent 负载均衡、GPU/解码能力精确调度与普通部署自动迁移共置策略仍为最小实现（当前按流 `workerId` 固定 Agent；离线时仅做兜底重选）。
 - 音频仅支持随主 Frame 附带的对齐侧车与 Python/C ABI 读取；音频-only 流与产出音频的算子/写回机制尚未实现。
 - MediaHub 订阅表仍为内存态，断连/重启恢复依赖控制面 reconciler + 10s 无帧检测；尚无 MediaHub 持久化/WatchMediaStreams 事件化。
-- 认证方面仍然沿用内网明文 gRPC/InternalClient（支持但未强制启用 TLS 双向校验）；Studio UI 尚未增加 FrameDAG 源选择/状态页。
+- 认证方面仍然沿用内网明文 gRPC/InternalClient（支持但未强制启用 TLS 双向校验）；Studio UI 已支持本地视频经 FrameDAG 导入，但完整 FrameDAG 会话/已有媒体源选择器与状态页仍待补充。
+- 本地视频导入当前是一次性播放（StreamingDemuxer 不在 EOF 自动循环）；`local` 模式本地 `protocol=file` 流仍仅视频、`Local Video File` 与 `framedag` 导入入口并存。

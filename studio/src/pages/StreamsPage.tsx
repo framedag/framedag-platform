@@ -12,6 +12,7 @@ import {
   Search,
   Square,
   Trash2,
+  Upload,
   Wifi,
   WifiOff,
 } from 'lucide-react'
@@ -54,6 +55,7 @@ import {
   fetchPipelines,
   fetchPolicies,
   fetchStreams,
+  importFramedagLocalVideo,
   probeStream,
   startStream,
   stopStream,
@@ -236,6 +238,12 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
   const [editingStream, setEditingStream] = useState<StreamInfo | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
   const [saving, setSaving] = useState(false)
+
+  // FrameDAG local video import dialog
+  const [importOpen, setImportOpen] = useState(false)
+  const [importName, setImportName] = useState('')
+  const [importFile, setImportFile] = useState<File | null>(null)
+  const [importing, setImporting] = useState(false)
 
   // Detail / Preview / Probe Dialog
   const [detailStream, setDetailStream] = useState<StreamInfo | null>(null)
@@ -525,6 +533,40 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
     }
   }
 
+  const handleImportLocalVideo = async () => {
+    if (!importFile) {
+      toast.error(t('Please select a local video file'))
+      return
+    }
+    setImporting(true)
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result ?? ''))
+        reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'))
+        reader.readAsDataURL(importFile)
+      })
+      const b64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl
+      const res = await importFramedagLocalVideo({
+        name: importName.trim() || importFile.name,
+        filename: importFile.name,
+        contentBase64: b64,
+      })
+      toast.success(t('Local video imported via FrameDAG: {name}', { name: res.stream.name }))
+      setImportOpen(false)
+      setImportName('')
+      setImportFile(null)
+      await load()
+      if (res.stream) setDetailStream(res.stream)
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to import local video via FrameDAG'),
+      )
+    } finally {
+      setImporting(false)
+    }
+  }
+
   const currentMeta = PROTOCOL_META[form.protocol] ?? PROTOCOL_META.rtsp
 
   return (
@@ -540,6 +582,10 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
             {t('Refresh')}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+            <Upload className="h-3.5 w-3.5 mr-1.5" />
+            {t('Import Local Video')}
           </Button>
           <Button size="sm" onClick={openCreate}>
             <Plus className="h-3.5 w-3.5 mr-1.5" />
@@ -777,6 +823,52 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
           </Table>
         </CardContent>
       </Card>
+
+      {/* Import local video through FrameDAG streaming-in */}
+      <Dialog open={importOpen} onOpenChange={setImportOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t('Import Local Video via FrameDAG')}</DialogTitle>
+            <DialogDescription>
+              {t('Upload a local video file to FrameDAG streaming-in and register it as a managed framedag stream. The file is stored on the FrameDAG host and played as a one-shot video source.')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-1">
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Video File *')}</Label>
+              <Input
+                type="file"
+                accept="video/*,.webm,.mp4,.mkv,.mov,.ts,.m3u8"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null
+                  setImportFile(file)
+                  if (file && !importName) setImportName(file.name)
+                }}
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t('Supports video formats accepted by FrameDAG StreamingDemuxer (VP8/VP9/H.264/H.265/AV1 + Opus).')}
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Stream Name')}</Label>
+              <Input
+                value={importName}
+                onChange={(e) => setImportName(e.target.value)}
+                placeholder={t('Defaults to the selected filename')}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setImportOpen(false)}>
+              {t('Cancel')}
+            </Button>
+            <Button onClick={() => void handleImportLocalVideo()} disabled={importing || !importFile}>
+              <Upload className="h-3.5 w-3.5 mr-1.5" />
+              {importing ? t('Importing...') : t('Import Local Video')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Create / Edit Dialog */}
       <Dialog open={editOpen} onOpenChange={setEditOpen}>

@@ -5053,6 +5053,239 @@ bool ControlPlaneServer::handleStreamRoutes(RequestContext& rc) {
         rc.send(makeJsonResp(http::status::ok, {{"streams", m_store.listStreams(false)}}, rc.cors));
         return true;
     }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/framedag/local-video") {
+        if (!rc.requireScope("streams:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        if (!body.is_object()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_json"}}, rc.cors));
+            return true;
+        }
+
+        bool wantVideo = true;
+        bool wantAudio = true;
+        if (body.contains("tracks")) {
+            if (!body["tracks"].is_object()) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "invalid_tracks"}}, rc.cors));
+                return true;
+            }
+            wantVideo = body["tracks"].value("video", true);
+            wantAudio = body["tracks"].value("audio", true);
+            if (!wantVideo && !wantAudio) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "tracks_required"}}, rc.cors));
+                return true;
+            }
+        }
+
+        std::string filename;
+        if (body.contains("filename") && body["filename"].is_string()) {
+            filename = body["filename"].get<std::string>();
+        }
+        std::string localPath;
+        if (body.contains("localPath") && body["localPath"].is_string()) {
+            localPath = body["localPath"].get<std::string>();
+        }
+        if (filename.empty() && !localPath.empty()) {
+            filename = std::filesystem::path(localPath).filename().string();
+        }
+        if (filename.empty()) filename = "upload.webm";
+
+        std::string contentBase64;
+        std::string sourceUrl;
+        if (body.contains("contentBase64") && body["contentBase64"].is_string() &&
+            !body["contentBase64"].get<std::string>().empty()) {
+            contentBase64 = body["contentBase64"].get<std::string>();
+            if (contentBase64.starts_with("data:")) {
+                const size_t comma = contentBase64.find(',');
+                if (comma != std::string::npos) contentBase64 = contentBase64.substr(comma + 1);
+            }
+            auto decoded = framedag_auth::base64Decode(contentBase64);
+            if (!decoded) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "invalid_base64"}}, rc.cors));
+                return true;
+            }
+            if (decoded->empty()) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "empty_video_content"}}, rc.cors));
+                return true;
+            }
+            contentBase64 = framedag_auth::base64Encode(*decoded);
+        } else if (!localPath.empty()) {
+            const std::string bytes = readFileBytes(localPath);
+            if (bytes.empty()) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "empty_video_content"}}, rc.cors));
+                return true;
+            }
+            contentBase64 = framedag_auth::base64Encode(bytes);
+        } else if (body.contains("url") && body["url"].is_string() &&
+                   !body["url"].get<std::string>().empty()) {
+            sourceUrl = body["url"].get<std::string>();
+        } else {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "missing_video_source"}}, rc.cors));
+            return true;
+        }
+
+        if (m_cfg.framedagManagementUrl.empty()) {
+            rc.send(makeJsonResp(http::status::service_unavailable,
+                                 {{"error", "framedag_management_not_configured"}}, rc.cors));
+            return true;
+        }
+
+        const std::string displayName =
+            body.value("name", filename.empty() ? std::string("Local video") : filename);
+        std::string sessionId = body.value("sessionId", "");
+        bool createdSession = false;
+        int edgeStatus = 0;
+        std::string edgeErr;
+        if (sessionId.empty()) {
+            auto session = framedagRequest("POST", "/v1/sessions", {{"name", displayName}},
+                                           edgeStatus, edgeErr);
+            if (edgeStatus < 200 || edgeStatus >= 300 || !session.is_object()) {
+                rc.send(makeJsonResp(http::status::bad_gateway,
+                                     {{"error", "framedag_session_failed"},
+                                      {"detail", edgeErr}}, rc.cors));
+                return true;
+            }
+            sessionId = session.value("_id", session.value("id", ""));
+            if (sessionId.empty()) {
+                rc.send(makeJsonResp(http::status::bad_gateway,
+                                     {{"error", "framedag_session_failed"},
+                                      {"detail", "missing session id"}}, rc.cors));
+                return true;
+            }
+            createdSession = true;
+        }
+
+        std::string mediaStreamId;
+        nlohmann::json streamingIn = nlohmann::json::object();
+        auto cleanupEdge = [&](bool deleteOwnedSession) {
+            int st = 0;
+            std::string err;
+            if (!mediaStreamId.empty()) {
+                framedagRequest("DELETE", "/v1/sessions/" + urlEncodePath(sessionId) +
+                                             "/media-streams/" + urlEncodePath(mediaStreamId),
+                                nlohmann::json::object(), st, err);
+            }
+            if (deleteOwnedSession && createdSession) {
+                framedagRequest("DELETE", "/v1/sessions/" + urlEncodePath(sessionId),
+                                nlohmann::json::object(), st, err);
+            }
+        };
+
+        nlohmann::json sinBody = {
+            {"transportProtocol", body.value("transportProtocol", "tcp")},
+        };
+        if (!contentBase64.empty()) {
+            sinBody["contentBase64"] = contentBase64;
+            sinBody["filename"] = filename;
+        } else {
+            sinBody["url"] = sourceUrl;
+        }
+        streamingIn = framedagRequest(
+            "POST", "/v1/sessions/" + urlEncodePath(sessionId) + "/streaming-ins",
+            sinBody, edgeStatus, edgeErr);
+        if (edgeStatus < 200 || edgeStatus >= 300 || !streamingIn.is_object() ||
+            streamingIn.value("id", "").empty()) {
+            cleanupEdge(true);
+            rc.send(makeJsonResp(http::status::bad_gateway,
+                                 {{"error", "framedag_streaming_in_failed"},
+                                  {"detail", edgeErr}}, rc.cors));
+            return true;
+        }
+        mediaStreamId = streamingIn.value("id", "");
+
+        const std::string workerId = resolveWorkerId(body.value("workerId", ""));
+        if (workerId.empty()) {
+            cleanupEdge(true);
+            rc.send(makeJsonResp(http::status::service_unavailable,
+                                 {{"error", "no_platform_agent_available"}}, rc.cors));
+            return true;
+        }
+
+        std::string streamId = body.value("id", body.value("streamId", ""));
+        if (streamId.empty()) streamId = "str_" + framedag_auth::randomHex(6);
+        if (m_store.findStream(streamId, false)) {
+            cleanupEdge(true);
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "stream_exists"}}, rc.cors));
+            return true;
+        }
+
+        const std::string instanceId = body.value("instanceId", "default");
+        nlohmann::json source = {
+            {"type", "framedag"},
+            {"instanceId", instanceId},
+            {"sessionId", sessionId},
+            {"mediaStreamId", mediaStreamId},
+            {"tracks", {{"video", wantVideo}, {"audio", wantAudio}}},
+        };
+        if (body.contains("selector") && body["selector"].is_object()) {
+            source["selector"] = body["selector"];
+        }
+        nlohmann::json framedagExtra = source;
+        framedagExtra["managedStreamingIn"] = true;
+        framedagExtra["ownedSession"] = createdSession;
+        framedagExtra["uploadedFilename"] = filename;
+        nlohmann::json extra = {{"framedag", framedagExtra}};
+        nlohmann::json tags = nlohmann::json::array({"framedag", "local-video"});
+        if (body.contains("tags") && body["tags"].is_array()) tags = body["tags"];
+        nlohmann::json streamDoc = {
+            {"id", streamId},
+            {"name", displayName},
+            {"description", body.value("description", "Local video imported via FrameDAG streaming-in")},
+            {"protocol", "framedag"},
+            {"uri", "framedag://" + instanceId + "/" + sessionId + "/" + mediaStreamId},
+            {"ingestMode", "gateway"},
+            {"lifecycleMode", body.value("lifecycleMode", "always_on")},
+            {"idleTimeoutSec", body.value("idleTimeoutSec", 0)},
+            {"preRollSec", body.value("preRollSec", 0)},
+            {"tags", tags},
+            {"workerId", workerId},
+            {"source", source},
+            {"extra", extra},
+        };
+        if (!m_store.insertStream(streamDoc)) {
+            cleanupEdge(true);
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "store_failed"}}, rc.cors));
+            return true;
+        }
+
+        if (body.value("autoStart", true)) {
+            std::string startErr;
+            if (!startFramedagStream(streamDoc, workerId, startErr)) {
+                m_store.deleteStream(streamId);
+                cleanupEdge(true);
+                if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                            "framedag.local_video", streamId, "error")) {
+                    spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+                }
+                rc.send(makeJsonResp(http::status::bad_gateway,
+                                     {{"error", "framedag_stream_start_failed"},
+                                      {"detail", startErr}}, rc.cors));
+                return true;
+            }
+        }
+        if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                    "framedag.local_video", streamId, "ok")) {
+            spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
+        }
+        nlohmann::json out = *m_store.findStream(streamId, false);
+        rc.send(makeJsonResp(http::status::created,
+                             {{"id", streamId},
+                              {"stream", out},
+                              {"sessionId", sessionId},
+                              {"streamingInId", mediaStreamId},
+                              {"mediaStreamId", mediaStreamId},
+                              {"streamingIn", streamingIn},
+                              {"createdSession", createdSession}},
+                             rc.cors));
+        return true;
+    }
     if (rc.req.method() == http::verb::post && rc.path == "/v1/streams/ingest-hook") {
         if (!rc.requireScope("streams:write")) return true;
         nlohmann::json body;
@@ -5161,6 +5394,25 @@ bool ControlPlaneServer::handleStreamRoutes(RequestContext& rc) {
                 if (s->value("protocol", "") == "framedag") {
                     std::string serr;
                     stopFramedagStream(*s, serr);
+                    nlohmann::json extra = s->value("extra", nlohmann::json::object());
+                    nlohmann::json f = extra.is_object()
+                                           ? extra.value("framedag", nlohmann::json::object())
+                                           : nlohmann::json::object();
+                    if (f.is_object() && f.value("managedStreamingIn", false)) {
+                        const std::string fsid = f.value("sessionId", "");
+                        const std::string fmsid = f.value("mediaStreamId", "");
+                        int st = 0;
+                        std::string ferr;
+                        if (!fsid.empty() && !fmsid.empty()) {
+                            framedagRequest("DELETE", "/v1/sessions/" + urlEncodePath(fsid) +
+                                                         "/media-streams/" + urlEncodePath(fmsid),
+                                            nlohmann::json::object(), st, ferr);
+                        }
+                        if (!fsid.empty() && f.value("ownedSession", false)) {
+                            framedagRequest("DELETE", "/v1/sessions/" + urlEncodePath(fsid),
+                                            nlohmann::json::object(), st, ferr);
+                        }
+                    }
                 } else {
                     auto waddr = resolveWorkerAddress(s->value("workerId", ""));
                     if (!waddr.empty()) {

@@ -233,6 +233,7 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱 / SAM / VGGT 等
   - **FFmpeg `LiveStreamIn`**：支持 RTSP、RTMP、HTTP-FLV、HLS、SRT、MJPEG、V4L2、本地文件与 `test_pattern` 合成测试流，内置超时中断（`TimeoutHandler`）、指数退避重连与首帧探测。
   - **原生 C++20 `WhepStreamIn`**：基于 `libnice` + OpenSSL memory-BIO DTLS-SRTP + `libsrtp2` + RFC 6184 H.264 / RFC 7741 VP8 解包 + RTCP PLI，零 `libwebrtc` 重依赖。
   - **推流/网关钩子**：支持 `POST /v1/streams/ingest-hook` 对接推流服务或外部 GB28181 网关；列表/日志中所有凭据自动脱敏为 `***`。
+  - **本地视频经 FrameDAG 导入**：`POST /v1/framedag/local-video`（Studio「导入本地视频」）将本地视频上传到 FrameDAG `streaming-ins`（自动创建/复用 session），注册 `protocol=framedag` 流并创建 `platform-sources` 订阅；支持 `contentBase64`、`localPath`（转发字节）或共享路径 `url`，在 `framedag_only` 模式下同样可用。
   - **裸流 WS 预览**：通过 `WS /v1/ws/streams/:id/preview` 在挂载算法前即可实时预览与探测。
 - **算法生效策略引擎 (`PolicyEngine`)**：
   - 支持 **7×24 跨零点时间窗**（时区 + `exclude_dates` 节假日排除）、**Webhook/PLC 外部事件**（`POST /v1/triggers/fire`，支持 `hold_sec`/`cooldown_sec`/`pre_roll_sec`）、**Worker 轻量运动侦测预触发**（`MotionDetector`）及 **跨流视觉事件级联**。

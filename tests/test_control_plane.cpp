@@ -2047,3 +2047,248 @@ TEST(ControlPlaneIntegrationTest, MediaRetentionCleanup) {
     EXPECT_EQ(httpCall(port, http::verb::get, "/v1/assets/asset_exp", "", token).status, 404);
     EXPECT_FALSE(std::filesystem::exists(recDir));
 }
+TEST(ControlPlaneIntegrationTest, FramedagLocalVideoImportProxyAndCleanup) {
+    TempDir tmpDir("framedag_cp_local_video");
+    ASSERT_TRUE(tmpDir.valid());
+
+    struct CapturedEdgeRequest {
+        std::string method;
+        std::string target;
+        std::string body;
+        std::string auth;
+    };
+    std::mutex edgeMu;
+    std::vector<CapturedEdgeRequest> edgeRequests;
+    std::atomic<bool> failStreamingIn{false};
+    std::atomic<int> sessionCreateCount{0};
+
+    LoopbackHttpServer edgeServer([&](const HttpRequestView& req) -> HttpResponseSpec {
+        {
+            std::lock_guard<std::mutex> lock(edgeMu);
+            edgeRequests.push_back({req.method, req.target, req.body, req.header("Authorization")});
+        }
+        if (req.method == "POST" && req.target == "/v1/sessions") {
+            sessionCreateCount.fetch_add(1);
+            return makeJsonResponse(200, R"({"_id":"sess_mock_1","name":"mock"})");
+        }
+        if (req.method == "POST" && req.target.find("/streaming-ins") != std::string::npos) {
+            if (failStreamingIn.load()) {
+                return makeJsonResponse(500, R"({"error":"mock streaming failure"})");
+            }
+            return makeJsonResponse(
+                200,
+                R"({"id":"sin_mock_1","type":"forward","info":{"type":"streaming"},"media":{"tracks":[]}})");
+        }
+        if (req.method == "POST" && req.target.find("/platform-sources") != std::string::npos) {
+            return makeJsonResponse(201, R"({"id":"sub_mock_1"})");
+        }
+        if (req.method == "GET" && req.target.find("/platform-sources") != std::string::npos) {
+            return makeJsonResponse(200, "[]");
+        }
+        if (req.method == "DELETE" && req.target.find("/media-streams/") != std::string::npos) {
+            return makeTextResponse(200, "MediaStream deleted");
+        }
+        if (req.method == "DELETE" && req.target.rfind("/v1/sessions/", 0) == 0) {
+            return makeTextResponse(200, "MediaSession deleted");
+        }
+        return makeJsonResponse(404, R"({"error":"not_found"})");
+    });
+    ASSERT_TRUE(edgeServer.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.framedagManagementUrl = edgeServer.baseUrl();
+    cfg.framedagApiKey = "test-edge-key";
+    cfg.mediaInputPolicy = "framedag_only";
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+
+    framedag_cp::WorkerRecord worker;
+    worker.id = "platform-1";
+    worker.host = "127.0.0.1";
+    worker.grpcPort = 0;
+    ASSERT_TRUE(cp.store().upsertWorker(worker));
+
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+    ASSERT_FALSE(token.empty());
+
+    // 1. Upload bytes through Platform -> FrameDAG session + streaming-in + platform-source.
+    const std::string fakeVideo = "fake-webm-video-bytes-0123456789";
+    auto importRes = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"id", "str_fd_local"},
+                        {"name", "Local Demo Clip"},
+                        {"filename", "demo.webm"},
+                        {"contentBase64", framedag_auth::base64Encode(fakeVideo)},
+                        {"workerId", "platform-1"}})
+            .dump(),
+        token);
+    ASSERT_EQ(importRes.status, 201) << importRes.body;
+    auto imported = nlohmann::json::parse(importRes.body);
+    EXPECT_EQ(imported.value("id", ""), "str_fd_local");
+    EXPECT_EQ(imported.value("sessionId", ""), "sess_mock_1");
+    EXPECT_EQ(imported.value("streamingInId", ""), "sin_mock_1");
+    EXPECT_TRUE(imported.value("createdSession", false));
+    ASSERT_TRUE(imported.contains("stream"));
+    EXPECT_EQ(imported["stream"].value("protocol", ""), "framedag");
+    EXPECT_EQ(imported["stream"].value("uri", ""),
+              "framedag://default/sess_mock_1/sin_mock_1");
+    ASSERT_TRUE(imported["stream"].contains("source"));
+    EXPECT_EQ(imported["stream"]["source"].value("mediaStreamId", ""), "sin_mock_1");
+    EXPECT_TRUE(imported["stream"]["source"]["tracks"].value("video", false));
+    EXPECT_TRUE(imported["stream"]["source"]["tracks"].value("audio", false));
+    ASSERT_TRUE(imported["stream"].contains("extra"));
+    EXPECT_TRUE(imported["stream"]["extra"]["framedag"].value("managedStreamingIn", false));
+
+    {
+        std::lock_guard<std::mutex> lock(edgeMu);
+        bool sawSession = false;
+        bool sawStreamingIn = false;
+        bool sawPlatformSource = false;
+        for (const auto& r : edgeRequests) {
+            EXPECT_EQ(r.auth, "Bearer test-edge-key");
+            if (r.method == "POST" && r.target == "/v1/sessions") {
+                sawSession = true;
+                auto body = nlohmann::json::parse(r.body);
+                EXPECT_EQ(body.value("name", ""), "Local Demo Clip");
+            }
+            if (r.method == "POST" && r.target == "/v1/sessions/sess_mock_1/streaming-ins") {
+                sawStreamingIn = true;
+                auto body = nlohmann::json::parse(r.body);
+                EXPECT_EQ(body.value("filename", ""), "demo.webm");
+                EXPECT_EQ(body.value("transportProtocol", ""), "tcp");
+                auto decoded = framedag_auth::base64Decode(body.value("contentBase64", ""));
+                ASSERT_TRUE(decoded.has_value());
+                EXPECT_EQ(*decoded, fakeVideo);
+            }
+            if (r.method == "POST" && r.target == "/v1/sessions/sess_mock_1/platform-sources") {
+                sawPlatformSource = true;
+                auto body = nlohmann::json::parse(r.body);
+                EXPECT_EQ(body.value("targetAgentId", ""), "platform-1");
+                EXPECT_EQ(body.value("media", nlohmann::json::object())
+                              .value("video", nlohmann::json::object())
+                              .value("from", ""),
+                          "sin_mock_1");
+                EXPECT_EQ(body.value("media", nlohmann::json::object())
+                              .value("audio", nlohmann::json::object())
+                              .value("from", ""),
+                          "sin_mock_1");
+            }
+        }
+        EXPECT_TRUE(sawSession);
+        EXPECT_TRUE(sawStreamingIn);
+        EXPECT_TRUE(sawPlatformSource);
+    }
+
+    // 2. Explicit sessionId + url path bypasses session creation.
+    auto urlRes = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"id", "str_fd_url"},
+                        {"sessionId", "sess_mock_1"},
+                        {"url", "/shared/videos/sample.webm"},
+                        {"workerId", "platform-1"}})
+            .dump(),
+        token);
+    ASSERT_EQ(urlRes.status, 201) << urlRes.body;
+    auto urlImported = nlohmann::json::parse(urlRes.body);
+    EXPECT_FALSE(urlImported.value("createdSession", true));
+    EXPECT_EQ(sessionCreateCount.load(), 1);
+    {
+        std::lock_guard<std::mutex> lock(edgeMu);
+        bool sawUrlStreamingIn = false;
+        for (const auto& r : edgeRequests) {
+            if (r.method == "POST" && r.target == "/v1/sessions/sess_mock_1/streaming-ins") {
+                auto body = nlohmann::json::parse(r.body);
+                if (body.value("url", "") == "/shared/videos/sample.webm") {
+                    sawUrlStreamingIn = true;
+                    EXPECT_FALSE(body.contains("contentBase64"));
+                }
+            }
+        }
+        EXPECT_TRUE(sawUrlStreamingIn);
+    }
+
+    // 3. Validation errors.
+    auto missing = httpCall(port, http::verb::post, "/v1/framedag/local-video", "{}", token);
+    EXPECT_EQ(missing.status, 400) << missing.body;
+    EXPECT_EQ(nlohmann::json::parse(missing.body).value("error", ""), "missing_video_source");
+    auto tracks = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"url", "/tmp/a.webm"},
+                        {"tracks", {{"video", false}, {"audio", false}}}})
+            .dump(),
+        token);
+    EXPECT_EQ(tracks.status, 400) << tracks.body;
+    EXPECT_EQ(nlohmann::json::parse(tracks.body).value("error", ""), "tracks_required");
+    auto badB64 = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"filename", "x.webm"}, {"contentBase64", "***not-base64***"}}).dump(),
+        token);
+    EXPECT_EQ(badB64.status, 400) << badB64.body;
+    EXPECT_EQ(nlohmann::json::parse(badB64.body).value("error", ""), "invalid_base64");
+
+    // 4. Failed streaming-in cleans up a platform-created session.
+    failStreamingIn.store(true);
+    auto failed = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"filename", "bad.webm"}, {"contentBase64", framedag_auth::base64Encode("x")},
+                        {"workerId", "platform-1"}})
+            .dump(),
+        token);
+    EXPECT_EQ(failed.status, 502) << failed.body;
+    EXPECT_EQ(nlohmann::json::parse(failed.body).value("error", ""),
+              "framedag_streaming_in_failed");
+    failStreamingIn.store(false);
+    {
+        std::lock_guard<std::mutex> lock(edgeMu);
+        bool sawRollbackDelete = false;
+        bool sawFailedStreamCreate = false;
+        for (const auto& r : edgeRequests) {
+            if (r.method == "POST" && r.target == "/v1/sessions") {
+                if (nlohmann::json::parse(r.body).value("name", "") == "bad.webm") {
+                    sawFailedStreamCreate = true;
+                }
+            }
+            if (r.method == "DELETE" && r.target.rfind("/v1/sessions/", 0) == 0) {
+                sawRollbackDelete = true;
+            }
+        }
+        EXPECT_TRUE(sawFailedStreamCreate);
+        EXPECT_TRUE(sawRollbackDelete);
+    }
+
+    // 5. Deleting an imported stream stops subscriptions, media stream and owned session.
+    auto delRes = httpCall(port, http::verb::delete_, "/v1/streams/str_fd_local", "", token);
+    ASSERT_EQ(delRes.status, 200) << delRes.body;
+    {
+        std::lock_guard<std::mutex> lock(edgeMu);
+        bool sawDeleteMedia = false;
+        int sessionDeletes = 0;
+        for (const auto& r : edgeRequests) {
+            if (r.method == "DELETE" &&
+                r.target == "/v1/sessions/sess_mock_1/media-streams/sin_mock_1") {
+                sawDeleteMedia = true;
+            }
+            if (r.method == "DELETE" && r.target == "/v1/sessions/sess_mock_1") {
+                ++sessionDeletes;
+            }
+        }
+        EXPECT_TRUE(sawDeleteMedia);
+        EXPECT_GE(sessionDeletes, 1);
+    }
+}

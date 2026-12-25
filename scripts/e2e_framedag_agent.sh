@@ -103,27 +103,34 @@ sleep 1
 KEY="${FRAMEDAG_BOOTSTRAP_API_KEY}"
 MGMT="http://127.0.0.1:${FRAMEDAG_EDGE_API_PORT}"
 CP="http://127.0.0.1:${CP_PORT}"
-SESSION_JSON="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
-  -d '{"name":"e2e-session"}' "${MGMT}/v1/sessions")"
-SESSION_ID="$(printf '%s' "${SESSION_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["_id"])')"
-
-echo "[4/8] Starting framedag streaming-in publisher (session=${SESSION_ID})"
-STREAM_JSON="$(curl -fsS -m 15 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
-  -d "{\"url\":\"${MEDIA_FILE}\",\"transportProtocol\":\"tcp\"}" \
-  "${MGMT}/v1/sessions/${SESSION_ID}/streaming-ins")"
-SRC_STREAM_ID="$(printf '%s' "${STREAM_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')"
-sleep 0.5
-
 TOKEN_JSON="$(curl -fsS -m 10 -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"e2e-pass"}' "${CP}/v1/auth/login")"
 TOKEN="$(printf '%s' "${TOKEN_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["accessToken"])')"
 
-echo "[5/8] Creating platform framedag stream and starting subscription"
-curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
-  -d "{\"id\":\"str_fd_e2e\",\"name\":\"FrameDAG camera\",\"protocol\":\"framedag\",\"ingestMode\":\"gateway\",\"lifecycleMode\":\"always_on\",\"workerId\":\"platform-1\",\"source\":{\"type\":\"framedag\",\"instanceId\":\"default\",\"sessionId\":\"${SESSION_ID}\",\"mediaStreamId\":\"${SRC_STREAM_ID}\",\"tracks\":{\"video\":true,\"audio\":true}}}" \
-  "${CP}/v1/streams" >/dev/null
-curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -X POST "${CP}/v1/streams/str_fd_e2e/start" >/dev/null
+echo "[4/8] Importing local video via Platform -> FrameDAG upload/session/streaming-in"
+python3 - "${MEDIA_FILE}" "${FRAMEDAG_PID_DIR}/import_local_video.json" <<'PY'
+import base64, json, sys
+data = open(sys.argv[1], "rb").read()
+payload = {
+    "id": "str_fd_e2e",
+    "name": "FrameDAG camera",
+    "filename": "e2e.webm",
+    "contentBase64": base64.b64encode(data).decode("ascii"),
+    "workerId": "platform-1",
+    "transportProtocol": "tcp",
+    "autoStart": True,
+}
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    json.dump(payload, out)
+PY
+IMPORT_JSON="$(curl -fsS -m 60 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  --data-binary @"${FRAMEDAG_PID_DIR}/import_local_video.json" "${CP}/v1/framedag/local-video")"
+SESSION_ID="$(printf '%s' "${IMPORT_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sessionId"])')"
+SRC_STREAM_ID="$(printf '%s' "${IMPORT_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["mediaStreamId"])')"
+printf '%s' "${IMPORT_JSON}" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d.get("createdSession") and d["stream"]["protocol"]=="framedag" and d["stream"]["extra"]["framedag"]["managedStreamingIn"], d'
 
+echo "[5/8] Verifying imported framedag stream and subscription"
+# Stream is created and started by /v1/framedag/local-video; just wait until it is online.
 ONLINE=0
 for i in $(seq 1 60); do
   STATUS_JSON="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOKEN}" "${CP}/v1/streams/str_fd_e2e")"
@@ -228,11 +235,15 @@ AGENT_STATUS="$("${FRAMEDAG_PID_DIR}/agent_query" "127.0.0.1:${FRAMEDAG_PLATFORM
 echo "    ${AGENT_STATUS}"
 printf '%s' "${AGENT_STATUS}" | python3 -c 'import sys,re;t=sys.stdin.read();m=re.search(r"video=(\d+)\s+audio=(\d+)",t);assert m and int(m.group(1))>0 and int(m.group(2))>0, t'
 
-echo "[8/8] Verifying strict-mode rejection, reconciler drift replacement, and subscription cleanup"
+echo "[8/8] Verifying strict-mode rejection, local-video validation, reconciler drift replacement, and subscription cleanup"
 HTTP_CODE="$(curl -sS -m 10 -o "${FRAMEDAG_PID_DIR}/reject.json" -w '%{http_code}' \
   -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
   -d '{"id":"str_local","name":"local","protocol":"rtsp","uri":"rtsp://127.0.0.1/x"}' "${CP}/v1/streams")"
 [[ "${HTTP_CODE}" == "422" ]] || { echo "Expected 422 for local input in framedag_only, got ${HTTP_CODE}" >&2; exit 1; }
+HTTP_CODE="$(curl -sS -m 10 -o "${FRAMEDAG_PID_DIR}/reject-local-video.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d '{}' "${CP}/v1/framedag/local-video")"
+[[ "${HTTP_CODE}" == "400" ]] || { echo "Expected 400 for missing local-video source, got ${HTTP_CODE}" >&2; exit 1; }
 # Create a second publisher stream in the same media session and repoint the platform
 # source to it; the control-plane reconciler must replace the subscription.
 STREAM2_JSON="$(curl -fsS -m 15 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
@@ -255,7 +266,7 @@ if [[ "${REPLACED}" != "1" ]]; then
   echo "Reconciler did not replace subscription on source drift: ${SUBS}" >&2
   exit 1
 fi
-echo "    reconciler replaced platform-source subscription (sin_1 -> ${SRC_STREAM2_ID})"
+echo "    reconciler replaced platform-source subscription (${SRC_STREAM_ID} -> ${SRC_STREAM2_ID})"
 curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -X POST "${CP}/v1/streams/str_fd_e2e/stop" >/dev/null
 sleep 0.5
 SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/sessions/${SESSION_ID}/platform-sources")"
