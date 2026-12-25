@@ -52,20 +52,20 @@ const NAV_GROUPS = [
     ],
   },
   {
-    label: 'Build & Operate',
+    label: 'Algorithm Development',
     items: [
-      { id: 'studio', label: 'Pipeline Studio', icon: GitBranch },
-      { id: 'training', label: 'Training', icon: GraduationCap },
-      { id: 'models', label: 'Models', icon: Box },
-      { id: 'media', label: 'Media Library', icon: Film },
-      { id: 'reconstruction', label: '3D Reconstruction', icon: Cuboid },
+      { id: 'training', label: 'Model Training', icon: GraduationCap },
+      { id: 'models', label: 'Model Library', icon: Box },
+      { id: 'studio', label: 'Inference Orchestration', icon: GitBranch },
     ],
   },
   {
-    label: 'Observe',
+    label: 'Operations & Assets',
     items: [
       { id: 'monitor', label: 'Live Monitor', icon: Video },
       { id: 'events', label: 'Events & Hard Examples', icon: TriangleAlert },
+      { id: 'media', label: 'Media Library', icon: Film },
+      { id: 'reconstruction', label: '3D Reconstruction', icon: Cuboid },
     ],
   },
   {

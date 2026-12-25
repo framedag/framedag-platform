@@ -160,7 +160,7 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
             </Button>
             <Button size="sm" onClick={() => onNavigate('studio')}>
               <GitBranch className="size-3.5" />
-              {t('Open Pipeline Studio')}
+              {t('Open Inference Orchestration')}
             </Button>
           </>
         }
@@ -214,11 +214,11 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
                     <TableCell colSpan={5} className="py-4">
                       <EmptyState
                         compact
-                        title={t('No deployments yet. Deploy one from Pipeline Studio.')}
+                        title={t('No deployments yet. Deploy one from Inference Orchestration.')}
                         action={
                           <Button size="sm" variant="outline" onClick={() => onNavigate('studio')}>
                             <GitBranch className="size-3.5" />
-                            {t('Open Pipeline Studio')}
+                            {t('Open Inference Orchestration')}
                           </Button>
                         }
                       />

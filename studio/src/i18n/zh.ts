@@ -1346,6 +1346,15 @@ export const zh: Record<string, string> = {
   "not_matched": "策略未匹配",
   "awaiting_motion_or_trigger": "等待运动或触发",
   "outside_policy": "不在策略时间窗内",
+  "Algorithm Development": "算法开发",
+  "Operations & Assets": "运行与资产",
+  "Model Training": "模型训练",
+  "Inference Orchestration": "推理编排",
+  "From dataset to registered model: prepare data, train models and publish them to the Model Library": "从数据集到模型注册：准备数据、执行训练，并将模型发布到模型库",
+  "Compose inference pipelines with typed operators, debug single frames and deploy to streams": "使用类型化算子编排推理流程，支持单帧调试与视频流部署",
+  "The trained model is automatically registered in the Model Library and can be used by inference nodes in Inference Orchestration": "训练完成后模型会自动注册到模型库，并可在推理编排中作为推理节点使用",
+  "Open Inference Orchestration": "打开推理编排",
+  "No deployments yet. Deploy one from Inference Orchestration.": "暂无部署任务，请前往「推理编排」一键部署。",
 }
 
 export default zh

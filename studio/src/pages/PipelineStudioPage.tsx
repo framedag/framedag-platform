@@ -1530,8 +1530,8 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   return (
     <div className="space-y-6">
       <PageHeader
-        title={t('DAG Pipeline Studio')}
-        description={t('Compose typed operator nodes and debug single frames')}
+        title={t('Inference Orchestration')}
+        description={t('Compose inference pipelines with typed operators, debug single frames and deploy to streams')}
         actions={
           <>
             <Select

@@ -219,8 +219,8 @@ export function TrainingPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title={t('Training Workflows')}
-        description={t('Dataset → classification training → metrics/model registration → deploy inference workflow')}
+        title={t('Model Training')}
+        description={t('From dataset to registered model: prepare data, train models and publish them to the Model Library')}
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -306,7 +306,7 @@ export function TrainingPage() {
               <Play className="h-4 w-4" /> {t('New Classification Training Job')}
             </CardTitle>
             <CardDescription>
-              {t('The trained model is automatically registered in the model library and can be used by inference nodes in Pipeline Studio')}
+              {t('The trained model is automatically registered in the Model Library and can be used by inference nodes in Inference Orchestration')}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
