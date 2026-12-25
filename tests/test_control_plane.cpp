@@ -905,7 +905,7 @@ TEST(ControlPlaneIntegrationTest, ApiValidationScopesCrudAndNoWorkerPaths) {
               400);
     EXPECT_EQ(jsonBody(http::verb::post, "/v1/models", nlohmann::json::object(), token).status, 400);
     EXPECT_EQ(jsonBody(http::verb::post, "/v1/models",
-                       {{"name", "bad-rt"}, {"contentBase64", "AAAA"}, {"runtime", "bogus"}},
+                       {{"name", "bad-rt"}, {"contentBase64", "AAAA"}, {"runtime", "bad runtime"}},
                        token).status, 400);
     EXPECT_EQ(jsonBody(http::verb::post, "/v1/models",
                        {{"name", "bad-prec"}, {"contentBase64", "AAAA"}, {"precision", "int3"}},

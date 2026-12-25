@@ -16,7 +16,7 @@
 
 #include "framedag_operator.h"
 
-namespace framedag_infer {
+namespace framedag_sdk::inference {
 
 void copyErr(char* errBuf, size_t len, std::string_view msg);
 char* dupCString(std::string_view s);
@@ -72,4 +72,4 @@ void appendInferenceRun(nlohmann::json& ann,
                         const std::string& modelId = "",
                         const std::string& modelPath = "");
 
-} // namespace framedag_infer
+} // namespace framedag_sdk::inference

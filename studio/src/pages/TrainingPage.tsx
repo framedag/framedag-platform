@@ -221,7 +221,7 @@ export function TrainingPage() {
             <GraduationCap className="h-6 w-6" /> {t('Training Workflows')}
           </h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            {t('Dataset → LibTorch classification training → metrics/model registration → deploy as torch.classifier inference workflow')}
+            {t('Dataset → classification training → metrics/model registration → deploy inference workflow')}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -295,10 +295,10 @@ export function TrainingPage() {
         <Card className="xl:col-span-7">
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
-              <Play className="h-4 w-4" /> {t('New LibTorch Training Job')}
+              <Play className="h-4 w-4" /> {t('New Classification Training Job')}
             </CardTitle>
             <CardDescription>
-              {t('The trained model is automatically registered in the model library and can be used with the torch.classifier node in Pipeline Studio')}
+              {t('The trained model is automatically registered in the model library and can be used by inference nodes in Pipeline Studio')}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -365,7 +365,7 @@ export function TrainingPage() {
               </Button>
             </div>
             <div className="rounded-md border bg-muted/30 p-3 text-[11px] text-muted-foreground">
-              {t('Default training workflow: dataset.version → dataset.split → torch.classifier / torch.cross_entropy / torch.adamw → train.fit → torch.evaluate → model.register')}
+              {t('Default training workflow: dataset.version → dataset.split → model.classifier / train.cross_entropy / train.adamw → train.fit → train.evaluate → model.register')}
             </div>
           </CardContent>
         </Card>
@@ -374,7 +374,7 @@ export function TrainingPage() {
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base">{t('Training Jobs')} ({jobs.length})</CardTitle>
-          <CardDescription>{t('Executed by the standalone framedag_trainer process using LibTorch with auto-refreshed progress')}</CardDescription>
+          <CardDescription>{t('Executed by the configured external trainer backend with auto-refreshed progress')}</CardDescription>
         </CardHeader>
         <CardContent className="p-0">
           <Table>

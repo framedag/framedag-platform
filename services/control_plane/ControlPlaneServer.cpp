@@ -106,11 +106,11 @@ nlohmann::json buildDefaultTrainingWorkflow(const nlohmann::json& cfg) {
              {{"id", "split"}, {"type", "dataset.split"},
               {"inputs", {{"val_ratio", c.value("valRatio", c.value("val_ratio", 0.2))},
                           {"seed", c.value("seed", 42)}}}},
-             {{"id", "model"}, {"type", "torch.classifier"},
-              {"inputs", {{"architecture", c.value("architecture", std::string("small_cnn_classifier"))},
+             {{"id", "model"}, {"type", "model.classifier"},
+              {"inputs", {{"architecture", c.value("architecture", std::string("default"))},
                           {"input_size", c.value("inputSize", c.value("input_size", 32))}}}},
-             {{"id", "loss"}, {"type", "torch.cross_entropy"}, {"inputs", empty}},
-             {{"id", "optimizer"}, {"type", "torch.adamw"},
+             {{"id", "loss"}, {"type", "train.cross_entropy"}, {"inputs", empty}},
+             {{"id", "optimizer"}, {"type", "train.adamw"},
               {"inputs", {{"lr", c.value("learningRate", c.value("learning_rate", 0.001))},
                           {"weight_decay", c.value("weightDecay", c.value("weight_decay", 0.0001))}}}},
              {{"id", "train"}, {"type", "train.fit"},
@@ -118,7 +118,7 @@ nlohmann::json buildDefaultTrainingWorkflow(const nlohmann::json& cfg) {
                           {"batch_size", c.value("batchSize", c.value("batch_size", 16))},
                           {"seed", c.value("seed", 42)},
                           {"device", c.value("device", std::string("auto"))}}}},
-             {{"id", "evaluate"}, {"type", "torch.evaluate"}, {"inputs", empty}},
+             {{"id", "evaluate"}, {"type", "train.evaluate"}, {"inputs", empty}},
              {{"id", "publish"}, {"type", "model.register"},
               {"inputs", {{"name", c.value("modelName", std::string("trained-classifier"))}}}},
          })},
@@ -446,8 +446,115 @@ nlohmann::json protoEventToPublicJson(const framedag::common::FrameDAGEvent& e)
     };
 }
 
+struct PackManifestDoc {
+    std::filesystem::path path;
+    std::filesystem::path packDir;
+    nlohmann::json json;
+};
+
+std::vector<PackManifestDoc> loadPackManifestDocs() {
+    std::vector<PackManifestDoc> docs;
+    const char* env = std::getenv("FRAMEDAG_PACK_MANIFESTS");
+    if (!env || !*env) return docs;
+    std::string_view text(env);
+    while (!text.empty()) {
+        const size_t sep = text.find(':');
+        const std::string entry(text.substr(0, sep));
+        if (!entry.empty()) {
+            std::filesystem::path path(entry);
+            std::ifstream ifs(path);
+            if (ifs) {
+                auto doc = nlohmann::json::parse(ifs, nullptr, false);
+                if (!doc.is_discarded() && doc.is_object()) {
+                    PackManifestDoc item;
+                    item.path = std::filesystem::absolute(path);
+                    item.packDir = item.path.parent_path();
+                    item.json = std::move(doc);
+                    docs.push_back(std::move(item));
+                }
+            }
+        }
+        if (sep == std::string_view::npos) break;
+        text.remove_prefix(sep + 1);
+    }
+    return docs;
+}
+
+std::optional<nlohmann::json> resolveModelBindingToken(const std::string& expr,
+                                                       const nlohmann::json& mdl,
+                                                       const std::string& bindingRuntime) {
+    if (expr.empty() || expr[0] != '$') return nlohmann::json(expr);
+    const std::string token = expr.substr(1);
+    auto nonEmptyString = [&](const char* key) -> std::optional<nlohmann::json> {
+        if (!mdl.contains(key) || !mdl[key].is_string()) return std::nullopt;
+        const auto value = mdl[key].get<std::string>();
+        if (value.empty()) return std::nullopt;
+        return value;
+    };
+    if (token == "path") return nonEmptyString("filePath");
+    if (token == "runtime") return nonEmptyString("runtime");
+    if (token == "framework") return nonEmptyString("framework");
+    if (token == "task") return nonEmptyString("task");
+    if (token == "device") return nonEmptyString("device");
+    if (token == "precision") return nonEmptyString("precision");
+    if (token == "executionBackend") {
+        const std::string runtime = mdl.value("runtime", std::string());
+        const std::string device = mdl.value("device", std::string("cpu"));
+        if (runtime.empty() || runtime == bindingRuntime) {
+            return device.empty() ? std::nullopt : std::optional<nlohmann::json>(device);
+        }
+        return runtime;
+    }
+    if (token == "labels") {
+        if (!mdl.contains("labels") || !mdl["labels"].is_array()) return std::nullopt;
+        if (mdl["labels"].empty()) return std::nullopt;
+        return nlohmann::json(mdl["labels"]);
+    }
+    if (token == "labelCount") {
+        if (!mdl.contains("labels") || !mdl["labels"].is_array() || mdl["labels"].empty()) {
+            return std::nullopt;
+        }
+        return static_cast<int64_t>(mdl["labels"].size());
+    }
+    if (token == "backendOptions") {
+        if (!mdl.contains("backendOptions") || !mdl["backendOptions"].is_object() ||
+            mdl["backendOptions"].empty()) {
+            return std::nullopt;
+        }
+        return nlohmann::json(mdl["backendOptions"]);
+    }
+    if (token.rfind("backendOptions.", 0) == 0) {
+        const std::string key = token.substr(std::string("backendOptions.").size());
+        if (!mdl.contains("backendOptions") || !mdl["backendOptions"].is_object()) {
+            return std::nullopt;
+        }
+        const auto& opts = mdl["backendOptions"];
+        auto it = opts.find(key);
+        if (it == opts.end() || it->is_null()) return std::nullopt;
+        return nlohmann::json(*it);
+    }
+    return std::nullopt;
+}
+
 nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
     if (!dag.is_object() || !dag.contains("nodes") || !dag["nodes"].is_array()) return dag;
+    const auto manifests = loadPackManifestDocs();
+    if (manifests.empty()) return dag;
+    std::unordered_map<std::string, std::pair<nlohmann::json, std::string>> bindings;
+    for (const auto& doc : manifests) {
+        if (!doc.json.contains("operators") || !doc.json["operators"].is_array()) continue;
+        for (const auto& op : doc.json["operators"]) {
+            if (!op.is_object() || !op.contains("modelBinding") ||
+                !op["modelBinding"].is_object()) {
+                continue;
+            }
+            const std::string id = op.value("id", "");
+            if (id.empty()) continue;
+            bindings[id] = {op["modelBinding"],
+                            op["modelBinding"].value("runtime", std::string())};
+        }
+    }
+    if (bindings.empty()) return dag;
     for (auto& n : dag["nodes"]) {
         if (!n.is_object() || !n.contains("inputs") || !n["inputs"].is_object()) continue;
         auto& cfg = n["inputs"];
@@ -455,54 +562,15 @@ nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
         auto mdl = store.findModel(cfg["model_id"].get<std::string>());
         if (!mdl) continue;
         const std::string type = n.value("type", "");
-        const std::string runtime = mdl->value("runtime", "onnxruntime");
-        const std::string device = mdl->value("device", "cpu");
-        const std::string precision = mdl->value("precision", "fp32");
-        const nlohmann::json options = mdl->value("backendOptions", nlohmann::json::object());
-        if (type.rfind("ort.", 0) == 0) {
-            if (!cfg.contains("backend")) {
-                cfg["backend"] = (runtime.empty() || runtime == "onnxruntime") ? device : runtime;
-            }
-            if (!cfg.contains("precision")) cfg["precision"] = precision;
-            if (!cfg.contains("backend_options") && options.is_object() && !options.empty()) {
-                cfg["backend_options"] = options;
-            }
-        } else if (type.rfind("ov.", 0) == 0) {
-            if (!cfg.contains("device")) cfg["device"] = device;
-            if (!cfg.contains("precision")) cfg["precision"] = precision;
-            if (!cfg.contains("backend_options") && options.is_object() && !options.empty()) {
-                cfg["backend_options"] = options;
-            }
-        } else if (type.rfind("torch.", 0) == 0) {
-            const auto labels = mdl->value("labels", nlohmann::json::array());
-            if (!cfg.contains("labels")) cfg["labels"] = labels;
-            if (!cfg.contains("num_classes") && labels.is_array() && !labels.empty()) {
-                cfg["num_classes"] = labels.size();
-            }
-            if (!cfg.contains("architecture") && options.is_object()) {
-                cfg["architecture"] = options.value("architecture", std::string("small_cnn_classifier"));
-            }
-            if (!cfg.contains("input_size") && options.is_object()) {
-                cfg["input_size"] = options.value("inputSize", 32);
-            }
-            if (!cfg.contains("model_path")) cfg["model_path"] = mdl->value("filePath", "");
-            if (!cfg.contains("device")) cfg["device"] = device;
-        } else if (type.rfind("trt.", 0) == 0) {
-            if (!cfg.contains("precision")) cfg["precision"] = precision;
-            if (options.is_object()) {
-                if (!cfg.contains("backend_options") && !options.empty()) {
-                    cfg["backend_options"] = options;
-                }
-                if (!cfg.contains("device_id") && options.contains("device_id")) {
-                    cfg["device_id"] = options["device_id"];
-                }
-                if (!cfg.contains("workspace_mb") && options.contains("workspace_mb")) {
-                    cfg["workspace_mb"] = options["workspace_mb"];
-                }
-                if (!cfg.contains("cache_dir") && options.contains("cache_dir")) {
-                    cfg["cache_dir"] = options["cache_dir"];
-                }
-            }
+        auto it = bindings.find(type);
+        if (it == bindings.end()) continue;
+        const auto& binding = it->second.first;
+        const std::string& bindingRuntime = it->second.second;
+        if (!binding.contains("inputs") || !binding["inputs"].is_object()) continue;
+        for (const auto& [inputName, expr] : binding["inputs"].items()) {
+            if (cfg.contains(inputName) || !expr.is_string()) continue;
+            auto value = resolveModelBindingToken(expr.get<std::string>(), *mdl, bindingRuntime);
+            if (value) cfg[inputName] = *value;
         }
     }
     return dag;
@@ -978,9 +1046,48 @@ void ControlPlaneServer::stop() {
     m_ioc.reset();
 }
 
-std::string ControlPlaneServer::trainerBinaryPath() const {
+std::string ControlPlaneServer::trainerBinaryPath(const std::string& requestedRuntime) const {
     const char* env = std::getenv("FRAMEDAG_TRAINER_BIN");
     if (env && *env) return env;
+    struct TrainerEntry {
+        std::string runtime;
+        std::string framework;
+        std::string binary;
+    };
+    std::vector<TrainerEntry> trainers;
+    for (const auto& doc : loadPackManifestDocs()) {
+        if (!doc.json.contains("trainer") || !doc.json["trainer"].is_object()) continue;
+        const auto& trainer = doc.json["trainer"];
+        const std::string binaryRel = trainer.value("binary", std::string());
+        if (binaryRel.empty()) continue;
+        const std::filesystem::path binary =
+            doc.packDir / "build" / std::filesystem::path(binaryRel);
+        trainers.push_back({trainer.value("runtime", std::string()),
+                            trainer.value("framework", std::string()),
+                            binary.string()});
+    }
+    if (!trainers.empty()) {
+        const TrainerEntry* chosen = nullptr;
+        if (!requestedRuntime.empty()) {
+            for (const auto& t : trainers) {
+                if (t.runtime == requestedRuntime || t.framework == requestedRuntime) {
+                    chosen = &t;
+                    break;
+                }
+            }
+        }
+        if (!chosen) {
+            for (const auto& t : trainers) {
+                std::error_code ec;
+                if (std::filesystem::exists(t.binary, ec)) {
+                    chosen = &t;
+                    break;
+                }
+            }
+        }
+        if (!chosen) chosen = &trainers.front();
+        return chosen->binary;
+    }
     std::error_code ec;
     const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (ec) return {};
@@ -992,7 +1099,13 @@ std::string ControlPlaneServer::trainerBinaryPath() const {
 bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
                                               pid_t& pidOut,
                                               std::string& errorOut) {
-    const std::string trainer = trainerBinaryPath();
+    std::string requestedRuntime = job.value("trainerRuntime", std::string());
+    if (requestedRuntime.empty() && job.contains("config") && job["config"].is_object()) {
+        requestedRuntime = job["config"].value(
+            "trainerRuntime",
+            job["config"].value("runtime", std::string()));
+    }
+    const std::string trainer = trainerBinaryPath(requestedRuntime);
     if (trainer.empty() || !std::filesystem::exists(trainer)) {
         errorOut = "trainer binary not found (set FRAMEDAG_TRAINER_BIN or install a training pack)";
         return false;
@@ -3884,11 +3997,11 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
     if (rc.req.method() == http::verb::post && rc.path == "/v1/models") {
         if (!rc.requireScope("models:write")) return true;
         const std::string modelId = "mdl_" + framedag_auth::randomHex(6);
-        std::string name = "model.onnx";
+        std::string name = "model.bin";
         std::string version = "v1";
         std::string task = "detect";
-        std::string framework = "onnx";
-        std::string runtime = "onnxruntime";
+        std::string framework = "generic";
+        std::string runtime = "other";
         std::string device = "cpu";
         std::string precision = "fp32";
         nlohmann::json backendOptions = nlohmann::json::object();
@@ -3962,11 +4075,14 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
         device = lowerStr(device);
         precision = lowerStr(precision);
         framework = lowerStr(framework);
-        static const std::set<std::string> kRuntimes = {
-            "onnxruntime", "tensorrt", "openvino", "libtorch", "executorch",
-            "tflite", "ncnn", "mnn", "tvm", "other"};
-        if (!kRuntimes.count(runtime)) {
+        static const std::regex kRuntimeRe("^[a-z0-9][a-z0-9._-]{0,31}$");
+        if (!std::regex_match(runtime, kRuntimeRe)) {
             rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_runtime"}}, rc.cors));
+            return true;
+        }
+        if (framework.empty()) framework = "generic";
+        if (!std::regex_match(framework, kRuntimeRe)) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_framework"}}, rc.cors));
             return true;
         }
         static const std::set<std::string> kPrecisions = {
@@ -3983,8 +4099,17 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
             return true;
         }
 
+        std::string ext = std::filesystem::path(name).extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        const bool validExt = ext.size() >= 2 && ext.size() <= 16 && ext[0] == '.' &&
+                              std::all_of(ext.begin() + 1, ext.end(), [](unsigned char c) {
+                                  return std::isalnum(c) != 0;
+                              });
+        if (!validExt) ext = ".bin";
         const std::string filePath =
-            (std::filesystem::path(m_cfg.dataDir) / "models" / (modelId + ".onnx")).string();
+            (std::filesystem::path(m_cfg.dataDir) / "models" / (modelId + ext)).string();
         if (!writeFileBytes(filePath, rawBytes.data(), rawBytes.size())) {
             rc.send(makeJsonResp(http::status::internal_server_error,
                               {{"error", "failed_to_save_model"}}, rc.cors));
@@ -4069,12 +4194,11 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
             }
             nlohmann::json body;
             if (!rc.parseBody(body)) return true;
-            const std::string modelRuntime = mdl->value("runtime", "onnxruntime");
+            const std::string modelRuntime = mdl->value("runtime", "other");
             const std::string modelDevice = mdl->value("device", "cpu");
             const std::string defaultBackend =
-                (modelRuntime.empty() || modelRuntime == "onnxruntime")
-                    ? (modelDevice.empty() ? "cpu" : modelDevice)
-                    : modelRuntime;
+                !modelDevice.empty() ? modelDevice
+                                     : (modelRuntime.empty() ? std::string("cpu") : modelRuntime);
             const std::string requestedBackend = body.value("backend", defaultBackend);
             nlohmann::json backendOptions =
                 body.contains("backendOptions")
@@ -4615,6 +4739,9 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
                                       : buildDefaultTrainingWorkflow(config);
         const std::string modelName =
             body.value("modelName", config.value("modelName", std::string("trained-classifier")));
+        const std::string trainerRuntime = body.value(
+            "trainerRuntime",
+            config.value("trainerRuntime", config.value("runtime", std::string())));
         const std::string name = body.value("name", "Training Job " + id);
         const auto outDir = std::filesystem::absolute(
             std::filesystem::path(m_cfg.dataDir) / "training_jobs" / id);
@@ -4631,6 +4758,7 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"name", name},
             {"outputDir", outDir.string()},
             {"modelName", modelName},
+            {"trainerRuntime", trainerRuntime},
             {"dataset", {{"labels", ds->value("labels", nlohmann::json::array())},
                          {"samples", ds->value("samples", nlohmann::json::array())}}},
             {"config", config},
@@ -4647,6 +4775,7 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"name", name},
             {"status", "queued"},
             {"datasetId", datasetId},
+            {"trainerRuntime", trainerRuntime},
             {"workflow", workflow},
             {"config", config},
             {"progress", {{"status", "queued"}}},

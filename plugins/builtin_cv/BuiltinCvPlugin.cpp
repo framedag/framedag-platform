@@ -686,3 +686,8 @@ extern "C" FRAMEDAG_PLUGIN_EXPORT const FrameDAGNodeDescriptor* framedag_registe
     }
     return kOperators;
 }
+
+extern "C" FRAMEDAG_PLUGIN_EXPORT const char* framedag_plugin_capabilities()
+{
+    return R"({"provider":"opencv","backends":["opencv"]})";
+}

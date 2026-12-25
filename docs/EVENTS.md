@@ -273,8 +273,10 @@ CTest 中包含真实链路验证：
 - `engine_and_worker`：完整 DAG（OpenCV 轮廓/测量 → ByteTrack → ROI 规则 → 难例）验证派生
   `algorithm.detection` / `algorithm.measurement` / `quality.judgement` /
   `rule.zone_intrusion` 事件及 `event_policy` 开关。
-- ONNX Runtime 完整链路（`ort.yolo_detect` → `ort.classifier` → ByteTrack → ROI 规则 →
-  测量 → 难例）见独立仓库 `framedag-example-packs` 的 `packs/onnx-inference` e2e 测试。
+- 推理框架完整链路见独立仓库 `framedag-example-packs`：ONNX Runtime
+  （`packs/onnx-inference`）、OpenVINO（`packs/openvino-inference`）、TensorRT
+  （`packs/tensorrt-inference`）与 LibTorch（`packs/libtorch-training`）。Event runtime/backend
+  来源由插件输出的 `inference_runs` 与 capabilities 驱动，平台不再按 `ort.`/`torch.` 前缀判断。
 - `control_plane_integration`：`EventEnvelopeQueryAnalyticsWebhookAndWs` 验证 gRPC 上报、
   SQLite 持久化、过滤分页查询、统计聚合、NDJSON 导出、快照/Artifact 下载、
   WebSocket 实时流、Webhook 签名投递与订阅 CRUD。

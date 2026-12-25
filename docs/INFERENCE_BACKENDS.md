@@ -1,98 +1,123 @@
 # FrameDAG Inference Backends
 
-FrameDAG supports multiple inference runtimes as peer operator plugins. The DAG
-executor is runtime-agnostic: operator plugins expose the stable C ABI from
-`libs/framedag_sdk/framedag_operator.h` (optional exports:
-`framedag_plugin_capabilities` and `framedag_benchmark_model`). ONNX Runtime
-and LibTorch implementations live in the external `framedag-example-packs`
-repository and are built as native plugins from pack source.
+FrameDAG supports inference runtimes exclusively as external operator plugins.
+The DAG executor and control plane are runtime-agnostic: plugins expose the
+stable C ABI from `libs/framedag_sdk/framedag_operator.h` and optional exports
+`framedag_plugin_capabilities` / `framedag_benchmark_model`. The C++ SDK also
+provides shared inference helpers in `libs/framedag_sdk/framedag_inference.h`
+and the static library `libframedag_sdk.a`; pack plugins link this SDK instead
+of duplicating helper code.
 
 ## Components
 
 | Component | Purpose |
 | --- | --- |
-| `libs/framedag_sdk` | Stable typed C ABI headers (`framedag_operator.h`, `framedag_operator_cpp.h`) |
-| `libs/framedag_infer` | Shared pre/post helpers used by the packed OpenVINO/TensorRT plugins |
-| `plugins/builtin_openvino` | `ov.yolo_detect`, `ov.classifier` (native Intel OpenVINO CPU/GPU/NPU) |
-| `plugins/builtin_tensorrt` | `trt.yolo_detect`, `trt.classifier` (native NVIDIA TensorRT + CUDA runtime) |
-| `packs/onnx-inference/native` (external) | `ort.yolo_detect`, `ort.classifier` self-contained ONNX Runtime plugin source, CMake build, benchmark/capabilities ABI |
-| `packs/libtorch-training/native` (external) | `torch.classifier` plugin + `framedag_trainer` source, CMake build |
+| `libs/framedag_sdk` | C ABI, C++ typed adapter, inference helpers (`framedag_inference.h`) and `libframedag_sdk.a` |
+| `plugins/builtin_cv` | Core `cv.*` operators (OpenCV) |
+| `plugins/builtin_tracking` | Core `track.*` / `rule.*` / `sink.hard_example` nodes |
+| `plugins/builtin_python_proxy` | Python sandbox bridge (`python.*`) |
+| `framedag-example-packs`: `packs/onnx-inference/native` | `ort.yolo_detect`, `ort.classifier`; ONNX Runtime EP selection/fallback, capabilities + benchmark ABI |
+| `framedag-example-packs`: `packs/openvino-inference/native` | `ov.yolo_detect`, `ov.classifier`; native Intel OpenVINO CPU/GPU/NPU |
+| `framedag-example-packs`: `packs/tensorrt-inference/native` | `trt.yolo_detect`, `trt.classifier`; NVIDIA TensorRT + CUDA engine cache |
+| `framedag-example-packs`: `packs/libtorch-training/native` | `torch.classifier` + `framedag_trainer` |
 
 The platform worker loads plugins from one or more `--plugin-dir` directories
 (or `FRAMEDAG_PLUGIN_DIRS` colon-separated). The pack tool builds native pack
-artifacts automatically before `e2e`:
+artifacts and exports `FRAMEDAG_PACK_MANIFESTS` before e2e:
 
 ```bash
 python3 tools/framedag_pack.py build example.onnx-inference \
   --platform-root ../framedag-platform --build-dir ../framedag-platform/build
+python3 tools/framedag_pack.py e2e --platform-root ../framedag-platform \
+  --build-dir ../framedag-platform/build
 ```
 
-## ONNX Runtime Execution Providers (pack: `example.onnx-inference`)
+## Model Metadata Binding (manifest-driven)
 
-The `ort.*` plugin is compiled from
-`framedag-example-packs/packs/onnx-inference/native/src` against the ONNX
-Runtime SDK (`FRAMEDAG_ORT_DIR` or `scripts/setup_ort_sdk.sh`). The plugin
-exports `framedag_plugin_capabilities` (available EP-derived worker backends)
-and `framedag_benchmark_model`; platform core has no ONNX Runtime dependency.
+The control plane no longer contains operator-prefix branches such as `ort.` /
+`ov.` / `trt.` / `torch.`. Instead each pack manifest declares a `modelBinding`
+on native operators:
 
-`ort.*` operators accept `backend`, `precision`, `backend_options` and `cache_dir`:
+```json
+"modelBinding": {
+  "runtime": "onnxruntime",
+  "framework": "onnx",
+  "format": "onnx",
+  "inputs": {
+    "model_path": "$path",
+    "backend": "$executionBackend",
+    "precision": "$precision",
+    "backend_options": "$backendOptions"
+  }
+}
+```
+
+At deploy/debug/restart time, for any node with `model_id` the control plane
+loads manifests from `FRAMEDAG_PACK_MANIFESTS` and fills missing inputs from
+model metadata tokens:
+
+- `$path`, `$device`, `$precision`, `$runtime`, `$framework`, `$task`
+- `$executionBackend` (`device` when model runtime matches the binding runtime,
+  otherwise model runtime)
+- `$backendOptions`, `$backendOptions.<key>`
+- `$labels`, `$labelCount`
+
+PNG/ONNX/PT file storage uses the uploaded model name extension (or `.bin`), and
+model upload accepts arbitrary lower-case runtime identifiers matching
+`^[a-z0-9][a-z0-9._-]{0,31}$`; no framework allow-list is compiled into the
+platform.
+
+## ONNX Runtime (pack: `example.onnx-inference`)
+
+Built from `packs/onnx-inference/native/src` against ONNX Runtime SDK
+(`FRAMEDAG_ORT_DIR`, platform build cache, or `scripts/setup_ort_sdk.sh`).
+The plugin exports `framedag_plugin_capabilities` (EP-derived worker backends)
+and `framedag_benchmark_model` (model benchmark endpoint). `ort.*` operators
+accept `backend`, `precision`, `backend_options` and `cache_dir`:
 
 ```json
 {
   "model_path": "/data/models/yolo.onnx",
   "backend": "onnxruntime_tensorrt",
   "precision": "fp16",
-  "backend_options": {
-    "device_id": 0,
-    "trt_engine_cache_enable": 1,
-    "trt_engine_cache_path": "/var/cache/framedag/trt"
-  },
-  "cache_dir": "/var/cache/framedag/trt",
+  "backend_options": {"device_id": 0, "trt_engine_cache_enable": 1},
   "conf": 0.35,
   "iou": 0.5
 }
 ```
 
-Supported `backend` aliases:
+Supported `backend` aliases: `cpu` / `onnxruntime_cpu` / `ort_cpu`, `cuda` /
+`onnxruntime_cuda` / `ort_cuda`, `tensorrt` / `onnxruntime_tensorrt` /
+`ort_tensorrt`, `openvino` / `onnxruntime_openvino` / `ort_openvino`,
+`directml` / `onnxruntime_directml`, `rocm` / `onnxruntime_rocm`, `coreml` /
+`onnxruntime_coreml`. Provider unavailable/initialization failure logs a warning
+and falls back to CPU.
 
-- `cpu` / `onnxruntime_cpu` / `ort_cpu`
-- `cuda` / `onnxruntime_cuda` / `ort_cuda`
-- `tensorrt` / `onnxruntime_tensorrt` / `ort_tensorrt` (ONNX Runtime TensorRT EP)
-- `openvino` / `onnxruntime_openvino` / `ort_openvino` (ONNX Runtime OpenVINO EP)
-- `directml` / `onnxruntime_directml`
-- `rocm` / `onnxruntime_rocm`
-- `coreml` / `onnxruntime_coreml`
+## OpenVINO (pack: `example.openvino-inference`)
 
-The provider is checked against `Ort::GetAvailableProviders()` before use. If the
-provider binary is not in the ONNX Runtime build, or provider initialisation
-fails, FrameDAG logs a warning and falls back to CPU instead of failing the
-pipeline. Unknown backend names fail configuration with a clear error.
-
-## Native OpenVINO Backend
-
-`ov.*` operators read ONNX models directly through `ov::Core::read_model()` and
-compile for the selected device.
+Built from `packs/openvino-inference/native/src` against the OpenVINO runtime
+SDK (`FRAMEDAG_OPENVINO_DIR`, platform build cache, or `/opt/openvino`).
+`ov.*` operators read ONNX via `ov::Core::read_model()`:
 
 ```json
 {
   "model_path": "/data/models/yolo.onnx",
   "device": "gpu",
   "precision": "fp16",
-  "backend_options": {
-    "PERFORMANCE_HINT": "LATENCY"
-  },
+  "backend_options": {"PERFORMANCE_HINT": "LATENCY"},
   "cache_dir": "/var/cache/framedag/openvino"
 }
 ```
 
-`device`: `cpu` | `gpu` | `npu` | `auto`. `backend_options` are passed to
-OpenVINO `compile_model` as string properties. `cache_dir` maps to OpenVINO
-`CACHE_DIR`.
+`device`: `cpu` | `gpu` | `npu` | `auto`. `backend_options` become OpenVINO
+`compile_model` string properties; `cache_dir` maps to `CACHE_DIR`.
 
-## Native TensorRT Backend
+## TensorRT (pack: `example.tensorrt-inference`)
 
-`trt.*` operators parse ONNX with `nvonnxparser`, build a serialized TensorRT
-engine, optionally cache the plan, and execute with CUDA runtime staging buffers.
+Built from `packs/tensorrt-inference/native/src` against TensorRT/CUDA SDKs
+(`FRAMEDAG_TENSORRT_DIR`, platform build cache, or `/opt/tensorrt`).
+`trt.*` operators parse ONNX with `nvonnxparser`, cache TensorRT engines and
+execute with CUDA staging buffers:
 
 ```json
 {
@@ -106,95 +131,25 @@ engine, optionally cache the plan, and execute with CUDA runtime staging buffers
 }
 ```
 
-Engine cache filenames include model path, precision, input shape, workspace,
-device id and TensorRT major version. TensorRT plans are not portable across
-different GPU architectures/driver/TensorRT major versions; the cache should
-live in worker-local storage. Native TensorRT currently expects float32 I/O
-tensors and static output shapes.
-
-## Build Options
-
-The native plugins are optional and auto-detected at CMake configure time:
-
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DFRAMEDAG_ENABLE_OPENVINO=ON \
-  -DFRAMEDAG_ENABLE_TENSORRT=ON
-```
-
-Useful hints:
-
-- `OpenVINO_DIR` / `FRAMEDAG_OPENVINO_DIR` — OpenVINO runtime SDK location
-- `FRAMEDAG_TENSORRT_DIR` — unpacked TensorRT SDK (`include/`, `lib/`)
-- `CUDA_HOME` — CUDA toolkit location (defaults include `/usr/local/cuda`)
-
-If an SDK is not found, CMake prints a status message and skips only that
-plugin; the rest of FrameDAG continues to build and test.
-
-## Model Metadata and Benchmark
-
-Model upload (`POST /v1/models`) accepts optional inference metadata:
-
-```json
-{
-  "name": "yolo.onnx",
-  "task": "detect",
-  "runtime": "tensorrt",
-  "device": "cuda",
-  "precision": "fp16",
-  "backendOptions": {"workspace_mb": 1024},
-  "contentBase64": "..."
-}
-```
-
-Valid `runtime`: `onnxruntime`, `tensorrt`, `openvino`, `libtorch`, `executorch`,
-`tflite`, `ncnn`, `mnn`, `tvm`, `other`.
-
-Valid `precision`: `fp32`, `fp16`, `bf16`, `int8`, `int4`, `auto`.
-
-Metadata responses include `runtime`, `device`, `precision`, `backendOptions`
-and a deterministic `cacheKey` derived from model SHA-256 + runtime + device +
-precision + options.
-
-`POST /v1/models/:id/benchmark` defaults `backend` from the model metadata when
-the request body omits it, forwards `backendOptions` to the worker, and records
-both `backend` (resolved after fallback) and `requestedBackend`.
-
-When deploying, debugging, or restarting a pipeline, the control plane also
-injects model metadata into DAG nodes that reference `model_id` without
-explicit runtime fields:
-
-- `ort.*`: fills `backend` from `runtime`/`device`, plus `precision` and `backend_options`
-- `ov.*`: fills `device`, `precision` and `backend_options`
-- `trt.*`: fills `precision`, `backend_options`, `device_id`, `workspace_mb`, `cache_dir`
+Engine cache names include model path, precision, input shape, workspace,
+device id and TensorRT major version. Engine plans are not portable across GPU
+architectures/driver/TensorRT majors; keep the cache worker-local. TensorRT
+currently expects float32 static-shape I/O tensors.
 
 ## Worker Capability Reporting
 
-Worker registration reports loaded inference capabilities in `backends`, e.g.:
+Worker registration reports capabilities advertised by loaded plugins via
+`framedag_plugin_capabilities()` (`backends` array), e.g. `opencv`,
+`python_shm`, `ort_cpu`, `ort_cuda`, `ort_tensorrt`, `ort_openvino`, `openvino`,
+`tensorrt`, `libtorch_cpu`, `libtorch_cuda`. No framework prefix scanning is
+done in the worker.
 
-- `opencv`
-- `ort_cpu`, `ort_cuda`, `ort_tensorrt`, `ort_openvino`, `ort_directml`
-- `tensorrt`, `openvino`
-- `python_shm`
+## Local SDK Setup Tested
 
-Capabilities are derived from loaded plugins and ONNX Runtime's available
-providers, so deployments only advertise what the worker can actually load.
-
-## Verified Local SDK Setup
-
-The native backends were built and tested with real runtimes on this workstation
-(RTX 4080, CUDA 13.4, Ubuntu 22.04):
-
-- **OpenVINO 2026.4.1 runtime** unpacked to `/opt/openvino` (`include/` and
-  `libs/`, with `libs/libopenvino.so` symlink). Configure with
-  `-DFRAMEDAG_OPENVINO_DIR=/opt/openvino`.
-- **TensorRT 11.4.0.106 (CUDA 13.4)** headers/runtime under `/opt/tensorrt`
-  (`include/`, `lib/`). Configure with `-DFRAMEDAG_TENSORRT_DIR=/opt/tensorrt`.
-- Added `/opt/tensorrt/lib`, `/opt/openvino/libs` and
-  `/usr/local/cuda/lib64` to `/etc/ld.so.conf.d/framedag-sdk.conf`.
-- TensorRT loads builder-resource libraries by bare filename
-  (`libnvinfer_builder_resource_smXX.so.11.4.0`), so those artifacts are
-  symlinked into the system library directory and `ldconfig` refreshed.
-- Tested operators: `ov.yolo_detect` / `ov.classifier` on OpenVINO CPU and
-  `trt.yolo_detect` / `trt.classifier` on NVIDIA GPU, including TensorRT engine
-  plan caching.
+- OpenVINO runtime at `/opt/openvino` (`include/`, `libs/libopenvino.so`)
+- TensorRT 11.4 + CUDA 13.4 at `/opt/tensorrt` (`include/`, `lib/`)
+- ONNX Runtime 1.32 at platform `third_party/onnxruntime`
+- LibTorch at `/home/laplaceliu/Source/libtorch`
+- TensorRT builder-resource libraries (`libnvinfer_builder_resource_sm*.so`)
+  must be discoverable in the loader path; `/opt/tensorrt/lib` and
+  `/usr/local/cuda/lib64` are registered via `/etc/ld.so.conf.d/framedag-sdk.conf`.

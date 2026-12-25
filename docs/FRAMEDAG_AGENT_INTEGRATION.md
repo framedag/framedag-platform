@@ -104,7 +104,7 @@
   1. `framedag_worker`：现有独立 Worker，不依赖 framedag 库，用于本地/兼容部署；
   2. `framedag_platform_agent`：链接 `framedag_engine_core` + framedag 的 `framedag_base`、`framedag_protos`、`framedag_cluster_client`（以及 `framedag_audio_agent_lib` 的音频解码器；如音频解码放平台侧则链接平台解码器），同时注册两个 gRPC 服务。未提供 `--cluster` 时也可作为独立 worker 运行。
 
-> 构建依赖建议：Agent 主体代码留在 `framedag-platform` 仓库，framedag 提供可被外部消费的 CMake 目标/头文件/proto 生成产物，或采用 framedag 可选 `FRAMEDAG_ENABLE_PLATFORM_AGENT` 把平台作为子项目引入。避免把平台大量依赖（OpenCV/OpenVINO/TensorRT/Python，以及由外部 pack 提供的 ONNX Runtime/LibTorch）塞进 framedag 默认构建；Agent 目标默认关闭/单独构建。
+> 构建依赖建议：Agent 主体代码留在 `framedag-platform` 仓库，framedag 提供可被外部消费的 CMake 目标/头文件/proto 生成产物，或采用 framedag 可选 `FRAMEDAG_ENABLE_PLATFORM_AGENT` 把平台作为子项目引入。避免把平台大量依赖（OpenCV/Python 以及由外部 pack 提供的 ONNX Runtime/OpenVINO/TensorRT/LibTorch）塞进 framedag 默认构建；Agent 目标默认关闭/单独构建。
 
 ### 3.2 Agent 启动配置与注册
 
@@ -465,7 +465,7 @@ PlatformAgentService::StartMediaSession(req)
 
 ## 12. 风险与待确认项
 
-1. **框架依赖与构建耦合**：Agent 同时依赖平台重依赖（OpenCV/ORT/LibTorch/Python）与 framedag 库（framedag_base/proto/cluster/audio）；需要确认构建方式（平台仓库 target 链接 framedag 安装包，还是 framedag superbuild 引入平台子项目），以及版本/ABI 对齐策略。
+1. **框架依赖与构建耦合**：Agent 同时依赖平台重依赖（OpenCV/Python，以及由外部 pack 提供的推理/训练框架）与 framedag 库（framedag_base/proto/cluster/audio）；需要确认构建方式（平台仓库 target 链接 framedag 安装包，还是 framedag superbuild 引入平台子项目），以及版本/ABI 对齐策略。
 2. **进程/端口模型**：`PlatformAgent` 与 `FrameDAGWorkerService` 共用一个 gRPC 端口（推荐）还是拆两个端口；Cluster Manager 注册地址与平台控制面 worker 地址需要一致；Agent 重启/升级的端口与连接排空策略。
 3. **控制面与 MediaHub 状态一致性**：MediaHub `m_mediaSubscriptions` 是内存态；reconciler 的第一版轮询间隔/清理边界、孤儿判断、多处并发启动的幂等策略需敲定；是否要给 MediaHub 增加订阅持久化/WatchMediaStreams。
 4. **InternalClient 音画时间戳**：当前 `Frame.timeStamp` 为 RTP 时间戳且内部协议无 capture wallclock；若业务需要严格音画同步/跨机精度，需评估在 framedag `Frame`/metadata/内部协议增加接收/采集时间戳（兼容扩展）。

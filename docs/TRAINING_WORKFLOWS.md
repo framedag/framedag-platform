@@ -27,14 +27,14 @@
   `OptimizerSpec`、`TrainedModel`、`MetricsReport`、`ModelArtifact` 等资源。
 - 训练工作流采用**阶段级 DAG**，不暴露逐张量自动求导图；训练循环由 LibTorch 训练节点内部执行。
 
-训练工作流示例：
+训练工作流示例（平台默认生成的通用阶段名）：
 
 ```text
-dataset.version → dataset.split → train.fit → torch.evaluate
+dataset.version → dataset.split → train.fit → train.evaluate
                                     │
-torch.classifier ─┐                 ├→ trained_model → torch.export → model.register
-torch.cross_entropy ┤               └→ metrics
-torch.adamw ──────┘
+model.classifier ─┐                 ├→ trained_model → model.register
+train.cross_entropy ┤               └→ metrics
+train.adamw ──────┘
 ```
 
 ## 3. 推理工作流
@@ -63,12 +63,12 @@ torch.adamw ──────┘
 ### 4.2 训练节点
 
 - `dataset.split`：按配置比例/随机种子划分训练/验证集。
-- `torch.classifier`：声明模型架构配置（当前提供 C++ `small_cnn_classifier`）。
-- `torch.cross_entropy`：交叉熵损失。
-- `torch.adamw`：AdamW 优化器配置。
-- `train.fit`：LibTorch 训练核心节点，执行 epoch/batch 循环、反向传播、优化器更新、
+- `model.classifier`：声明模型架构配置（LibTorch 参考训练器实现 `small_cnn_classifier`；同时兼容旧 `torch.classifier` 名称）。
+- `train.cross_entropy`：交叉熵损失。
+- `train.adamw`：优化器配置。
+- `train.fit`：训练核心阶段，执行 epoch/batch 循环、反向传播、优化器更新、
   验证指标计算，输出模型与指标，并保存到作业目录。
-- `torch.evaluate`：在验证/测试集上评估模型，输出准确率/loss。
+- `train.evaluate`：在验证/测试集上评估模型，输出准确率/loss。
 - `model.register`：由控制面把训练产物写入模型注册表。
 
 ### 4.3 训练任务生命周期
@@ -101,8 +101,10 @@ queued → running → succeeded
   （或平台构建缓存 / `$HOME/Source/libtorch`）构建 `libframedag_plugin_torch.so`、
   `framedag_trainer` 与原生 GTest 测试。
 - 平台集成：Worker 通过多个 `--plugin-dir` 同时加载平台插件目录与 pack 的
-  `build/torch/plugins`；控制面通过 `FRAMEDAG_TRAINER_BIN=<pack>/build/torch/bin/framedag_trainer`
-  启动训练；训练结果中的 `runtime/framework/model` 元数据由控制面按插件约定自动注册。
+  `build/torch/plugins`；pack manifest 通过 `trainer` 声明
+  `{runtime, framework, protocol:"framedag-trainer-v1", binary:"torch/bin/framedag_trainer"}`，
+  控制面从 `FRAMEDAG_PACK_MANIFESTS` 解析训练器（`FRAMEDAG_TRAINER_BIN` 可覆盖，训练请求可用
+  `trainerRuntime` 选择匹配的 runtime）；训练结果中的 `runtime/framework/model` 元数据由控制面自动注册。
 - 端到端验证：
   - 原生 C++ 测试 `tests/native/test_libtorch_workflow.cpp`：合成分类数据集训练、loss/准确率断言、保存/加载权重与推理一致性（CPU/CUDA）；
   - 平台级 e2e `tests/test_libtorch_e2e.py`：通过控制面/训练器/Worker 完成“数据集 → 训练任务 → 模型注册 → 推理部署 → 事件”；
@@ -126,14 +128,14 @@ queued → running → succeeded
 
 已实现并真实跑通：
 
-- 训练任务编排与模型注册：控制面启动外部训练器进程（默认查找 `FRAMEDAG_TRAINER_BIN`），
+- 训练任务编排与模型注册：控制面从 pack manifest 声明或 `FRAMEDAG_TRAINER_BIN` 解析外部训练器，
   汇总通用训练结果中的模型元数据（runtime/framework/labels/device）并注册。
 - LibTorch 参考实现（`small_cnn_classifier` 训练/加载/推理 + `torch.classifier` 插件 +
   独立 `framedag_trainer`）位于 `framedag-example-packs/packs/libtorch-training/native`。
 - 数据集 API（分类图像 + 标签，上传 base64 图像落盘到数据目录）；
 - 训练任务 API：创建、查询、日志、取消，控制面按单任务进程调度并在成功后自动注册模型；
 - `torch.classifier` 推理节点在 libtorch-training pack 中实现（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
-- 控制面模型元数据自动注入 `torch.*` 节点（模型路径、架构、输入尺寸、标签、类别数、设备）；
+- 控制面按 pack manifest `modelBinding` 声明自动注入模型元数据（模型路径、架构、输入尺寸、标签、类别数、设备等），不再按 `torch.` 前缀写死；
 - Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务，支持训练设备 `auto/cuda/cpu` 选择；
 - 端到端测试已移至 `framedag-example-packs` 的 `packs/libtorch-training`（`tests/test_libtorch_e2e.py` 等），在有 GPU 的环境下自动覆盖 CUDA 训练与 CUDA 推理路径；无 GPU 时自动回退 CPU。
 

@@ -104,7 +104,7 @@ private:
     void acceptLoop(std::stop_token stopToken);
     void policyLoop(std::stop_token stopToken);
     void trainingMonitorLoop(std::stop_token stopToken);
-    std::string trainerBinaryPath() const;
+    std::string trainerBinaryPath(const std::string& requestedRuntime = {}) const;
     bool startTrainingProcess(const nlohmann::json& job, pid_t& pidOut, std::string& errorOut);
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,

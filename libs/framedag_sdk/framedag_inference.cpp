@@ -1,7 +1,7 @@
 // Copyright (C) <2026> FrameDAG Platform
 // SPDX-License-Identifier: Apache-2.0
 
-#include "InferenceCommon.h"
+#include "framedag_inference.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 
 #include <opencv2/imgproc.hpp>
 
-namespace framedag_infer {
+namespace framedag_sdk::inference {
 
 void copyErr(char* errBuf, size_t len, std::string_view msg)
 {
@@ -358,4 +358,4 @@ void appendInferenceRun(nlohmann::json& ann,
     ann["inference_runs"].push_back(std::move(run));
 }
 
-} // namespace framedag_infer
+} // namespace framedag_sdk::inference

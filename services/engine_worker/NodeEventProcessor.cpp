@@ -52,10 +52,6 @@ std::string fileBaseName(std::string_view path)
 
 std::string deriveRuntimeFromOperatorType(std::string_view type)
 {
-    if (type.starts_with("ort.")) return "onnxruntime";
-    if (type.starts_with("ov.")) return "openvino";
-    if (type.starts_with("trt.")) return "tensorrt";
-    if (type.starts_with("torch.")) return "libtorch";
     if (type.starts_with("python.")) return "python";
     if (type.starts_with("cv.")) return "opencv";
     if (type.starts_with("track.") || type.starts_with("rule.")) return "rule";
@@ -65,10 +61,6 @@ std::string deriveRuntimeFromOperatorType(std::string_view type)
 
 std::string deriveBackendFromOperatorType(std::string_view type)
 {
-    if (type.starts_with("ort.")) return "cpu";
-    if (type.starts_with("ov.")) return "cpu";
-    if (type.starts_with("trt.")) return "cuda";
-    if (type.starts_with("torch.")) return "libtorch";
     if (type.starts_with("python.")) return "python_sandbox";
     if (type.starts_with("cv.")) return "cpu";
     if (type.starts_with("track.") || type.starts_with("rule.")) return "cpp";
@@ -151,7 +143,7 @@ framedag_core::EventArtifact makeFileArtifact(const std::string& kind,
 
 void processPluginNodeEvents(NodeInstance& ni,
                              const std::string& nodeId,
-                             const std::string& nodeType,
+                             const std::string& /*nodeType*/,
                              const json& beforeAnnotations,
                              framedag_core::FramePacket& pkt,
                              std::vector<PendingFrameEvent>& pending,
@@ -276,15 +268,10 @@ void processPluginNodeEvents(NodeInstance& ni,
         };
 
         auto nodeIsInference = [&]() {
-            return source.runtime == "onnxruntime" || source.runtime == "openvino" ||
-                   source.runtime == "tensorrt" || source.runtime == "python" ||
-                   source.runtime == "vggt" || source.runtime == "sam" ||
-                   source.runtime == "libtorch" ||
-                   nodeType.rfind("ort.", 0) == 0 ||
-                   nodeType.rfind("torch.", 0) == 0 ||
-                   nodeType.rfind("ov.", 0) == 0 ||
-                   nodeType.rfind("trt.", 0) == 0 ||
-                   nodeType.rfind("python.", 0) == 0;
+            // External/plugin inference operators emit an inference_runs
+            // provenance record; core CV algorithms without one are treated
+            // as classic algorithm nodes.
+            return !newRuns.empty();
         };
 
         // 2a. Detections (inference frameworks or classic CV / Python algorithms)

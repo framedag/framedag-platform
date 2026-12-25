@@ -219,7 +219,7 @@ void WorkerService::heartbeatLoop(std::stop_token st)
             info.set_grpc_port(m_boundPort);
             info.set_cpu_cores(std::max(1u, std::thread::hardware_concurrency()));
             info.set_memory_total_mb(16384);
-            info.set_gpu_info("CPU (CUDA/TensorRT ready)");
+            info.set_gpu_info("CPU");
             {
                 auto addBackend = [&](const std::string& b) {
                     for (int i = 0; i < info.backends_size(); ++i) {
@@ -227,29 +227,6 @@ void WorkerService::heartbeatLoop(std::stop_token st)
                     }
                     info.add_backends(b);
                 };
-                const auto ops = m_plugins.listOperators();
-                bool hasCv = false;
-                bool hasOrt = false;
-                bool hasTrt = false;
-                bool hasOv = false;
-                bool hasPython = false;
-                bool hasTorch = false;
-                for (const auto& lo : ops) {
-                    const std::string id =
-                        (lo.descriptor && lo.descriptor->type_id) ? lo.descriptor->type_id : "";
-                    if (id.starts_with("cv.")) hasCv = true;
-                    else if (id.starts_with("ort.")) hasOrt = true;
-                    else if (id.starts_with("trt.")) hasTrt = true;
-                    else if (id.starts_with("ov.")) hasOv = true;
-                    else if (id.starts_with("python.")) hasPython = true;
-                    else if (id.starts_with("torch.")) hasTorch = true;
-                }
-                if (hasCv) addBackend("opencv");
-                if (hasOrt) addBackend("ort_cpu");
-                if (hasTrt) addBackend("tensorrt");
-                if (hasOv) addBackend("openvino");
-                if (hasPython) addBackend("python_shm");
-                if (hasTorch) addBackend("libtorch_cpu");
                 for (const auto& capsJson : m_plugins.listCapabilitiesJson()) {
                     auto caps = json::parse(capsJson, nullptr, false);
                     if (caps.is_discarded() || !caps.is_object()) continue;
