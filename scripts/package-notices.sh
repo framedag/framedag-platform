@@ -16,8 +16,6 @@ REQUIRED=(
   NOTICE
   THIRD_PARTY_NOTICES.md
   LICENSES/Apache-2.0.txt
-  LICENSES/CC-BY-4.0.txt
-  examples/foundation_models/NOTICE.md
 )
 
 for f in "${REQUIRED[@]}"; do
@@ -51,7 +49,6 @@ done
 (
   cd "${ROOT_DIR}"
   tar -czf "${OUT_DIR}/framedag-platform-licenses.tar.gz" \
-    LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSES \
-    examples/foundation_models/NOTICE.md
+    LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSES
 )
 echo "[package-notices] license bundle written to ${OUT_DIR}"

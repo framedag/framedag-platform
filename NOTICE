@@ -9,8 +9,9 @@ summarized in THIRD_PARTY_NOTICES.md. Third-party components remain under their
 respective licenses; nothing in the Apache-2.0 license is intended to supersede
 or restrict those licenses.
 
-Foundation-model checkpoints, reference code, and demo datasets used by the
-external examples under examples/foundation_models/ are NOT licensed under
-Apache-2.0 and are NOT bundled in this repository. See
-examples/foundation_models/NOTICE.md for their provenance, licenses and usage
-restrictions (including the non-commercial CC-BY-NC-4.0 VGGT-1B checkpoint).
+Example operator packs (SAM / VGGT / 4DGS) and their model checkpoints,
+reference code and demo datasets are maintained in a separate repository,
+framedag-example-packs, and are NOT bundled in this repository. See that
+repository's NOTICE.md and THIRD_PARTY_NOTICES.md for provenance, licenses and
+usage restrictions (including the non-commercial CC-BY-NC-4.0 VGGT-1B
+checkpoint).

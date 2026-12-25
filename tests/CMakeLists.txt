@@ -201,34 +201,3 @@ framedag_add_test(test_control_plane test_control_plane.cpp control_plane_integr
     FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
     FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
 )
-
-# Optional external algorithm example tests (SAM / VGGT / 4DGS). They require
-# model checkpoints, Python ML dependencies and a CUDA GPU, so they are not part
-# of the default platform core test suite.
-option(FRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS
-       "Build optional SAM/VGGT/4DGS example integration tests" OFF)
-if(FRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS)
-  framedag_add_test(test_foundation_models
-    "${CMAKE_SOURCE_DIR}/examples/foundation_models/tests/test_foundation_models.cpp"
-    foundation_models_example
-    TIMEOUT 300
-    LABELS examples
-    LIBRARIES
-      framedag_core
-    DEFINITIONS
-      FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-      FRAMEDAG_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-  )
-
-  framedag_add_test(test_fourdgs
-    "${CMAKE_SOURCE_DIR}/examples/foundation_models/tests/test_fourdgs.cpp"
-    four_d_gaussian_splatting_example
-    TIMEOUT 300
-    LABELS examples
-    LIBRARIES
-      framedag_core
-    DEFINITIONS
-      FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-      FRAMEDAG_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-  )
-endif()

@@ -8,27 +8,3 @@ path = ["**"]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 FrameDAG Platform"
 SPDX-License-Identifier = "Apache-2.0"
-
-[[annotations]]
-path = ["examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit*"]
-precedence = "override"
-SPDX-FileCopyrightText = "MV4DBench / SnoopyFan"
-SPDX-License-Identifier = "CC-BY-4.0"
-
-[[annotations]]
-path = ["examples/foundation_models/fourdgs/demo/inputs/single_view_bouncingballs*"]
-precedence = "override"
-SPDX-FileCopyrightText = "D-NeRF authors; ModelScope Damo_XR_Lab"
-SPDX-License-Identifier = "Apache-2.0"
-
-[[annotations]]
-path = ["examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_single_view*"]
-precedence = "override"
-SPDX-FileCopyrightText = "2026 FrameDAG Platform (derived from D-NeRF demo data)"
-SPDX-License-Identifier = "Apache-2.0"
-
-[[annotations]]
-path = ["examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_multi_view*"]
-precedence = "override"
-SPDX-FileCopyrightText = "2026 FrameDAG Platform; derived from MV4DBench / SnoopyFan"
-SPDX-License-Identifier = "CC-BY-4.0"

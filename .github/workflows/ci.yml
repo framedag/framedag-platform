@@ -112,9 +112,6 @@ jobs:
       - name: Verify license notice bundle
         run: ./scripts/package-notices.sh --check
 
-      - name: Verify demo input checksums
-        run: python3 examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py --verify-only
-
       - name: Generate SBOM (Syft)
         uses: anchore/sbom-action@v0
         with:

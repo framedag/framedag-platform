@@ -39,7 +39,7 @@ MediaStreamHub
   1080p BGR8），UDS 控制消息按输入传递 `name / stream_id / frame_id / timestamp_ns /
   offset / data_size / annotations`。Python SDK 的 `FrameView` 新增 `inputs:
   List[InputView]`，单个输入也可通过 `frame.array` 访问。
-- **多视角示例**：外部示例算子（如 `examples/foundation_models` 中的 VGGT）从 `frame.inputs`
+- **多视角示例**：外部示例算子（如 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 中的 VGGT）从 `frame.inputs`
   收集视图；即使一次调用传入多个流的多张图，也会按算子内部窗口累积，满窗后联合重建。
 
 ## 2. 部署 API 用法
@@ -201,7 +201,7 @@ def my_multi_input_op(frame: FrameView, config):
 
 ## 5. 多视角重建扩展示例（VGGT，非核心内置）
 
-VGGT 是外部扩展示例（源码见 `examples/foundation_models/operators/vggt_reconstruct_py.py`），
+VGGT 是外部扩展示例（源码见 [`framedag-example-packs/packs/vggt/src/vggt_reconstruct_py.py`](https://github.com/framedag/framedag-example-packs/blob/main/packs/vggt/src/vggt_reconstruct_py.py)），
 通过通用 `python.custom_op` + `params` 接入：
 
 ```json
@@ -210,7 +210,7 @@ VGGT 是外部扩展示例（源码见 `examples/foundation_models/operators/vgg
   "type": "python.custom_op",
   "inputs": {
     "operator": "vggt_reconstruct_py",
-    "operator_dir": "examples/foundation_models/operators",
+    "operator_dir": "framedag-example-packs/packs/vggt/src",
     "max_inputs": 2,
     "timeout_ms": 240000,
     "params": {
@@ -250,10 +250,9 @@ VGGT 是外部扩展示例（源码见 `examples/foundation_models/operators/vgg
   启动两个真实 `test_pattern` MediaStreamHub 流（160×120 与 200×140），通过
   `DagExecutor::bindStreams()` 同步为一个多输入包送入 `multi_input_probe_py`，校验
   双流尺寸、名称、stream id、快照标注和事件 payload，并验证 `stop()` 正确退订所有流。
-- 可选扩展示例测试（`-DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON`，默认关闭）：
-  `examples/foundation_models/tests/test_foundation_models.cpp` 中 VGGT 多输入调用校验
-  `views` / `stream_ids` / `input_names`、camera JSON 的 `streamIds` / `inputNames`、
-  PLY/GLB 产物与事件 payload。
+- 可选扩展示例测试位于独立仓库 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs)
+  （`tests/test_foundation_example.py`），校验 VGGT 的 `views` / `stream_ids` /
+  `input_names`、camera JSON、PLY/GLB 产物与事件 payload；不进入平台默认 CTest。
 - `control_plane_integration`：通过 HTTP `POST /v1/deployments` 创建双流绑定部署，
   经控制面 → Worker gRPC → `DagExecutor` → Python 沙箱全链路收到 `algorithm.multi_input`
   事件，并验证 stop/start 恢复绑定与删除。

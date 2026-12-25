@@ -31,7 +31,6 @@ framedag-platform/
 │   ├── builtin_tracking/       # track.bytetrack, rule.polygon_zone, sink.hard_example
 │   └── builtin_python_proxy/   # python.sandbox_op (UDS + /dev/shm 零拷贝代理, 超时熔断与自动拉起)
 ├── python_sandbox/             # 独立 Python 算子宿主与 SDK (@operator, 通用探针算子；模型算法不内置)
-├── examples/foundation_models/ # 非核心内置扩展示例：SAM / VGGT / 4DGS（python.custom_op + 外部算子源码）
 ├── services/
 │   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (MediaStreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
 │   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
@@ -116,19 +115,19 @@ cd studio && npm install && npm run dev
 
 Studio 与算子目录元数据支持 **English / 简体中文** 双语：默认英文，界面与登录页均提供语言切换，选择持久化在 `localStorage`（`framedag_locale`）。所有 `t(...)` 文案位于 `studio/src/i18n/zh.ts`。
 
-## 扩展示例（非核心内置）：SAM / VGGT / 4DGS
+## 扩展示例 Pack 仓库（非核心内置）
 
-平台核心只提供通用 Python 沙箱、`python.custom_op` / `python.sandbox_op`、`operator_dir` 加载、控制面自定义算子注册表以及 `params` 参数透传。**SAM / VGGT / 4DGS 不属于平台内置算子**，它们作为验证平台扩展能力的外部示例放在
-[`examples/foundation_models/`](examples/foundation_models/)，包含独立算子源码、依赖清单、配置、测试与许可证说明：
+平台核心只提供通用 Python 沙箱、`python.custom_op` / `python.sandbox_op`、`operator_dir` 加载、控制面自定义算子注册表以及 `params` 参数透传。**SAM / VGGT / 4DGS 不属于平台内置算子**，它们作为验证平台扩展能力的示例 pack 独立维护在
+[`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 仓库中：
 
-- `examples/foundation_models/operators/sam_segment_py.py`：SlimSAM/SAM ONNX 分割示例。
-- `examples/foundation_models/operators/vggt_reconstruct_py.py`：VGGT-1B 多帧/多视图三维重建示例。
-- `examples/foundation_models/operators/fourdgs_reconstruct_py.py`：4D 高斯泼溅单视图/多视图动态重建示例。
-- 接入方式：通过 Studio 自定义算子或 `POST /v1/custom-operators` 保存算子源码（控制面自动下发到 Worker），或 `python.custom_op` 配置 `operator_dir` + `params`；节点 schema 不再包含任何模型专用字段。
-- 示例文档、依赖和演示：
-  - [`examples/foundation_models/README.md`](examples/foundation_models/README.md)
-  - [`examples/foundation_models/docs/FOUNDATION_MODELS.md`](examples/foundation_models/docs/FOUNDATION_MODELS.md)
-  - [`examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md`](examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md)
+- `packs/sam`：SlimSAM/SAM ONNX 分割示例（`sam_segment_py`）。
+- `packs/vggt`：VGGT-1B 多帧/多视图三维重建示例（`vggt_reconstruct_py`）。
+- `packs/fourdgs`：4D 高斯泼溅单视图/多视图动态重建示例（`fourdgs_reconstruct_py`）。
+- 包格式：`framedag.pack.v1` manifest（`framedag-pack.json`）；通过 `tools/framedag_pack.py validate/register` 校验与注册，或 Studio 自定义算子 / `python.custom_op` 的 `operator_dir` + `params` 加载。
+- 示例文档、依赖、演示与许可证均在外部仓库：
+  - [`framedag-example-packs/README.md`](https://github.com/framedag/framedag-example-packs/blob/main/README.md)
+  - [`docs/FOUNDATION_MODELS.md`](https://github.com/framedag/framedag-example-packs/blob/main/docs/FOUNDATION_MODELS.md)
+  - [`docs/4D_GAUSSIAN_SPLATTING.md`](https://github.com/framedag/framedag-example-packs/blob/main/docs/4D_GAUSSIAN_SPLATTING.md)
 
 ## 图像处理节点与自定义算法节点
 
@@ -173,7 +172,7 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 
 - **部署多流绑定**：`POST /v1/deployments` 支持 `inputs: [{name, streamId}, ...]`（兼容 `streamId` / `streamIds`），一个部署可同时订阅多路 MediaStreamHub 视频流，Worker gRPC `DeployRequest.inputs` 传递完整绑定。
 - **引擎同步与多输入 ABI**：`DagExecutor::bindStreams()` 对多流做 barrier/latest 同步，输出携带命名 `inputs` 的 `FramePacket`；`FrameDAGFrameContext` 追加 `inputs` / `input_count`，Python 沙箱通过多 SHM 槽位向 `FrameView.inputs` 提供多输入视图（`max_inputs` 可配置）。
-- **多视角扩展示例**：外部示例 VGGT 算子（`examples/foundation_models`）可通过 `python.custom_op` 接收多路命名视图并联合重建，输出 `views` / `stream_ids` / `input_names` 与多相机 camera JSON。
+- **多视角扩展示例**：外部示例 VGGT pack（[`framedag-example-packs/packs/vggt`](https://github.com/framedag/framedag-example-packs/tree/main/packs/vggt)）可通过 `python.custom_op` 接收多路命名视图并联合重建，输出 `views` / `stream_ids` / `input_names` 与多相机 camera JSON。
 - 详细设计、API、算子 ABI 与验证说明见 [`docs/MULTI_STREAM_MULTI_INPUT.md`](docs/MULTI_STREAM_MULTI_INPUT.md)。
 
 ## 推理运行时与加速
@@ -191,14 +190,11 @@ FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，
 
 ## 扩展示例演示：4D 高斯泼溅（4DGS）
 
-- 示例位置：[`examples/foundation_models/fourdgs/`](examples/foundation_models/fourdgs/)（外部算子，不在 `python_sandbox` 核心路径中）。
-- 单视图演示：D-NeRF `bouncingballs` 单目序列（`examples/foundation_models/fourdgs/demo/inputs/single_view_bouncingballs.mp4`），
-  预览 [fourdgs_demo_single_view_preview.mp4](examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_single_view_preview.mp4)；
-- 多视图演示：MV4DBench `rabbit_rigged` 4 视角同步视频（`examples/foundation_models/fourdgs/demo/inputs/multi_view_rabbit_az*.mp4`），
-  预览 [fourdgs_demo_multi_view_preview.mp4](examples/foundation_models/fourdgs/demo/outputs/fourdgs_demo_multi_view_preview.mp4)；
-- 复现脚本：`examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py` 与 `run_fourdgs_demo.py`；演示配置使用
-  `python.custom_op` + `params`，Studio 重建页对事件中的 `preview_video` Artifact 做通用视频预览。
-- 详见 [`examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md`](examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md)。
+- 示例位置：独立仓库 [`framedag-example-packs/packs/fourdgs`](https://github.com/framedag/framedag-example-packs/tree/main/packs/fourdgs)（不属于平台核心）。
+- 单视图演示：D-NeRF `bouncingballs` 单目序列，预览 [fourdgs_demo_single_view_preview.mp4](https://github.com/framedag/framedag-example-packs/blob/main/packs/fourdgs/demo/outputs/fourdgs_demo_single_view_preview.mp4)；
+- 多视图演示：MV4DBench `rabbit_rigged` 4 视角同步视频，预览 [fourdgs_demo_multi_view_preview.mp4](https://github.com/framedag/framedag-example-packs/blob/main/packs/fourdgs/demo/outputs/fourdgs_demo_multi_view_preview.mp4)；
+- 复现脚本位于外部仓库 `packs/fourdgs/scripts/prepare_fourdgs_demo.py` 与 `run_fourdgs_demo.py`；演示配置使用 `python.custom_op` + `params`，Studio 重建页对事件中的 `preview_video` Artifact 做通用视频预览。
+- 详见 [`framedag-example-packs/docs/4D_GAUSSIAN_SPLATTING.md`](https://github.com/framedag/framedag-example-packs/blob/main/docs/4D_GAUSSIAN_SPLATTING.md)。
 
 ## 浏览器三维重建查看器
 
@@ -276,6 +272,6 @@ GB/T 28181 SIP 服务默认关闭，需显式 `--gb28181-enable` 并配置 `--gb
 Apache-2.0（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)）。
 
 - 第三方组件与依赖许可证汇总：见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
-- **基础模型与演示数据不适用 Apache-2.0**：VGGT-1B checkpoint 为 CC-BY-NC-4.0（仅非商业用途，不随仓库分发），SlimSAM/SAM 权重遵循各自模型卡/上游许可，MV4DBench 演示片段为 CC-BY-4.0，D-NeRF 演示片段遵循 ModelScope 数据集许可（Apache-2.0）；详见 [`examples/foundation_models/NOTICE.md`](examples/foundation_models/NOTICE.md)。
+- **扩展示例模型与演示数据不适用 Apache-2.0**：SAM / VGGT / 4DGS 示例 pack 及其模型/演示数据独立维护在 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs)，各自遵循上游许可证（例如 VGGT-1B 为 CC-BY-NC-4.0，MV4DBench 为 CC-BY-4.0）；不随本平台仓库分发，详见外部仓库 `NOTICE.md` 与 `THIRD_PARTY_NOTICES.md`。
 - **FFmpeg / libnice / GLib**：本仓库动态链接系统库；二进制分发请使用 LGPL-only FFmpeg（`--disable-gpl`，不含 libx264/libx265），可使用 `scripts/build_ffmpeg_lgpl.sh` 构建并校验，并随分发附带 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`LICENSES/` 及 LGPL 许可文本。
 - **可选专有依赖**：TensorRT / CUDA 为 NVIDIA 专有许可，须由用户自行安装，不得随 FrameDAG 分发；OpenVINO 为 Apache-2.0，LibTorch 为 BSD-3-Clause，ONNX Runtime 为 MIT。

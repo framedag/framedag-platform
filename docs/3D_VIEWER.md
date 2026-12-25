@@ -43,7 +43,7 @@ FrameDAG Studio 内置基于 Three.js 的三维查看器，可在浏览器中直
 
 多流多相机场景会额外写入 `inputNames` 与 `streamIds`，用于追踪每帧视角对应的输入与视频流。
 约定：`extrinsics` 为 OpenCV 坐标系（x 右、y 下、z 前）下的 world-to-camera 变换
-`Xc = R * Xw + t`，与 VGGT 官方 `pose_enc`/`geometry` 输出一致；`intrinsics` 为像素单位。该算子为外部示例，见 `examples/foundation_models/`。
+`Xc = R * Xw + t`，与 VGGT 官方 `pose_enc`/`geometry` 输出一致；`intrinsics` 为像素单位。该算子为外部示例，见 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs)。
 
 可通过算子配置关闭 GLB 导出：`export_glb: false`。自定义算子只要在
 `annotations["reconstruction"]` 中输出以下字段，引擎同样会自动生成并关联对应 Artifact：
@@ -87,9 +87,8 @@ GET /v1/events/:id/artifacts/:kind
 ## 4. 验证
 
 - 核心 `studio` TypeScript + Vite 构建通过，页面集成 `Viewer3D` 组件。
-- 外部扩展示例测试（`-DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON`，默认关闭，
-  位于 `examples/foundation_models/tests/`）校验 VGGT / 4DGS 的 PLY、GLB、相机 JSON 与
-  Event artifact。
+- 外部扩展示例测试与演示位于独立仓库 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs)，
+  不进入本平台默认 CTest。
 
 ## 5. 事件视频预览
 
@@ -97,6 +96,6 @@ GET /v1/events/:id/artifacts/:kind
 `mimeType` 以 `video/` 开头的 Artifact，经认证接口拉取后通过 `<video controls loop muted>`
 播放，并在信息区展示 MIME / FPS / 帧数 / 大小等 Artifact 元数据。
 
-示例：`examples/foundation_models/docs/4D_GAUSSIAN_SPLATTING.md` 中的 4DGS 外部示例输出
+示例：[`framedag-example-packs/docs/4D_GAUSSIAN_SPLATTING.md`](https://github.com/framedag/framedag-example-packs/blob/main/docs/4D_GAUSSIAN_SPLATTING.md) 中的 4DGS 外部示例输出
 `preview_video`（MP4）以及 PLY / GLB / cameras / `four_d_gaussians` JSON 等自定义 Artifact；
 Artifact kind 与内容由外部算子自定义，平台只负责通用存储、鉴权与展示。

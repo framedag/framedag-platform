@@ -276,7 +276,7 @@ CTest 中包含真实链路验证：
 - `control_plane_integration`：`EventEnvelopeQueryAnalyticsWebhookAndWs` 验证 gRPC 上报、
   SQLite 持久化、过滤分页查询、统计聚合、NDJSON 导出、快照/Artifact 下载、
   WebSocket 实时流、Webhook 签名投递与订阅 CRUD。
-- 外部扩展示例（非核心默认 CTest，见 `examples/foundation_models/`）：SAM 输出
+- 外部扩展示例（非核心默认 CTest，见 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs)）：SAM 输出
   `inference.segmentation`、VGGT / 4DGS 输出 `inference.reconstruction`（含 PLY / GLB /
   camera_poses / preview_video 等 artifacts）；Studio「三维重建」页面可直接查看这些结果，
   见 [`3D_VIEWER.md`](3D_VIEWER.md)。

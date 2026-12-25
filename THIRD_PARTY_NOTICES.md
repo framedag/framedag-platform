@@ -56,14 +56,18 @@ built frontend, include this file and the applicable MPL-2.0 license text.
 
 Package versions are not pinned in this repository; verify the license of the
 exact installed versions and generate an SBOM before commercial distribution.
+Model-specific dependencies and their licenses are declared per pack in the
+separate `framedag-example-packs` repository.
 
-## Foundation models and demo datasets
+## External example packs
 
-External examples under `examples/foundation_models/` reference models and
-datasets with separate licenses, including a non-commercial checkpoint
-(VGGT-1B, CC-BY-NC-4.0). See `examples/foundation_models/NOTICE.md` for details.
-Nothing under `examples/foundation_models/` grants rights beyond the upstream
-model/dataset licenses.
+SAM / VGGT / 4DGS example operators, model manifests, demo data and their
+third-party notices are maintained in the separate
+[`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) repository (not included in this
+repository). Those models and datasets have separate licenses, including the
+non-commercial VGGT-1B checkpoint (CC-BY-NC-4.0); see that repository's
+`NOTICE.md` and `THIRD_PARTY_NOTICES.md`. Nothing in this repository grants
+rights beyond those upstream model/dataset licenses.
 
 ## FFmpeg license boundary
 
@@ -89,7 +93,6 @@ Include in any binary build, installer or container image:
 - `LICENSE`
 - `NOTICE`
 - `THIRD_PARTY_NOTICES.md`
-- `examples/foundation_models/NOTICE.md` if examples/demo assets accompany the release
 - ONNX Runtime `LICENSE` and `ThirdPartyNotices.txt` (from the downloaded SDK)
 - LGPL-2.1 license text for libnice / GLib, and the FFmpeg license text used
 - MPL-2.0 license text if the compiled Studio bundle includes `lightningcss`
