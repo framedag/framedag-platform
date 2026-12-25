@@ -2481,6 +2481,217 @@ TEST(ControlPlaneIntegrationTest, FramedagRuntimeConfigLifecycleAndPersistence) 
     EXPECT_TRUE(pj.value("hasApiKey", false));
 }
 
+TEST(ControlPlaneIntegrationTest, AlgorithmDevelopmentVersionsAndModelLifecycle) {
+    TempDir tmpDir("framedag_cp_algo_dev");
+    ASSERT_TRUE(tmpDir.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto postJson = [&](const std::string& path, const nlohmann::json& body) {
+        return httpCall(port, http::verb::post, path, body.dump(), token);
+    };
+    auto putJson = [&](const std::string& path, const nlohmann::json& body) {
+        return httpCall(port, http::verb::put, path, body.dump(), token);
+    };
+    auto getJson = [&](const std::string& path) {
+        return httpCall(port, http::verb::get, path, "", token);
+    };
+
+    // Dataset v1 is frozen automatically; draft versions can append samples and
+    // import hard examples, then freeze before training.
+    const std::string img = framedag_auth::base64Encode("fake-image-bytes");
+    auto dsRes = postJson("/v1/datasets",
+                          {{"id", "ds_algo_test"},
+                           {"name", "Algo Test DS"},
+                           {"labels", nlohmann::json::array({"red", "blue"})},
+                           {"samples", nlohmann::json::array({
+                                           {{"label", "red"}, {"imageBase64", img}},
+                                           {{"label", "blue"}, {"imageBase64", img}},
+                                       })}});
+    ASSERT_EQ(dsRes.status, 201) << dsRes.body;
+    auto dsJson = nlohmann::json::parse(dsRes.body);
+    EXPECT_EQ(dsJson.value("latestVersion", 0), 1);
+    EXPECT_EQ(dsJson.value("versionCount", 0), 1);
+
+    auto versRes = getJson("/v1/datasets/ds_algo_test/versions");
+    ASSERT_EQ(versRes.status, 200) << versRes.body;
+    auto versJson = nlohmann::json::parse(versRes.body);
+    ASSERT_EQ(versJson["versions"].size(), 1u);
+    EXPECT_EQ(versJson["versions"][0].value("status", ""), "frozen");
+    EXPECT_EQ(versJson["versions"][0].value("sampleCount", 0), 2);
+    const std::string v1Id = versJson["versions"][0].value("id", "");
+    ASSERT_FALSE(v1Id.empty());
+
+    auto draftRes = postJson("/v1/datasets/ds_algo_test/versions",
+                             {{"copyFromVersionId", v1Id}, {"note", "test draft"}});
+    ASSERT_EQ(draftRes.status, 201) << draftRes.body;
+    auto draftJson = nlohmann::json::parse(draftRes.body);
+    EXPECT_EQ(draftJson.value("status", ""), "draft");
+    EXPECT_EQ(draftJson.value("version", 0), 2);
+    EXPECT_EQ(draftJson.value("sampleCount", 0), 2);
+    const std::string v2Id = draftJson.value("id", "");
+    ASSERT_FALSE(v2Id.empty());
+
+    auto addSampleRes = postJson("/v1/datasets/ds_algo_test/versions/" + v2Id + "/samples",
+                                 {{"samples", nlohmann::json::array({
+                                                  {{"label", "red"}, {"imageBase64", img}},
+                                              })}});
+    ASSERT_EQ(addSampleRes.status, 200) << addSampleRes.body;
+    EXPECT_EQ(nlohmann::json::parse(addSampleRes.body).value("sampleCount", 0), 3);
+
+    const std::string hxPath = (tmpDir.path() / "hx.jpg").string();
+    {
+        std::ofstream ofs(hxPath, std::ios::binary);
+        ofs << "fake-hard-example-image";
+    }
+    ASSERT_TRUE(cp.store().insertHardExample({
+        {"id", "hx_algo_test"},
+        {"eventId", "ev_test"},
+        {"pipelineId", "pipe"},
+        {"deploymentId", "dep"},
+        {"label", "red"},
+        {"confidence", 0.4},
+        {"imagePath", hxPath},
+        {"imageWidth", 64},
+        {"imageHeight", 64},
+        {"status", "pending"},
+        {"createdAtMs", 1700000000000LL},
+    }));
+    auto importRes = postJson("/v1/datasets/ds_algo_test/versions/" + v2Id + "/import-events",
+                              {{"hardExampleIds", nlohmann::json::array({"hx_algo_test"})},
+                               {"label", "blue"}});
+    ASSERT_EQ(importRes.status, 200) << importRes.body;
+    auto importJson = nlohmann::json::parse(importRes.body);
+    EXPECT_EQ(importJson.value("imported", 0), 1);
+    EXPECT_EQ(importJson["version"].value("sampleCount", 0), 4);
+
+    // Draft version is rejected for training; frozen version is accepted and bound.
+    auto draftJob = postJson("/v1/training-jobs",
+                             {{"name", "draft job"},
+                              {"datasetId", "ds_algo_test"},
+                              {"datasetVersionId", v2Id}});
+    ASSERT_EQ(draftJob.status, 400) << draftJob.body;
+    EXPECT_EQ(nlohmann::json::parse(draftJob.body).value("error", ""),
+              "dataset_version_not_frozen");
+
+    auto freezeRes = postJson("/v1/datasets/ds_algo_test/versions/" + v2Id + "/freeze", {});
+    ASSERT_EQ(freezeRes.status, 200) << freezeRes.body;
+    auto frozenJson = nlohmann::json::parse(freezeRes.body);
+    EXPECT_EQ(frozenJson.value("status", ""), "frozen");
+    EXPECT_EQ(frozenJson.value("sampleCount", 0), 4);
+    EXPECT_FALSE(frozenJson.value("manifestSha256", "").empty());
+
+    auto dsAfter = nlohmann::json::parse(getJson("/v1/datasets/ds_algo_test").body);
+    EXPECT_EQ(dsAfter.value("latestVersion", 0), 2);
+    EXPECT_EQ(dsAfter.value("sampleCount", 0), 4);
+
+    auto jobRes = postJson("/v1/training-jobs",
+                           {{"name", "bound job"},
+                            {"datasetId", "ds_algo_test"},
+                            {"datasetVersionId", v2Id},
+                            {"config", {{"epochs", 1}, {"inputSize", 8}, {"batchSize", 2}}}});
+    ASSERT_EQ(jobRes.status, 201) << jobRes.body;
+    auto jobJson = nlohmann::json::parse(jobRes.body);
+    EXPECT_EQ(jobJson.value("datasetId", ""), "ds_algo_test");
+    EXPECT_EQ(jobJson.value("datasetVersionId", ""), v2Id);
+
+    // Model versions, stage transitions and lineage.
+    auto up1 = postJson("/v1/models",
+                        {{"name", "algo-classifier"},
+                         {"task", "classification"},
+                         {"runtime", "libtorch"},
+                         {"framework", "libtorch"},
+                         {"device", "cpu"},
+                         {"precision", "fp32"},
+                         {"contentBase64", framedag_auth::base64Encode("weights-1")}});
+    ASSERT_EQ(up1.status, 201) << up1.body;
+    auto m1 = nlohmann::json::parse(up1.body);
+    EXPECT_EQ(m1.value("familyId", ""), "algo-classifier");
+    EXPECT_EQ(m1.value("versionSeq", 0), 1);
+    EXPECT_EQ(m1.value("stage", ""), "production");
+    const std::string m1Id = m1.value("id", "");
+
+    auto up2 = postJson("/v1/models",
+                        {{"name", "algo-classifier"},
+                         {"task", "classification"},
+                         {"runtime", "libtorch"},
+                         {"framework", "libtorch"},
+                         {"device", "cpu"},
+                         {"precision", "fp32"},
+                         {"contentBase64", framedag_auth::base64Encode("weights-2")}});
+    ASSERT_EQ(up2.status, 201) << up2.body;
+    auto m2 = nlohmann::json::parse(up2.body);
+    EXPECT_EQ(m2.value("versionSeq", 0), 2);
+    const std::string m2Id = m2.value("id", "");
+
+    auto stageRes = postJson("/v1/models/" + m2Id + "/stage", {{"stage", "validated"}});
+    ASSERT_EQ(stageRes.status, 200) << stageRes.body;
+    EXPECT_EQ(nlohmann::json::parse(stageRes.body).value("stage", ""), "validated");
+    auto promoteRes = postJson("/v1/models/" + m2Id + "/stage", {{"stage", "production"}});
+    ASSERT_EQ(promoteRes.status, 200) << promoteRes.body;
+    EXPECT_EQ(nlohmann::json::parse(promoteRes.body).value("stage", ""), "production");
+    auto m1AfterPromote = nlohmann::json::parse(getJson("/v1/models/" + m1Id).body);
+    EXPECT_EQ(m1AfterPromote.value("stage", ""), "validated");
+
+    auto rollbackRes = postJson("/v1/models/" + m1Id + "/rollback", {{"reason", "test rollback"}});
+    ASSERT_EQ(rollbackRes.status, 200) << rollbackRes.body;
+    EXPECT_EQ(nlohmann::json::parse(rollbackRes.body).value("stage", ""), "production");
+    auto m2AfterRollback = nlohmann::json::parse(getJson("/v1/models/" + m2Id).body);
+    EXPECT_EQ(m2AfterRollback.value("stage", ""), "validated");
+
+    auto lineageRes = getJson("/v1/models/" + m1Id + "/lineage");
+    ASSERT_EQ(lineageRes.status, 200) << lineageRes.body;
+    auto lineage = nlohmann::json::parse(lineageRes.body);
+    EXPECT_EQ(lineage["model"].value("stage", ""), "production");
+    ASSERT_EQ(lineage["versions"].size(), 2u);
+
+    // Pipeline versions list/detail.
+    nlohmann::json validDag = {
+        {"nodes", nlohmann::json::array({
+                      {{"id", "src"}, {"type", "source.test_pattern"}},
+                      {{"id", "sink"}, {"type", "sink.whip_preview"}},
+                  })},
+        {"edges", nlohmann::json::array({{{"from", "src"}, {"to", "sink"}}})},
+    };
+    auto pipeCreate = postJson("/v1/pipelines",
+                               {{"id", "pipe_versions_test"}, {"name", "Versions Pipe"},
+                                {"dag", validDag}});
+    ASSERT_EQ(pipeCreate.status, 201) << pipeCreate.body;
+    auto pipeUpdate = putJson("/v1/pipelines/pipe_versions_test",
+                              {{"name", "Versions Pipe"}, {"dag", validDag},
+                               {"note", "second version"}});
+    ASSERT_EQ(pipeUpdate.status, 200) << pipeUpdate.body;
+    auto pipeVers = getJson("/v1/pipelines/pipe_versions_test/versions");
+    ASSERT_EQ(pipeVers.status, 200) << pipeVers.body;
+    auto pipeVersJson = nlohmann::json::parse(pipeVers.body);
+    ASSERT_EQ(pipeVersJson["versions"].size(), 2u);
+    const std::string pvId = pipeVersJson["versions"][0].value("id", "");
+    auto pvDetail = getJson("/v1/pipelines/pipe_versions_test/versions/" + pvId);
+    ASSERT_EQ(pvDetail.status, 200) << pvDetail.body;
+    EXPECT_EQ(nlohmann::json::parse(pvDetail.body).value("version", 0), 2);
+}
+
 TEST(ControlPlaneIntegrationTest, MixedWorkerDeploymentRejected) {
     TempDir tmpDir("framedag_cp_mixed_worker");
     ASSERT_TRUE(tmpDir.valid());

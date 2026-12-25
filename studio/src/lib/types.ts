@@ -119,6 +119,22 @@ export interface DagSpec {
   }
 }
 
+export interface DatasetVersionInfo {
+  id: string
+  datasetId: string
+  version: number
+  status: 'draft' | 'frozen' | 'archived' | string
+  task: string
+  labels: string[]
+  sampleCount: number
+  samples?: Record<string, unknown>[]
+  source: string
+  note: string
+  manifestSha256: string
+  createdAt: number
+  frozenAt: number
+}
+
 export interface DatasetInfo {
   id: string
   name: string
@@ -127,6 +143,9 @@ export interface DatasetInfo {
   labels: string[]
   sampleCount?: number
   samples?: Record<string, unknown>[]
+  latestVersionId?: string
+  latestVersion?: number
+  versionCount?: number
   createdAt: number
   updatedAt: number
 }
@@ -147,6 +166,9 @@ export interface TrainingJobInfo {
   name: string
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
   datasetId: string
+  datasetVersionId?: string
+  experimentId?: string
+  trainerRuntime?: string
   workflow?: DagSpec | Record<string, unknown>
   config?: Record<string, unknown>
   progress?: TrainingProgress
@@ -227,7 +249,22 @@ export interface ModelInfo {
   backendOptions?: Record<string, unknown>
   cacheKey?: string
   createdAt: number
+  familyId?: string
+  versionSeq?: number
+  stage?: 'candidate' | 'validated' | 'production' | 'archived' | string
+  parentModelId?: string
+  trainingJobId?: string
+  datasetId?: string
+  datasetVersionId?: string
   benchmarks: ModelBenchmark[]
+}
+
+export interface ModelLineageInfo {
+  model: ModelInfo
+  versions?: ModelInfo[]
+  dataset?: DatasetInfo
+  datasetVersion?: DatasetVersionInfo
+  trainingJob?: TrainingJobInfo
 }
 
 export interface DeploymentInfo {

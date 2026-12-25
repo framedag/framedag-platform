@@ -221,6 +221,8 @@ public:
     std::optional<nlohmann::json> findModel(const std::string& id);
     nlohmann::json listModels();
     bool deleteModel(const std::string& id);
+    int nextModelVersionSeq(const std::string& familyId);
+    bool setModelStage(const std::string& id, const std::string& stage);
     bool insertModelBenchmark(const nlohmann::json& b);
     nlohmann::json listModelBenchmarks(const std::string& modelId);
 
@@ -229,6 +231,10 @@ public:
     std::optional<nlohmann::json> findDataset(const std::string& id);
     nlohmann::json listDatasets();
     bool deleteDataset(const std::string& id);
+    bool upsertDatasetVersion(const nlohmann::json& v);
+    std::optional<nlohmann::json> findDatasetVersion(const std::string& id,
+                                                     bool includeSamples = true);
+    nlohmann::json listDatasetVersions(const std::string& datasetId);
     bool upsertTrainingJob(const nlohmann::json& j);
     std::optional<nlohmann::json> findTrainingJob(const std::string& id);
     nlohmann::json listTrainingJobs();
@@ -248,6 +254,9 @@ public:
                         const std::string& note = "update");
     std::optional<nlohmann::json> findPipeline(const std::string& id);
     nlohmann::json listPipelines();
+    nlohmann::json listPipelineVersions(const std::string& pipelineId);
+    std::optional<nlohmann::json> findPipelineVersion(const std::string& pipelineId,
+                                                      const std::string& versionId);
     bool deletePipeline(const std::string& id);
 
     // Deployments

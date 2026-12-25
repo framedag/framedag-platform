@@ -10,6 +10,7 @@ import type {
   AuthUser,
   DagSpec,
   DatasetInfo,
+  DatasetVersionInfo,
   DebugFrameResponse,
   DeploymentInfo,
   DeviceChannelInfo,
@@ -20,6 +21,7 @@ import type {
   HardExampleInfo,
   ModelBenchmark,
   ModelInfo,
+  ModelLineageInfo,
   OperatorDescriptor,
   OverviewStats,
   PipelineInfo,
@@ -209,6 +211,58 @@ export async function deleteDataset(id: string): Promise<void> {
   await requestJson(`/v1/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
+export async function fetchDatasetVersions(datasetId: string): Promise<DatasetVersionInfo[]> {
+  const d = await requestJson<{ versions: DatasetVersionInfo[] }>(
+    `/v1/datasets/${encodeURIComponent(datasetId)}/versions`,
+  )
+  return d.versions
+}
+
+export async function fetchDatasetVersion(
+  datasetId: string,
+  versionId: string,
+): Promise<DatasetVersionInfo> {
+  return requestJson(
+    `/v1/datasets/${encodeURIComponent(datasetId)}/versions/${encodeURIComponent(versionId)}`,
+  )
+}
+
+export async function createDatasetVersion(
+  datasetId: string,
+  payload: {
+    copyFromVersionId?: string
+    note?: string
+    source?: string
+    labels?: string[]
+  } = {},
+): Promise<DatasetVersionInfo> {
+  return requestJson(`/v1/datasets/${encodeURIComponent(datasetId)}/versions`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function freezeDatasetVersion(
+  datasetId: string,
+  versionId: string,
+): Promise<DatasetVersionInfo> {
+  return requestJson(
+    `/v1/datasets/${encodeURIComponent(datasetId)}/versions/${encodeURIComponent(versionId)}/freeze`,
+    { method: 'POST', body: JSON.stringify({}) },
+  )
+}
+
+export async function importEventsToDatasetVersion(
+  datasetId: string,
+  versionId: string,
+  payload: { eventIds?: string[]; hardExampleIds?: string[]; label?: string },
+): Promise<{ version: DatasetVersionInfo; imported: number; errors: Array<Record<string, unknown>> }> {
+  return requestJson(
+    `/v1/datasets/${encodeURIComponent(datasetId)}/versions/${encodeURIComponent(versionId)}/import-events`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  )
+}
+
 export async function fetchTrainingJobs(): Promise<TrainingJobInfo[]> {
   const d = await requestJson<{ jobs: TrainingJobInfo[] }>('/v1/training-jobs')
   return d.jobs
@@ -221,9 +275,12 @@ export async function fetchTrainingJob(id: string): Promise<TrainingJobInfo> {
 export async function createTrainingJob(payload: {
   name: string
   datasetId: string
+  datasetVersionId?: string
+  experimentId?: string
   config: Record<string, unknown>
   workflow?: Record<string, unknown>
   modelName?: string
+  trainerRuntime?: string
 }): Promise<TrainingJobInfo> {
   return requestJson('/v1/training-jobs', {
     method: 'POST',
@@ -290,6 +347,22 @@ export async function deletePipeline(id: string): Promise<void> {
   await requestJson(`/v1/pipelines/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
+export interface PipelineVersionInfo {
+  id: string
+  pipelineId: string
+  version: number
+  dag: DagSpec
+  note: string
+  createdAt: number
+}
+
+export async function fetchPipelineVersions(pipelineId: string): Promise<PipelineVersionInfo[]> {
+  const d = await requestJson<{ versions: PipelineVersionInfo[] }>(
+    `/v1/pipelines/${encodeURIComponent(pipelineId)}/versions`,
+  )
+  return d.versions
+}
+
 export async function debugPipelineFrame(
   pipelineId: string,
   dag: DagSpec,
@@ -326,6 +399,28 @@ export async function uploadModel(payload: {
 
 export async function deleteModel(id: string): Promise<void> {
   await requestJson(`/v1/models/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function setModelStage(
+  id: string,
+  stage: 'candidate' | 'validated' | 'production' | 'archived',
+  reason?: string,
+): Promise<ModelInfo> {
+  return requestJson(`/v1/models/${encodeURIComponent(id)}/stage`, {
+    method: 'POST',
+    body: JSON.stringify(reason ? { stage, reason } : { stage }),
+  })
+}
+
+export async function rollbackModel(id: string, reason?: string): Promise<ModelInfo> {
+  return requestJson(`/v1/models/${encodeURIComponent(id)}/rollback`, {
+    method: 'POST',
+    body: JSON.stringify(reason ? { reason } : {}),
+  })
+}
+
+export async function fetchModelLineage(id: string): Promise<ModelLineageInfo> {
+  return requestJson(`/v1/models/${encodeURIComponent(id)}/lineage`)
 }
 
 export async function benchmarkModel(

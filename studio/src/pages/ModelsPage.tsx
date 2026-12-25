@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Box, FileUp, Gauge, RefreshCw, Trash2, Upload } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Box, FileUp, Gauge, History, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/EmptyState'
 import { PageHeader } from '@/components/PageHeader'
@@ -35,9 +35,17 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { benchmarkModel, deleteModel, fetchModels, uploadModel } from '@/lib/api'
+import {
+  benchmarkModel,
+  deleteModel,
+  fetchModelLineage,
+  fetchModels,
+  rollbackModel,
+  setModelStage,
+  uploadModel,
+} from '@/lib/api'
 import { useI18n } from '@/i18n/I18nContext'
-import type { ModelInfo } from '@/lib/types'
+import type { ModelInfo, ModelLineageInfo } from '@/lib/types'
 
 const RUNTIMES = [
   { id: 'onnxruntime', label: 'ONNX Runtime', framework: 'onnx' },
@@ -91,6 +99,9 @@ export function ModelsPage() {
   const [runtime, setRuntime] = useState('onnxruntime')
   const [customRuntime, setCustomRuntime] = useState('')
   const [device, setDevice] = useState('cpu')
+  const [lineageModel, setLineageModel] = useState<ModelInfo | null>(null)
+  const [lineage, setLineage] = useState<ModelLineageInfo | null>(null)
+  const [lineageLoading, setLineageLoading] = useState(false)
   const [precision, setPrecision] = useState('fp32')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -191,6 +202,56 @@ export function ModelsPage() {
     }
   }
 
+  const handleStage = async (m: ModelInfo, stage: 'validated' | 'production' | 'archived') => {
+    setBusyId(m.id)
+    try {
+      await setModelStage(m.id, stage)
+      toast.success(t('Model {name} moved to {stage}', { name: m.name, stage: t(stage) }))
+      await load()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Update model stage failed'))
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleRollback = async (m: ModelInfo) => {
+    setBusyId(m.id)
+    try {
+      await rollbackModel(m.id)
+      toast.success(t('Rolled back {name} to production', { name: m.name }))
+      await load()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Rollback failed'))
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const openLineage = async (m: ModelInfo) => {
+    setLineageModel(m)
+    setLineage(null)
+    setLineageLoading(true)
+    try {
+      setLineage(await fetchModelLineage(m.id))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to load model lineage'))
+    } finally {
+      setLineageLoading(false)
+    }
+  }
+
+  const sortedModels = useMemo(
+    () =>
+      [...models].sort((a, b) => {
+        const fa = a.familyId || a.name || a.id
+        const fb = b.familyId || b.name || b.id
+        if (fa !== fb) return fa.localeCompare(fb)
+        return (b.versionSeq ?? 0) - (a.versionSeq ?? 0)
+      }),
+    [models],
+  )
+
   const handleDelete = async (m: ModelInfo) => {
     try {
       await deleteModel(m.id)
@@ -236,6 +297,7 @@ export function ModelsPage() {
               <TableRow>
                 <TableHead className="pl-5">{t('Model Name')}</TableHead>
                 <TableHead>{t('Task / Runtime')}</TableHead>
+                <TableHead>{t('Stage')}</TableHead>
                 <TableHead>{t('Size')}</TableHead>
                 <TableHead>SHA-256</TableHead>
                 <TableHead>{t('Latest Benchmark')}</TableHead>
@@ -245,7 +307,7 @@ export function ModelsPage() {
             <TableBody>
               {models.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-4">
+                  <TableCell colSpan={7} className="py-4">
                     <EmptyState
                       compact
                       icon={<Box />}
@@ -260,13 +322,24 @@ export function ModelsPage() {
                   </TableCell>
                 </TableRow>
               ) : (
-                models.map((m) => {
+                sortedModels.map((m) => {
                   const latest = m.benchmarks?.[0]
+                  const stage = m.stage || 'production'
                   return (
                     <TableRow key={m.id}>
                       <TableCell className="pl-5">
-                        <div className="text-[13px] font-medium text-ink">{m.name}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[13px] font-medium text-ink">{m.name}</span>
+                          <Badge variant="outline" className="font-mono text-[9px]">
+                            v{m.versionSeq ?? 1}
+                          </Badge>
+                        </div>
                         <div className="mt-0.5 text-[10.5px] font-mono text-ink-3">{m.id}</div>
+                        {(m.trainingJobId || m.datasetVersionId) && (
+                          <div className="mt-0.5 truncate text-[10px] text-ink-3">
+                            {[m.trainingJobId, m.datasetVersionId].filter(Boolean).join(' · ')}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1.5">
@@ -278,6 +351,21 @@ export function ModelsPage() {
                             {m.device || 'cpu'} · {m.precision || 'fp32'}
                           </Badge>
                         </div>
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            stage === 'production'
+                              ? 'success'
+                              : stage === 'validated'
+                                ? 'info'
+                                : stage === 'candidate'
+                                  ? 'warning'
+                                  : 'secondary'
+                          }
+                        >
+                          {t(stage)}
+                        </Badge>
                       </TableCell>
                       <TableCell className="text-xs text-ink-2 tabular-nums">
                         {formatBytes(m.sizeBytes)}
@@ -301,7 +389,29 @@ export function ModelsPage() {
                         )}
                       </TableCell>
                       <TableCell className="pr-5 text-right">
-                        <div className="inline-flex items-center gap-1">
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          {stage === 'candidate' && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-[11px]"
+                              disabled={busyId === m.id}
+                              onClick={() => void handleStage(m, 'validated')}
+                            >
+                              {t('Validate')}
+                            </Button>
+                          )}
+                          {stage !== 'production' && stage !== 'archived' && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-[11px]"
+                              disabled={busyId === m.id}
+                              onClick={() => void (stage === 'validated' ? handleRollback(m) : handleStage(m, 'production'))}
+                            >
+                              {t('Set Production')}
+                            </Button>
+                          )}
                           <Button
                             variant="outline"
                             size="sm"
@@ -310,7 +420,16 @@ export function ModelsPage() {
                             onClick={() => void handleBenchmark(m)}
                           >
                             <Gauge className={`size-3 ${busyId === m.id ? 'animate-pulse' : ''}`} />
-                            {busyId === m.id ? t('Benchmarking...') : t('Benchmark')}
+                            {t('Benchmark')}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            className="size-7"
+                            title={t('Lineage')}
+                            onClick={() => void openLineage(m)}
+                          >
+                            <History className="h-3.5 w-3.5" />
                           </Button>
                           <Button
                             variant="ghost"
@@ -331,6 +450,100 @@ export function ModelsPage() {
           </Table>
         </CardContent>
       </Card>
+
+      <Dialog
+        open={lineageModel !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setLineageModel(null)
+            setLineage(null)
+          }
+        }}
+      >
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t('Model Lineage')} · {lineageModel?.name}</DialogTitle>
+            <DialogDescription>
+              {lineageModel
+                ? `v${lineageModel.versionSeq ?? 1} · ${lineageModel.id} · ${t(lineageModel.stage || 'production')}`
+                : ''}
+            </DialogDescription>
+          </DialogHeader>
+          {lineageLoading ? (
+            <div className="py-8 text-center text-xs text-muted-foreground">{t('Loading...')}</div>
+          ) : lineage ? (
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="rounded-control bg-inset p-3 shadow-hairline">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                    {t('Dataset')}
+                  </div>
+                  <div className="mt-1 font-medium">
+                    {lineage.dataset?.name || '—'}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[10px] text-ink-3">
+                    {lineage.datasetVersion
+                      ? `v${lineage.datasetVersion.version} · ${lineage.datasetVersion.sampleCount} ${t('samples')} · ${lineage.datasetVersion.status}`
+                      : lineage.model.datasetVersionId || '—'}
+                  </div>
+                </div>
+                <div className="rounded-control bg-inset p-3 shadow-hairline">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                    {t('Training Job')}
+                  </div>
+                  <div className="mt-1 font-medium">
+                    {lineage.trainingJob?.name || '—'}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[10px] text-ink-3">
+                    {lineage.trainingJob
+                      ? `${lineage.trainingJob.id} · ${t(lineage.trainingJob.status)}`
+                      : lineage.model.trainingJobId || '—'}
+                  </div>
+                </div>
+              </div>
+              <div>
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                  {t('Versions in this Model')}
+                </div>
+                <div className="space-y-1.5">
+                  {(lineage.versions ?? []).map((ver) => (
+                    <div
+                      key={ver.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-inset px-3 py-2 shadow-hairline"
+                    >
+                      <span className="font-mono text-[11px]">
+                        v{ver.versionSeq ?? 1} · {ver.id}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Badge
+                          variant={
+                            ver.stage === 'production'
+                              ? 'success'
+                              : ver.stage === 'validated'
+                                ? 'info'
+                                : ver.stage === 'candidate'
+                                  ? 'warning'
+                                  : 'secondary'
+                          }
+                        >
+                          {t(ver.stage || 'production')}
+                        </Badge>
+                        <span className="text-[10px] text-ink-3">
+                          {new Date(ver.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="py-8 text-center text-xs text-muted-foreground">
+              {t('No lineage data')}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>
         <DialogContent className="max-w-xl">

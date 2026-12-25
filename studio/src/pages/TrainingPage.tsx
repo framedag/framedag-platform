@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Ban, Database, Play, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Ban, Database, History, Play, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/EmptyState'
 import { PageHeader } from '@/components/PageHeader'
@@ -32,13 +32,16 @@ import {
 import {
   cancelTrainingJob,
   createDataset,
+  createDatasetVersion,
   createTrainingJob,
   deleteDataset,
+  fetchDatasetVersions,
   fetchDatasets,
   fetchTrainingJobs,
+  freezeDatasetVersion,
 } from '@/lib/api'
 import { useI18n } from '@/i18n/I18nContext'
-import type { DatasetInfo, TrainingJobInfo } from '@/lib/types'
+import type { DatasetInfo, DatasetVersionInfo, TrainingJobInfo } from '@/lib/types'
 
 function jobBadgeVariant(status: string): NonNullable<BadgeProps['variant']> {
   if (status === 'succeeded') return 'success'
@@ -60,6 +63,11 @@ export function TrainingPage() {
   const [dsLabels, setDsLabels] = useState('ok,ng')
   const [files, setFiles] = useState<Array<{ file: File; label: string }>>([])
   const [selectedDatasetId, setSelectedDatasetId] = useState('')
+  const [datasetVersions, setDatasetVersions] = useState<DatasetVersionInfo[]>([])
+  const [selectedVersionId, setSelectedVersionId] = useState('')
+  const [versionsOpen, setVersionsOpen] = useState(false)
+  const [versionsDataset, setVersionsDataset] = useState<DatasetInfo | null>(null)
+  const [versionsBusy, setVersionsBusy] = useState(false)
   const [modelName, setModelName] = useState('trained-classifier')
   const [epochs, setEpochs] = useState(8)
   const [batchSize, setBatchSize] = useState(8)
@@ -92,9 +100,35 @@ export function TrainingPage() {
     }
   }, [t])
 
+  const loadVersions = useCallback(async (datasetId: string) => {
+    if (!datasetId) {
+      setDatasetVersions([])
+      setSelectedVersionId('')
+      return []
+    }
+    try {
+      const versions = await fetchDatasetVersions(datasetId)
+      setDatasetVersions(versions)
+      const frozen = versions.filter((v) => v.status === 'frozen')
+      setSelectedVersionId((current) =>
+        current && versions.some((v) => v.id === current && v.status === 'frozen')
+          ? current
+          : (frozen[0]?.id ?? ''),
+      )
+      return versions
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to load dataset versions'))
+      return []
+    }
+  }, [t])
+
   useEffect(() => {
     void load()
   }, [load])
+
+  useEffect(() => {
+    void loadVersions(selectedDatasetId)
+  }, [selectedDatasetId, loadVersions])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -179,11 +213,16 @@ export function TrainingPage() {
       toast.error(t('Select a dataset first'))
       return
     }
+    if (!selectedVersionId) {
+      toast.error(t('Select a frozen dataset version first'))
+      return
+    }
     setSubmitting(true)
     try {
       const job = await createTrainingJob({
         name: t('{name} training', { name: modelName || 'classifier' }),
         datasetId: selectedDatasetId,
+        datasetVersionId: selectedVersionId,
         modelName: modelName.trim() || 'trained-classifier',
         config: {
           architecture: 'small_cnn_classifier',
@@ -203,6 +242,52 @@ export function TrainingPage() {
       toast.error(err instanceof Error ? err.message : t('Failed to submit training job'))
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const openVersionsDialog = async (ds: DatasetInfo) => {
+    setVersionsDataset(ds)
+    setVersionsOpen(true)
+    setVersionsBusy(true)
+    try {
+      await loadVersions(ds.id)
+    } finally {
+      setVersionsBusy(false)
+    }
+  }
+
+  const handleCreateDraftVersion = async () => {
+    if (!versionsDataset) return
+    setVersionsBusy(true)
+    try {
+      const versions = await loadVersions(versionsDataset.id)
+      const latest = versions[0]
+      await createDatasetVersion(versionsDataset.id, {
+        copyFromVersionId: latest?.id,
+        note: latest ? t('Copy from v{version}', { version: latest.version }) : t('New draft'),
+        source: latest ? 'copy' : 'upload',
+      })
+      toast.success(t('Draft dataset version created'))
+      await loadVersions(versionsDataset.id)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Create dataset version failed'))
+    } finally {
+      setVersionsBusy(false)
+    }
+  }
+
+  const handleFreezeVersion = async (ver: DatasetVersionInfo) => {
+    setVersionsBusy(true)
+    try {
+      await freezeDatasetVersion(ver.datasetId, ver.id)
+      toast.success(t('Frozen dataset v{version}', { version: ver.version }))
+      await loadVersions(ver.datasetId)
+      setSelectedVersionId(ver.id)
+      await load()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Freeze failed'))
+    } finally {
+      setVersionsBusy(false)
     }
   }
 
@@ -247,8 +332,8 @@ export function TrainingPage() {
                 <TableRow>
                   <TableHead>{t('Name')}</TableHead>
                   <TableHead>{t('Labels')}</TableHead>
-                  <TableHead className="text-right">{t('Samples')}</TableHead>
-                  <TableHead className="w-[60px]" />
+                  <TableHead>{t('Samples')}</TableHead>
+                  <TableHead className="w-[96px]" />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -260,22 +345,38 @@ export function TrainingPage() {
                   >
                     <TableCell>
                       <div className="text-xs font-medium text-ink">{ds.name}</div>
-                      <div className="font-mono text-[10px] text-ink-3">{ds.id}</div>
+                      <div className="font-mono text-[10px] text-ink-3">
+                        {ds.id} · {t('{count} versions', { count: ds.versionCount ?? 0 })}
+                      </div>
                     </TableCell>
                     <TableCell className="text-xs text-ink-2">{(ds.labels ?? []).join(', ')}</TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">{ds.sampleCount ?? 0}</TableCell>
+                    <TableCell className="text-left text-xs tabular-nums">{ds.sampleCount ?? 0}</TableCell>
                     <TableCell>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="size-7 text-destructive"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleDatasetDelete(ds)
-                        }}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      <div className="flex items-center gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="size-7"
+                          title={t('Dataset Versions')}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void openVersionsDialog(ds)
+                          }}
+                        >
+                          <History className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="size-7 text-destructive"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleDatasetDelete(ds)
+                          }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
                     </TableCell>
                   </TableRow>
                 ))}
@@ -327,6 +428,28 @@ export function TrainingPage() {
                 </select>
               </div>
               <div className="col-span-2 space-y-1.5">
+                <Label className="text-xs">{t('Dataset Version')}</Label>
+                <select
+                  className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                  value={selectedVersionId}
+                  onChange={(e) => setSelectedVersionId(e.target.value)}
+                >
+                  <option value="">{t('Select a frozen version...')}</option>
+                  {datasetVersions
+                    .filter((v) => v.status === 'frozen')
+                    .map((v) => (
+                      <option key={v.id} value={v.id}>
+                        v{v.version} · {v.sampleCount} {t('samples')} · {t(v.source)}
+                      </option>
+                    ))}
+                </select>
+                {datasetVersions.some((v) => v.status === 'draft') && (
+                  <p className="text-[10.5px] text-amber-600 dark:text-amber-400">
+                    {t('Draft versions must be frozen in Dataset Versions before training')}
+                  </p>
+                )}
+              </div>
+              <div className="col-span-2 space-y-1.5">
                 <Label className="text-xs">{t('Model Name')}</Label>
                 <Input value={modelName} onChange={(e) => setModelName(e.target.value)} className="h-8 text-xs" />
               </div>
@@ -368,7 +491,11 @@ export function TrainingPage() {
               </div>
             </div>
             <div className="flex justify-end">
-              <Button size="sm" onClick={() => void handleCreateJob()} disabled={submitting || !selectedDatasetId}>
+              <Button
+                size="sm"
+                onClick={() => void handleCreateJob()}
+                disabled={submitting || !selectedDatasetId || !selectedVersionId}
+              >
                 <Play className="size-3.5" /> {t('Submit Training Job')}
               </Button>
             </div>
@@ -405,6 +532,11 @@ export function TrainingPage() {
                     <TableCell>
                       <div className="text-xs font-medium text-ink">{job.name}</div>
                       <div className="font-mono text-[10px] text-ink-3">{job.id}</div>
+                      {job.datasetVersionId && (
+                        <Badge variant="outline" className="mt-1 font-mono text-[9px]">
+                          {job.datasetVersionId}
+                        </Badge>
+                      )}
                       {job.error && <div className="mt-0.5 text-[10px] text-red">{job.error}</div>}
                     </TableCell>
                     <TableCell>
@@ -462,6 +594,75 @@ export function TrainingPage() {
           </Table>
         </CardContent>
       </Card>
+
+      <Dialog open={versionsOpen} onOpenChange={setVersionsOpen}>
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>
+              {t('Dataset Versions')} · {versionsDataset?.name}
+            </DialogTitle>
+            <DialogDescription>
+              {t('Draft versions can collect hard examples and samples; freeze a version before using it for training.')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">
+              {t('{count} versions', { count: datasetVersions.length })}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={versionsBusy}
+              onClick={() => void handleCreateDraftVersion()}
+            >
+              <Plus className="size-3.5" /> {t('New Draft Version')}
+            </Button>
+          </div>
+          <div className="space-y-2">
+            {datasetVersions.map((ver) => (
+              <div
+                key={ver.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-inset px-3 py-2.5 shadow-hairline"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="font-medium">v{ver.version}</span>
+                    {ver.status === 'frozen' ? (
+                      <Badge variant="success">{t('Frozen')}</Badge>
+                    ) : (
+                      <Badge variant="warning">{t('Draft')}</Badge>
+                    )}
+                    <span className="text-muted-foreground">
+                      {ver.sampleCount} {t('samples')} · {(ver.labels ?? []).join(', ')}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[10px] text-ink-3">
+                    {ver.id}
+                    {ver.note ? ` · ${ver.note}` : ''}
+                    {ver.manifestSha256 ? ` · ${ver.manifestSha256.slice(0, 12)}` : ''}
+                  </div>
+                </div>
+                {ver.status === 'draft' && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-[11px]"
+                    disabled={versionsBusy}
+                    onClick={() => void handleFreezeVersion(ver)}
+                  >
+                    <Snowflake className="size-3.5" /> {t('Freeze Version')}
+                  </Button>
+                )}
+              </div>
+            ))}
+            {datasetVersions.length === 0 && (
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                {t('No dataset versions yet')}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={datasetOpen} onOpenChange={setDatasetOpen}>
         <DialogContent className="max-w-2xl">

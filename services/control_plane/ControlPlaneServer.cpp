@@ -613,6 +613,50 @@ nlohmann::json injectCustomOperators(nlohmann::json dag, MetadataStore& store) {
     return dag;
 }
 
+// Backward compatibility for datasets created before dataset versions existed:
+// synthesize a frozen v1 snapshot from the dataset row on first use.
+std::optional<nlohmann::json> ensureLegacyDatasetVersion(MetadataStore& store,
+                                                         const std::string& datasetId) {
+    auto versions = store.listDatasetVersions(datasetId);
+    if (!versions.empty()) return store.findDatasetVersion(versions[0]["id"], true);
+    auto ds = store.findDataset(datasetId);
+    if (!ds) return std::nullopt;
+    const int64_t ts = nowMs();
+    const auto labels = ds->value("labels", nlohmann::json::array());
+    const auto samples = ds->value("samples", nlohmann::json::array());
+    nlohmann::json ver = {
+        {"id", "dsv_" + framedag_auth::randomHex(6)},
+        {"datasetId", datasetId},
+        {"version", 1},
+        {"status", "frozen"},
+        {"task", ds->value("task", "classification")},
+        {"labels", labels},
+        {"samples", samples},
+        {"source", "legacy"},
+        {"note", "migrated from dataset record"},
+        {"manifestSha256", framedag_auth::sha256Hex(labels.dump() + samples.dump())},
+        {"createdAt", ts},
+        {"frozenAt", ts},
+    };
+    if (!store.upsertDatasetVersion(ver)) return std::nullopt;
+    return store.findDatasetVersion(ver["id"], true);
+}
+
+std::optional<nlohmann::json> latestFrozenDatasetVersion(MetadataStore& store,
+                                                         const std::string& datasetId) {
+    auto versions = store.listDatasetVersions(datasetId);
+    if (versions.empty()) {
+        ensureLegacyDatasetVersion(store, datasetId);
+        versions = store.listDatasetVersions(datasetId);
+    }
+    for (const auto& v : versions) {
+        if (v.value("status", "") == "frozen") {
+            return store.findDatasetVersion(v.value("id", ""), true);
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<std::pair<std::string, std::string>> extractDeploymentInputs(
     const nlohmann::json& j) {
     std::vector<std::pair<std::string, std::string>> out;
@@ -1200,10 +1244,15 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                     const std::string framework = model.value("framework", runtime);
                     const std::string precision = model.value("precision", "fp32");
                     const std::string sha = framedag_auth::sha256Hex(bytes);
+                    const std::string modelName =
+                        model.value("name", job.value("name", "trained-model"));
+                    std::string familyId = model.value("familyId", modelName);
+                    if (familyId.empty()) familyId = modelName.empty() ? modelId : modelName;
+                    const int versionSeq = m_store.nextModelVersionSeq(familyId);
                     nlohmann::json modelDoc = {
                         {"id", modelId},
-                        {"name", model.value("name", job.value("name", "trained-model"))},
-                        {"version", "trained"},
+                        {"name", modelName},
+                        {"version", "v" + std::to_string(versionSeq)},
                         {"task", model.value("task", "classification")},
                         {"framework", framework},
                         {"filePath", modelPath},
@@ -1224,9 +1273,17 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                             {"manifestPath", model.value("manifestPath", "")},
                             {"trainingJobId", jobId},
                             {"datasetId", job.value("datasetId", "")},
+                            {"datasetVersionId", job.value("datasetVersionId", "")},
                         }},
                         {"cacheKey", runtime + ":" + sha.substr(0, 16)},
                         {"createdAt", finishedAt},
+                        {"familyId", familyId},
+                        {"versionSeq", versionSeq},
+                        {"stage", "candidate"},
+                        {"parentModelId", model.value("parentModelId", "")},
+                        {"trainingJobId", jobId},
+                        {"datasetId", job.value("datasetId", "")},
+                        {"datasetVersionId", job.value("datasetVersionId", "")},
                     };
                     if (!m_store.insertModel(modelDoc)) {
                         job["status"] = "failed";
@@ -3998,12 +4055,15 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
         if (!rc.requireScope("models:write")) return true;
         const std::string modelId = "mdl_" + framedag_auth::randomHex(6);
         std::string name = "model.bin";
-        std::string version = "v1";
+        std::string version;
         std::string task = "detect";
         std::string framework = "generic";
         std::string runtime = "other";
         std::string device = "cpu";
         std::string precision = "fp32";
+        std::string familyId;
+        std::string parentModelId;
+        std::string stage = "production";
         nlohmann::json backendOptions = nlohmann::json::object();
         nlohmann::json labels = nlohmann::json::array();
         std::string rawBytes;
@@ -4013,12 +4073,17 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
             nlohmann::json body;
             if (!rc.parseBody(body)) return true;
             name = body.value("name", name);
-            version = body.value("version", version);
+            version = body.value("version", "");
             task = body.value("task", task);
             framework = body.value("framework", framework);
             runtime = body.value("runtime", runtime);
             device = body.value("device", device);
             precision = body.value("precision", precision);
+            familyId = body.value("familyId", body.value("family_id", ""));
+            parentModelId = body.value("parentModelId", "");
+            if (body.contains("stage") && body["stage"].is_string()) {
+                stage = body["stage"].get<std::string>();
+            }
             if (body.contains("labels") && body["labels"].is_array()) labels = body["labels"];
             if (body.contains("backendOptions")) {
                 if (body["backendOptions"].is_object()) {
@@ -4120,6 +4185,12 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
             "ck_" + framedag_auth::sha256Hex(sha + "|" + runtime + "|" + device + "|" +
                                               precision + "|" + backendOptions.dump())
                         .substr(0, 24);
+        if (familyId.empty()) familyId = name.empty() ? modelId : name;
+        const int versionSeq = m_store.nextModelVersionSeq(familyId);
+        if (version.empty()) version = "v" + std::to_string(versionSeq);
+        static const std::set<std::string> kStages = {
+            "candidate", "validated", "production", "archived"};
+        if (!kStages.count(stage)) stage = "production";
         nlohmann::json modelDoc = {
             {"id", modelId},
             {"name", name},
@@ -4138,6 +4209,13 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
             {"backendOptions", backendOptions},
             {"cacheKey", cacheKey},
             {"createdAt", nowMs()},
+            {"familyId", familyId},
+            {"versionSeq", versionSeq},
+            {"stage", stage},
+            {"parentModelId", parentModelId},
+            {"trainingJobId", ""},
+            {"datasetId", ""},
+            {"datasetVersionId", ""},
         };
         if (!m_store.insertModel(modelDoc)) {
             spdlog::warn("Persistence operation failed: {}", "insertModel");
@@ -4152,7 +4230,89 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
     {
         static const std::regex mdlRe("^/v1/models/([^/]+)$");
         static const std::regex mdlBmRe("^/v1/models/([^/]+)/benchmark$");
+        static const std::regex mdlActionRe("^/v1/models/([^/]+)/(stage|rollback|lineage)$");
         std::smatch m;
+        if (std::regex_match(rc.path, m, mdlActionRe)) {
+            const std::string modelId = m[1].str();
+            const std::string action = m[2].str();
+            if (action == "lineage") {
+                if (rc.req.method() != http::verb::get) return false;
+                if (!rc.requireScope("models:read")) return true;
+                auto mdl = m_store.findModel(modelId);
+                if (!mdl) {
+                    rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}},
+                                      rc.cors));
+                    return true;
+                }
+                const std::string familyId = mdl->value("familyId", mdl->value("name", modelId));
+                nlohmann::json versions = nlohmann::json::array();
+                for (const auto& item : m_store.listModels()) {
+                    const std::string itemFamily = item.value("familyId", item.value("name", ""));
+                    if (itemFamily == familyId) versions.push_back(item);
+                }
+                std::sort(versions.begin(), versions.end(), [](const nlohmann::json& a,
+                                                               const nlohmann::json& b) {
+                    return a.value("versionSeq", 0) < b.value("versionSeq", 0);
+                });
+                nlohmann::json lineage = {
+                    {"model", *mdl},
+                    {"versions", std::move(versions)},
+                };
+                const std::string trainingJobId = mdl->value("trainingJobId", "");
+                if (!trainingJobId.empty()) {
+                    auto job = m_store.findTrainingJob(trainingJobId);
+                    if (job) lineage["trainingJob"] = *job;
+                }
+                const std::string datasetId = mdl->value("datasetId", "");
+                if (!datasetId.empty()) {
+                    auto ds = m_store.findDataset(datasetId);
+                    if (ds) {
+                        ds->erase("samples");
+                        lineage["dataset"] = *ds;
+                    }
+                }
+                const std::string versionId = mdl->value("datasetVersionId", "");
+                if (!versionId.empty()) {
+                    auto ver = m_store.findDatasetVersion(versionId, false);
+                    if (ver) lineage["datasetVersion"] = *ver;
+                }
+                rc.send(makeJsonResp(http::status::ok, lineage, rc.cors));
+                return true;
+            }
+            if (rc.req.method() == http::verb::post) {
+                if (!rc.requireScope("models:write")) return true;
+                auto mdl = m_store.findModel(modelId);
+                if (!mdl) {
+                    rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}},
+                                      rc.cors));
+                    return true;
+                }
+                nlohmann::json body;
+                if (!rc.parseBody(body)) return true;
+                std::string stage = action == "rollback" ? "production"
+                                                         : body.value("stage", "");
+                static const std::set<std::string> kStages = {
+                    "candidate", "validated", "production", "archived"};
+                if (!kStages.count(stage)) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                      {{"error", "invalid_stage"}, {"stage", stage}}, rc.cors));
+                    return true;
+                }
+                if (!m_store.setModelStage(modelId, stage)) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                      {{"error", "persist_failed"}}, rc.cors));
+                    return true;
+                }
+                const std::string auditAction =
+                    action == "rollback" ? "model.rollback" : "model.stage";
+                (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                             auditAction, modelId, "ok",
+                                             body.value("reason", std::string()));
+                rc.send(makeJsonResp(http::status::ok, *m_store.findModel(modelId), rc.cors));
+                return true;
+            }
+            return false;
+        }
         if (rc.req.method() == http::verb::get && std::regex_match(rc.path, m, mdlRe)) {
             if (!rc.requireScope("models:read")) return true;
             auto mdl = m_store.findModel(m[1].str());
@@ -4369,6 +4529,33 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
         return true;
     }
     {
+        static const std::regex pipeVerRe("^/v1/pipelines/([^/]+)/versions(?:/([^/]+))?$");
+        std::smatch vm;
+        if (rc.req.method() == http::verb::get &&
+            std::regex_match(rc.path, vm, pipeVerRe)) {
+            if (!rc.requireScope("pipelines:read")) return true;
+            const std::string pipelineId = vm[1].str();
+            if (!m_store.findPipeline(pipelineId)) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+                return true;
+            }
+            if (!vm[2].matched) {
+                rc.send(makeJsonResp(http::status::ok,
+                                     {{"versions", m_store.listPipelineVersions(pipelineId)}},
+                                     rc.cors));
+                return true;
+            }
+            auto ver = m_store.findPipelineVersion(pipelineId, vm[2].str());
+            if (!ver) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "version_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            rc.send(makeJsonResp(http::status::ok, *ver, rc.cors));
+            return true;
+        }
+    }
+    {
         static const std::regex pipeRe("^/v1/pipelines/([^/]+)$");
         static const std::regex pipeDbgRe("^/v1/pipelines/([^/]+)/debug-frame$");
         std::smatch m;
@@ -4508,6 +4695,349 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
 }
 
 bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
+    // Dataset versions: /v1/datasets/:id/versions[/:versionId[/samples|freeze|import-events]]
+    {
+        static const std::regex dsVerRe(
+            "^/v1/datasets/([^/]+)/versions(?:/([^/]+))?(?:/(samples|freeze|import-events))?$");
+        std::smatch vm;
+        if (std::regex_match(rc.path, vm, dsVerRe)) {
+            const std::string datasetId = vm[1].str();
+            const bool hasVersion = vm[2].matched;
+            const std::string versionId = hasVersion ? vm[2].str() : "";
+            const std::string action = vm[3].matched ? vm[3].str() : "";
+            auto ds = m_store.findDataset(datasetId);
+            if (!ds) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "dataset_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            if (rc.req.method() == http::verb::get && !hasVersion) {
+                if (!rc.requireScope("pipelines:read")) return true;
+                if (m_store.listDatasetVersions(datasetId).empty()) {
+                    ensureLegacyDatasetVersion(m_store, datasetId);
+                }
+                rc.send(makeJsonResp(http::status::ok,
+                                     {{"versions", m_store.listDatasetVersions(datasetId)}},
+                                     rc.cors));
+                return true;
+            }
+            if (rc.req.method() == http::verb::post && !hasVersion) {
+                if (!rc.requireScope("pipelines:write")) return true;
+                nlohmann::json body;
+                if (!rc.parseBody(body)) return true;
+                const std::string copyFrom = body.value("copyFromVersionId", "");
+                nlohmann::json labels = ds->value("labels", nlohmann::json::array());
+                nlohmann::json samples = nlohmann::json::array();
+                std::string source = body.value("source", "upload");
+                if (!copyFrom.empty()) {
+                    auto srcVer = m_store.findDatasetVersion(copyFrom, true);
+                    if (!srcVer || srcVer->value("datasetId", "") != datasetId) {
+                        rc.send(makeJsonResp(http::status::bad_request,
+                                             {{"error", "source_version_not_found"}}, rc.cors));
+                        return true;
+                    }
+                    labels = srcVer->value("labels", nlohmann::json::array());
+                    samples = srcVer->value("samples", nlohmann::json::array());
+                    source = body.value("source", "copy");
+                } else if (body.contains("labels") && body["labels"].is_array()) {
+                    labels = body["labels"];
+                }
+                int nextVersion = 1;
+                for (const auto& existing : m_store.listDatasetVersions(datasetId)) {
+                    nextVersion = std::max(nextVersion, existing.value("version", 0) + 1);
+                }
+                const int64_t ts = nowMs();
+                nlohmann::json versionDoc = {
+                    {"id", "dsv_" + framedag_auth::randomHex(6)},
+                    {"datasetId", datasetId},
+                    {"version", nextVersion},
+                    {"status", "draft"},
+                    {"task", ds->value("task", "classification")},
+                    {"labels", labels},
+                    {"samples", samples},
+                    {"source", source},
+                    {"note", body.value("note", "")},
+                    {"manifestSha256", ""},
+                    {"createdAt", ts},
+                    {"frozenAt", 0},
+                };
+                if (!m_store.upsertDatasetVersion(versionDoc)) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "persist_failed"}}, rc.cors));
+                    return true;
+                }
+                (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                             "dataset.version.create", versionDoc["id"].get<std::string>(),
+                                             "ok");
+                auto saved = m_store.findDatasetVersion(versionDoc["id"], true);
+                rc.send(makeJsonResp(http::status::created, saved ? *saved : versionDoc, rc.cors));
+                return true;
+            }
+            auto versionOpt = m_store.findDatasetVersion(versionId, true);
+            if (!versionOpt || versionOpt->value("datasetId", "") != datasetId) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "version_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            auto version = *versionOpt;
+            if (rc.req.method() == http::verb::get && action.empty()) {
+                if (!rc.requireScope("pipelines:read")) return true;
+                rc.send(makeJsonResp(http::status::ok, version, rc.cors));
+                return true;
+            }
+            if (rc.req.method() != http::verb::post) return false;
+            if (!rc.requireScope("pipelines:write")) return true;
+            if (version.value("status", "") != "draft") {
+                rc.send(makeJsonResp(http::status::conflict,
+                                     {{"error", "version_not_draft"},
+                                      {"status", version.value("status", "")}},
+                                     rc.cors));
+                return true;
+            }
+            if (action == "samples") {
+                nlohmann::json body;
+                if (!rc.parseBody(body)) return true;
+                nlohmann::json incoming = body.contains("samples") && body["samples"].is_array()
+                                              ? body["samples"]
+                                              : nlohmann::json::array({body});
+                if (incoming.empty()) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "samples_required"}}, rc.cors));
+                    return true;
+                }
+                auto labels = version.value("labels", nlohmann::json::array());
+                auto samples = version.value("samples", nlohmann::json::array());
+                const std::filesystem::path samplesDir =
+                    std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "datasets" /
+                                              datasetId / versionId / "samples");
+                std::error_code ec;
+                std::filesystem::create_directories(samplesDir, ec);
+                if (ec) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "dataset_dir_failed"}}, rc.cors));
+                    return true;
+                }
+                std::string failDetail;
+                for (const auto& itemSample : incoming) {
+                    if (!itemSample.is_object()) {
+                        failDetail = "invalid sample object";
+                        break;
+                    }
+                    int labelIdx = -1;
+                    std::string label;
+                    if (itemSample.contains("label")) {
+                        if (itemSample["label"].is_string()) {
+                            label = itemSample["label"].get<std::string>();
+                            for (size_t i = 0; i < labels.size(); ++i) {
+                                if (labels[i].is_string() && labels[i].get<std::string>() == label) {
+                                    labelIdx = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                        } else if (itemSample["label"].is_number_integer()) {
+                            const int v = itemSample["label"].get<int>();
+                            if (v >= 0 && v < static_cast<int>(labels.size())) {
+                                labelIdx = v;
+                                label = labels[static_cast<size_t>(v)].get<std::string>();
+                            }
+                        }
+                    }
+                    if (labelIdx < 0) {
+                        failDetail = "sample label must be in labels";
+                        break;
+                    }
+                    std::string b64 = itemSample.value("imageBase64", "");
+                    const size_t comma = b64.find(',');
+                    if (b64.rfind("data:", 0) == 0 && comma != std::string::npos) {
+                        b64 = b64.substr(comma + 1);
+                    }
+                    auto decoded = framedag_auth::base64Decode(b64);
+                    if (!decoded || decoded->empty() || decoded->size() > 64 * 1024 * 1024) {
+                        failDetail = "invalid imageBase64";
+                        break;
+                    }
+                    const size_t idx = samples.size();
+                    const auto samplePath = samplesDir / ("sample_" + std::to_string(idx) + ".img");
+                    if (!writeFileBytes(samplePath.string(), decoded->data(), decoded->size())) {
+                        failDetail = "failed to write sample image";
+                        break;
+                    }
+                    samples.push_back({
+                        {"id", "s_" + std::to_string(idx)},
+                        {"imagePath", samplePath.string()},
+                        {"label", label},
+                        {"labelIndex", labelIdx},
+                    });
+                }
+                if (!failDetail.empty()) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "invalid_sample"}, {"detail", failDetail}},
+                                         rc.cors));
+                    return true;
+                }
+                version["labels"] = labels;
+                version["samples"] = samples;
+                if (!m_store.upsertDatasetVersion(version)) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "persist_failed"}}, rc.cors));
+                    return true;
+                }
+                auto saved = m_store.findDatasetVersion(versionId, true);
+                rc.send(makeJsonResp(http::status::ok, saved ? *saved : version, rc.cors));
+                return true;
+            }
+            if (action == "freeze") {
+                auto samples = version.value("samples", nlohmann::json::array());
+                if (samples.empty()) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "samples_required"}}, rc.cors));
+                    return true;
+                }
+                const int64_t ts = nowMs();
+                const auto labels = version.value("labels", nlohmann::json::array());
+                version["status"] = "frozen";
+                version["manifestSha256"] =
+                    framedag_auth::sha256Hex(labels.dump() + samples.dump());
+                version["frozenAt"] = ts;
+                if (!m_store.upsertDatasetVersion(version)) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "persist_failed"}}, rc.cors));
+                    return true;
+                }
+                const int64_t createdAt = ds->value<int64_t>("createdAt", ts);
+                nlohmann::json updatedDs = {
+                    {"id", datasetId},
+                    {"name", ds->value("name", datasetId)},
+                    {"description", ds->value("description", "")},
+                    {"task", ds->value("task", "classification")},
+                    {"labels", labels},
+                    {"samples", samples},
+                    {"createdAt", createdAt},
+                    {"updatedAt", ts},
+                };
+                (void)m_store.upsertDataset(updatedDs);
+                (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                             "dataset.version.freeze", versionId, "ok");
+                auto saved = m_store.findDatasetVersion(versionId, true);
+                rc.send(makeJsonResp(http::status::ok, saved ? *saved : version, rc.cors));
+                return true;
+            }
+            if (action == "import-events") {
+                nlohmann::json body;
+                if (!rc.parseBody(body)) return true;
+                auto labels = version.value("labels", nlohmann::json::array());
+                auto samples = version.value("samples", nlohmann::json::array());
+                std::string defaultLabel = body.value("label", "");
+                if (!defaultLabel.empty()) {
+                    bool exists = std::any_of(labels.begin(), labels.end(),
+                                              [&](const nlohmann::json& l) {
+                                                  return l.is_string() &&
+                                                         l.get<std::string>() == defaultLabel;
+                                              });
+                    if (!exists) labels.push_back(defaultLabel);
+                }
+                if (labels.empty()) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "label_required"}}, rc.cors));
+                    return true;
+                }
+                const auto pickLabel = [&](const std::string& candidate) {
+                    if (!defaultLabel.empty()) return defaultLabel;
+                    if (!candidate.empty()) {
+                        for (const auto& l : labels) {
+                            if (l.is_string() && l.get<std::string>() == candidate)
+                                return candidate;
+                        }
+                    }
+                    return labels[0].get<std::string>();
+                };
+                const std::filesystem::path samplesDir =
+                    std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "datasets" /
+                                              datasetId / versionId / "samples");
+                std::error_code ec;
+                std::filesystem::create_directories(samplesDir, ec);
+                if (ec) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "dataset_dir_failed"}}, rc.cors));
+                    return true;
+                }
+                nlohmann::json errors = nlohmann::json::array();
+                int imported = 0;
+                auto addSample = [&](const std::string& sourcePath,
+                                     const std::string& label,
+                                     nlohmann::json provenance) {
+                    const std::string bytes = readFileBytes(sourcePath);
+                    if (bytes.empty()) {
+                        errors.push_back(provenance);
+                        return;
+                    }
+                    const size_t idx = samples.size();
+                    const auto dst = samplesDir / ("sample_" + std::to_string(idx) + ".img");
+                    if (!writeFileBytes(dst.string(), bytes.data(), bytes.size())) {
+                        errors.push_back(provenance);
+                        return;
+                    }
+                    provenance["imagePath"] = dst.string();
+                    provenance["label"] = label;
+                    provenance["id"] = "s_" + std::to_string(idx);
+                    samples.push_back(std::move(provenance));
+                    ++imported;
+                };
+                if (body.contains("hardExampleIds") && body["hardExampleIds"].is_array()) {
+                    for (const auto& idVal : body["hardExampleIds"]) {
+                        if (!idVal.is_string()) continue;
+                        const std::string hid = idVal.get<std::string>();
+                        auto hx = m_store.findHardExample(hid);
+                        if (!hx) {
+                            errors.push_back({{"sourceType", "hard_example"}, {"sourceId", hid},
+                                              {"error", "not_found"}});
+                            continue;
+                        }
+                        addSample(hx->value("imagePath", ""),
+                                  pickLabel(hx->value("label", "")),
+                                  {{"sourceType", "hard_example"}, {"sourceId", hid},
+                                   {"sourceEventId", hx->value("eventId", "")}});
+                    }
+                }
+                if (body.contains("eventIds") && body["eventIds"].is_array()) {
+                    for (const auto& idVal : body["eventIds"]) {
+                        if (!idVal.is_string()) continue;
+                        const std::string eid = idVal.get<std::string>();
+                        auto ev = m_store.findEvent(eid);
+                        if (!ev) {
+                            errors.push_back({{"sourceType", "event"}, {"sourceId", eid},
+                                              {"error", "not_found"}});
+                            continue;
+                        }
+                        addSample(ev->value("snapshotPath", ""),
+                                  pickLabel(ev->value("label", "")),
+                                  {{"sourceType", "event"}, {"sourceEventId", eid}});
+                    }
+                }
+                if (imported == 0) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "import_failed"}, {"errors", errors}},
+                                         rc.cors));
+                    return true;
+                }
+                version["labels"] = labels;
+                version["samples"] = samples;
+                if (!m_store.upsertDatasetVersion(version)) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "persist_failed"}}, rc.cors));
+                    return true;
+                }
+                auto saved = m_store.findDatasetVersion(versionId, false);
+                rc.send(makeJsonResp(http::status::ok,
+                                     {{"version", saved ? *saved : version},
+                                      {"imported", imported},
+                                      {"errors", errors}},
+                                     rc.cors));
+                return true;
+            }
+            return false;
+        }
+    }
     static const std::regex dsRe("^/v1/datasets(?:/([^/]+))?$");
     std::smatch m;
     if (!std::regex_match(rc.path, m, dsRe)) return false;
@@ -4660,11 +5190,35 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                                  {{"error", "persist_failed"}}, rc.cors));
             return true;
         }
+        const std::string versionId = "dsv_" + framedag_auth::randomHex(6);
+        const std::string manifestSha =
+            framedag_auth::sha256Hex(nlohmann::json(labels).dump() + samples.dump());
+        nlohmann::json versionDoc = {
+            {"id", versionId},
+            {"datasetId", id},
+            {"version", 1},
+            {"status", "frozen"},
+            {"task", task},
+            {"labels", labels},
+            {"samples", samples},
+            {"source", "upload"},
+            {"note", "initial upload"},
+            {"manifestSha256", manifestSha},
+            {"createdAt", ts},
+            {"frozenAt", ts},
+        };
+        if (!m_store.upsertDatasetVersion(versionDoc)) {
+            std::filesystem::remove_all(dir, ec);
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
         if (!m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "dataset.create",
                                     id, "ok")) {
             spdlog::warn("Persistence operation failed: {}", "appendAuditLog");
         }
-        rc.send(makeJsonResp(http::status::created, ds, rc.cors));
+        auto enriched = m_store.findDataset(id);
+        rc.send(makeJsonResp(http::status::created, enriched ? *enriched : ds, rc.cors));
         return true;
     }
     if (rc.req.method() == http::verb::delete_ && item) {
@@ -4722,6 +5276,35 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
                                  rc.cors));
             return true;
         }
+        std::string datasetVersionId = body.value("datasetVersionId", "");
+        std::optional<nlohmann::json> dsVersion;
+        if (!datasetVersionId.empty()) {
+            dsVersion = m_store.findDatasetVersion(datasetVersionId, true);
+            if (!dsVersion) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_not_found"}}, rc.cors));
+                return true;
+            }
+            if (dsVersion->value("datasetId", "") != datasetId) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_mismatch"}}, rc.cors));
+                return true;
+            }
+            if (dsVersion->value("status", "") != "frozen") {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_not_frozen"}}, rc.cors));
+                return true;
+            }
+        } else {
+            dsVersion = latestFrozenDatasetVersion(m_store, datasetId);
+            if (!dsVersion) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_required"}}, rc.cors));
+                return true;
+            }
+            datasetVersionId = dsVersion->value("id", "");
+        }
+        const std::string experimentId = body.value("experimentId", "");
         const std::string id = body.value("id", "train_" + framedag_auth::randomHex(6));
         if (id.empty() || !std::regex_match(id, std::regex("^[A-Za-z0-9_.-]{1,80}$"))) {
             rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_job_id"}},
@@ -4759,8 +5342,11 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"outputDir", outDir.string()},
             {"modelName", modelName},
             {"trainerRuntime", trainerRuntime},
-            {"dataset", {{"labels", ds->value("labels", nlohmann::json::array())},
-                         {"samples", ds->value("samples", nlohmann::json::array())}}},
+            {"datasetId", datasetId},
+            {"datasetVersionId", datasetVersionId},
+            {"experimentId", experimentId},
+            {"dataset", {{"labels", dsVersion->value("labels", nlohmann::json::array())},
+                         {"samples", dsVersion->value("samples", nlohmann::json::array())}}},
             {"config", config},
             {"workflow", workflow},
         };
@@ -4775,6 +5361,8 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"name", name},
             {"status", "queued"},
             {"datasetId", datasetId},
+            {"datasetVersionId", datasetVersionId},
+            {"experimentId", experimentId},
             {"trainerRuntime", trainerRuntime},
             {"workflow", workflow},
             {"config", config},

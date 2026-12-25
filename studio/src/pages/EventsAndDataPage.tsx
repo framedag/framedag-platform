@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, Cuboid, Download, Flag, Gauge, Play, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
+import { Check, Cuboid, Database, Download, Flag, Gauge, Play, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/EmptyState'
 import { PageHeader } from '@/components/PageHeader'
@@ -11,7 +11,16 @@ import { StatCard } from '@/components/StatCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Table,
   TableBody,
@@ -22,21 +31,27 @@ import {
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
+  createDatasetVersion,
   createEventSubscription,
   deleteEventSubscription,
   exportHardExamples,
   fetchAuthedBlobUrl,
+  fetchDatasetVersions,
+  fetchDatasets,
   fetchEventDeliveries,
   fetchEventStats,
   fetchEventSubscriptions,
   fetchEventsPage,
   fetchHardExamples,
+  importEventsToDatasetVersion,
   submitEventFeedback,
   testEventSubscription,
   updateEventSubscription,
 } from '@/lib/api'
 import { useI18n } from '@/i18n/I18nContext'
 import type {
+  DatasetInfo,
+  DatasetVersionInfo,
   EventDeliveryInfo,
   EventFilters,
   EventStats,
@@ -132,6 +147,13 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
   const [subUrl, setSubUrl] = useState('')
   const [subSecret, setSubSecret] = useState('')
   const [subTypes, setSubTypes] = useState('inference.*,algorithm.*,quality.*,rule.*')
+  const [importTarget, setImportTarget] = useState<HardExampleInfo | null>(null)
+  const [importDatasets, setImportDatasets] = useState<DatasetInfo[]>([])
+  const [importDatasetId, setImportDatasetId] = useState('')
+  const [importLabel, setImportLabel] = useState('')
+  const [importVersions, setImportVersions] = useState<DatasetVersionInfo[]>([])
+  const [importVersionId, setImportVersionId] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -244,6 +266,80 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
       await load()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('Failed to delete subscription'))
+    }
+  }
+
+  const loadImportVersions = useCallback(async (datasetId: string) => {
+    if (!datasetId) {
+      setImportVersions([])
+      setImportVersionId('')
+      return
+    }
+    try {
+      const versions = await fetchDatasetVersions(datasetId)
+      setImportVersions(versions)
+      const draft = versions.find((v) => v.status === 'draft')
+      setImportVersionId(draft?.id ?? '')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to load dataset versions'))
+      setImportVersions([])
+      setImportVersionId('')
+    }
+  }, [t])
+
+  const openImportDialog = async (hx: HardExampleInfo) => {
+    setImportTarget(hx)
+    setImportLabel(hx.label || '')
+    setImportBusy(false)
+    try {
+      const ds = await fetchDatasets()
+      setImportDatasets(ds)
+      const first = ds[0]
+      setImportDatasetId(first?.id ?? '')
+      await loadImportVersions(first?.id ?? '')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to load datasets'))
+    }
+  }
+
+  const handleImportHardExample = async () => {
+    if (!importTarget || !importDatasetId) {
+      toast.error(t('Select a dataset first'))
+      return
+    }
+    const label = importLabel.trim()
+    if (!label) {
+      toast.error(t('Please enter a label'))
+      return
+    }
+    setImportBusy(true)
+    try {
+      let versionId = importVersionId
+      if (!versionId) {
+        const versions = await fetchDatasetVersions(importDatasetId)
+        const created = await createDatasetVersion(importDatasetId, {
+          copyFromVersionId: versions[0]?.id,
+          note: t('Import hard examples'),
+          source: 'hard_examples',
+        })
+        versionId = created.id
+      }
+      const res = await importEventsToDatasetVersion(importDatasetId, versionId, {
+        hardExampleIds: [importTarget.id],
+        label,
+      })
+      toast.success(
+        t('Added to dataset draft v{version} ({count} samples)', {
+          version: res.version.version,
+          count: res.version.sampleCount,
+        }),
+      )
+      setImportTarget(null)
+      void load()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Import failed'))
+    } finally {
+      setImportBusy(false)
     }
   }
 
@@ -646,6 +742,14 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
                     <div className="text-[11px] font-mono text-muted-foreground tabular-nums">
                       {(hx.confidence * 100).toFixed(1)}% · {hx.imageWidth}×{hx.imageHeight}
                     </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="mt-1 h-7 w-full text-[11px]"
+                      onClick={() => void openImportDialog(hx)}
+                    >
+                      <Database className="size-3" /> {t('Add to Dataset')}
+                    </Button>
                   </CardContent>
                 </Card>
               ))}
@@ -653,6 +757,88 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
           )}
         </TabsContent>
       </Tabs>
+
+      <Dialog
+        open={importTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setImportTarget(null)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('Add Hard Example to Dataset')}</DialogTitle>
+            <DialogDescription>
+              {t('The sample is written into a dataset draft version. Freeze the version in Model Training before training.')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Dataset')}</Label>
+              <select
+                className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                value={importDatasetId}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setImportDatasetId(next)
+                  void loadImportVersions(next)
+                }}
+              >
+                <option value="">{t('Select a dataset...')}</option>
+                {importDatasets.map((ds) => (
+                  <option key={ds.id} value={ds.id}>
+                    {ds.name} · v{ds.latestVersion ?? 1}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Target Version')}</Label>
+              <select
+                className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                value={importVersionId}
+                onChange={(e) => setImportVersionId(e.target.value)}
+              >
+                <option value="">{t('Create new draft from latest version')}</option>
+                {importVersions
+                  .filter((v) => v.status === 'draft')
+                  .map((v) => (
+                    <option key={v.id} value={v.id}>
+                      v{v.version} · {t('Draft')} · {v.sampleCount} {t('samples')}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Label')}</Label>
+              <Input
+                value={importLabel}
+                onChange={(e) => setImportLabel(e.target.value)}
+                placeholder={importTarget?.label || 'red'}
+                className="h-8 text-xs"
+              />
+              <p className="text-[10.5px] text-muted-foreground">
+                {t('If the label does not exist in the dataset, it will be added to the label list.')}
+              </p>
+            </div>
+            {importDatasets.length === 0 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                {t('Create a dataset in Model Training first.')}
+              </p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setImportTarget(null)}>
+              {t('Cancel')}
+            </Button>
+            <Button
+              disabled={importBusy || !importDatasetId || !importLabel.trim()}
+              onClick={() => void handleImportHardExample()}
+            >
+              {importBusy ? t('Importing...') : t('Add to Dataset Draft')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
