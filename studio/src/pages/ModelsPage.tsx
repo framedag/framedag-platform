@@ -63,6 +63,7 @@ const RUNTIME_LABELS: Record<string, string> = {
   openvino: 'OpenVINO',
   tensorrt: 'TensorRT',
   libtorch: 'LibTorch',
+  python_algorithm: 'Python Algorithm',
   other: 'Other',
 }
 

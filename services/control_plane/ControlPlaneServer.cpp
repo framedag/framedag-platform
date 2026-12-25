@@ -1146,20 +1146,52 @@ std::string ControlPlaneServer::trainerBinaryPath(const std::string& requestedRu
     return {};
 }
 
+namespace {
+std::string findRepoFileUpwards(const std::string& relativePath,
+                                const std::string& envVar) {
+    const char* env = std::getenv(envVar.c_str());
+    if (env && *env) {
+        std::error_code ec;
+        if (std::filesystem::exists(env, ec)) return env;
+    }
+    std::vector<std::filesystem::path> starts;
+    std::error_code ec;
+    auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) starts.push_back(exe.parent_path());
+    try {
+        starts.push_back(std::filesystem::current_path());
+    } catch (...) {
+    }
+    for (auto start : starts) {
+        for (int depth = 0; depth < 8 && !start.empty(); ++depth) {
+            const auto candidate = start / relativePath;
+            if (std::filesystem::exists(candidate, ec)) return candidate.string();
+            if (start == start.root_path()) break;
+            start = start.parent_path();
+        }
+    }
+    return {};
+}
+
+std::string resolvePythonTrainerRunner() {
+    return findRepoFileUpwards("python_sandbox/framedag_sandbox/trainer.py",
+                               "FRAMEDAG_PYTHON_TRAINER_RUNNER");
+}
+
+std::string resolvePythonInterpreter() {
+    const char* env = std::getenv("FRAMEDAG_PYTHON_BIN");
+    if (env && *env) return env;
+    std::error_code ec;
+    if (std::filesystem::exists("/opt/framedag-python/bin/python", ec)) {
+        return "/opt/framedag-python/bin/python";
+    }
+    return "python3";
+}
+} // namespace
+
 bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
                                               pid_t& pidOut,
                                               std::string& errorOut) {
-    std::string requestedRuntime = job.value("trainerRuntime", std::string());
-    if (requestedRuntime.empty() && job.contains("config") && job["config"].is_object()) {
-        requestedRuntime = job["config"].value(
-            "trainerRuntime",
-            job["config"].value("runtime", std::string()));
-    }
-    const std::string trainer = trainerBinaryPath(requestedRuntime);
-    if (trainer.empty() || !std::filesystem::exists(trainer)) {
-        errorOut = "trainer binary not found (set FRAMEDAG_TRAINER_BIN or install a training pack)";
-        return false;
-    }
     const std::filesystem::path dir = job.value("outputDir", "");
     if (dir.empty()) {
         errorOut = "job outputDir is missing";
@@ -1172,6 +1204,32 @@ bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
         errorOut = "job.json is missing";
         return false;
     }
+    const bool pythonAlgorithm = !job.value("algorithmId", "").empty();
+    std::vector<std::string> argvStorage;
+    if (pythonAlgorithm) {
+        const std::string runner = resolvePythonTrainerRunner();
+        if (runner.empty()) {
+            errorOut =
+                "python trainer runner not found (set FRAMEDAG_PYTHON_TRAINER_RUNNER)";
+            return false;
+        }
+        const std::string pythonBin = resolvePythonInterpreter();
+        argvStorage = {pythonBin, runner, "--job-file", jobFile.string()};
+    } else {
+        std::string requestedRuntime = job.value("trainerRuntime", std::string());
+        if (requestedRuntime.empty() && job.contains("config") &&
+            job["config"].is_object()) {
+            requestedRuntime = job["config"].value(
+                "trainerRuntime", job["config"].value("runtime", std::string()));
+        }
+        const std::string trainer = trainerBinaryPath(requestedRuntime);
+        if (trainer.empty() || !std::filesystem::exists(trainer)) {
+            errorOut =
+                "trainer binary not found (set FRAMEDAG_TRAINER_BIN or install a training pack)";
+            return false;
+        }
+        argvStorage = {trainer, "--job-file", jobFile.string()};
+    }
     const std::string logFile = (dir / "trainer_stdout.log").string();
     const int logFd = ::open(logFile.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
     if (logFd < 0) {
@@ -1183,11 +1241,13 @@ bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
     posix_spawn_file_actions_adddup2(&actions, logFd, STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, logFd, STDERR_FILENO);
     posix_spawn_file_actions_addclose(&actions, logFd);
-    std::string jobArg = jobFile.string();
-    char* argv[] = {const_cast<char*>(trainer.c_str()), const_cast<char*>("--job-file"),
-                    const_cast<char*>(jobArg.c_str()), nullptr};
+    std::vector<char*> argv;
+    argv.reserve(argvStorage.size() + 1);
+    for (auto& arg : argvStorage) argv.push_back(arg.data());
+    argv.push_back(nullptr);
     pid_t pid = -1;
-    const int rc = ::posix_spawn(&pid, trainer.c_str(), &actions, nullptr, argv, environ);
+    const int rc = ::posix_spawn(&pid, argvStorage[0].c_str(), &actions, nullptr,
+                                 argv.data(), environ);
     posix_spawn_file_actions_destroy(&actions);
     ::close(logFd);
     if (rc != 0) {
@@ -1280,6 +1340,8 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                             {"trainingJobId", jobId},
                             {"datasetId", job.value("datasetId", "")},
                             {"datasetVersionId", job.value("datasetVersionId", "")},
+                            {"algorithmId", job.value("algorithmId", "")},
+                            {"algorithmVersion", job.value("algorithmVersion", "")},
                         }},
                         {"cacheKey", runtime + ":" + sha.substr(0, 16)},
                         {"createdAt", finishedAt},
@@ -3591,6 +3653,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (handlePipelineRoutes(ctx)) return;
         if (handleDatasetRoutes(ctx)) return;
         if (handleEvaluationRoutes(ctx)) return;
+        if (handleTrainingAlgorithmRoutes(ctx)) return;
         if (handleTrainingRoutes(ctx)) return;
         if (handleDeploymentRoutes(ctx)) return;
         if (handleEventRoutes(ctx)) return;
@@ -5729,6 +5792,120 @@ bool ControlPlaneServer::handleEvaluationRoutes(RequestContext& rc) {
     return false;
 }
 
+bool ControlPlaneServer::handleTrainingAlgorithmRoutes(RequestContext& rc) {
+    static const std::regex algRe("^/v1/training-algorithms(?:/([^/]+))?$");
+    std::smatch m;
+    if (!std::regex_match(rc.path, m, algRe)) return false;
+    const bool item = m[1].matched;
+    const std::string id = item ? m[1].str() : "";
+    if (rc.req.method() == http::verb::get && !item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"algorithms", m_store.listTrainingAlgorithms()}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        auto alg = m_store.findTrainingAlgorithm(id);
+        if (!alg) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+            return true;
+        }
+        rc.send(makeJsonResp(http::status::ok, *alg, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && !item) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string algId = body.value("id", "");
+        if (algId.empty() ||
+            !std::regex_match(algId, std::regex("^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"))) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_algorithm_id"}}, rc.cors));
+            return true;
+        }
+        const std::string name = body.value("name", "");
+        if (name.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "missing_name"}},
+                                 rc.cors));
+            return true;
+        }
+        const std::string task = body.value("task", "classification");
+        if (task != "classification") {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_task"}, {"detail", task}}, rc.cors));
+            return true;
+        }
+        const std::string source = body.value("source", "");
+        if (source.empty() || source.size() > 512 * 1024) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_algorithm_source"}}, rc.cors));
+            return true;
+        }
+        nlohmann::json schema = body.value("configSchema", nlohmann::json::array());
+        if (!schema.is_array()) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_config_schema"}}, rc.cors));
+            return true;
+        }
+        std::set<std::string> seenKeys;
+        static const std::set<std::string> kFieldTypes = {"int", "float", "string", "bool",
+                                                          "select"};
+        for (auto& field : schema) {
+            if (!field.is_object()) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "invalid_config_schema"}}, rc.cors));
+                return true;
+            }
+            const std::string key = field.value("key", "");
+            const std::string type = field.value("type", "string");
+            if (key.empty() || !seenKeys.insert(key).second ||
+                !kFieldTypes.count(type)) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "invalid_config_schema"},
+                                      {"detail", "bad field: " + key}},
+                                     rc.cors));
+                return true;
+            }
+            if (!field.contains("label")) field["label"] = key;
+        }
+        auto existing = m_store.findTrainingAlgorithm(algId);
+        const int64_t ts = nowMs();
+        nlohmann::json doc = {
+            {"id", algId},
+            {"name", name},
+            {"description", body.value("description", "")},
+            {"task", task},
+            {"framework", body.value("framework", "python")},
+            {"runtime", body.value("runtime", "python_algorithm")},
+            {"version", body.value("version", "v1")},
+            {"source", source},
+            {"configSchema", schema},
+            {"createdAt", existing ? existing->value<int64_t>("createdAt", ts) : ts},
+            {"updatedAt", ts},
+        };
+        if (!m_store.upsertTrainingAlgorithm(doc)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                     "training_algorithm.upsert", algId, "ok");
+        rc.send(makeJsonResp(existing ? http::status::ok : http::status::created,
+                             *m_store.findTrainingAlgorithm(algId), rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::delete_ && item) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        const bool ok = m_store.deleteTrainingAlgorithm(id);
+        rc.send(makeJsonResp(ok ? http::status::ok : http::status::not_found, {{"ok", ok}},
+                             rc.cors));
+        return true;
+    }
+    return false;
+}
+
 bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
     if (rc.req.method() == http::verb::get && rc.path == "/v1/training-experiments") {
         if (!rc.requireScope("pipelines:read")) return true;
@@ -5877,6 +6054,9 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             datasetVersionId = dsVersion->value("id", "");
         }
         const std::string experimentId = body.value("experimentId", "");
+        std::string algorithmId = body.value("algorithmId", "");
+        std::string algorithmVersion;
+        std::string algorithmSourcePath;
         const std::string id = body.value("id", "train_" + framedag_auth::randomHex(6));
         if (id.empty() || !std::regex_match(id, std::regex("^[A-Za-z0-9_.-]{1,80}$"))) {
             rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_job_id"}},
@@ -5889,14 +6069,45 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
         }
         nlohmann::json config = body.value("config", nlohmann::json::object());
         if (!config.is_object()) config = nlohmann::json::object();
+        std::optional<nlohmann::json> algorithmDoc;
+        if (!algorithmId.empty()) {
+            algorithmDoc = m_store.findTrainingAlgorithm(algorithmId);
+            if (!algorithmDoc) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "algorithm_not_found"}}, rc.cors));
+                return true;
+            }
+            if (algorithmDoc->value("task", "classification") !=
+                dsVersion->value("task", "classification")) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "algorithm_task_mismatch"}}, rc.cors));
+                return true;
+            }
+            algorithmVersion = algorithmDoc->value("version", "v1");
+            for (const auto& field : algorithmDoc->value("configSchema", nlohmann::json::array())) {
+                if (!field.is_object()) continue;
+                const std::string key = field.value("key", "");
+                if (key.empty()) continue;
+                if (!config.contains(key) && field.contains("default")) {
+                    config[key] = field["default"];
+                }
+                if (!config.contains(key) && field.value("required", false)) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "missing_config_field"},
+                                          {"detail", key}}, rc.cors));
+                    return true;
+                }
+            }
+        }
         nlohmann::json workflow = body.contains("workflow") && body["workflow"].is_object()
                                       ? body["workflow"]
                                       : buildDefaultTrainingWorkflow(config);
         const std::string modelName =
             body.value("modelName", config.value("modelName", std::string("trained-classifier")));
-        const std::string trainerRuntime = body.value(
+        std::string trainerRuntime = body.value(
             "trainerRuntime",
             config.value("trainerRuntime", config.value("runtime", std::string())));
+        if (!algorithmId.empty()) trainerRuntime = "python_algorithm";
         const std::string name = body.value("name", "Training Job " + id);
         const auto outDir = std::filesystem::absolute(
             std::filesystem::path(m_cfg.dataDir) / "training_jobs" / id);
@@ -5908,6 +6119,17 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
                                  rc.cors));
             return true;
         }
+        if (!algorithmId.empty()) {
+            algorithmSourcePath = (outDir / "algorithm.py").string();
+            if (!writeFileBytes(algorithmSourcePath,
+                                algorithmDoc->value("source", "").data(),
+                                algorithmDoc->value("source", "").size())) {
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "write_algorithm_failed"}}, rc.cors));
+                return true;
+            }
+            writeJsonObjectFile(outDir / "algorithm.json", *algorithmDoc);
+        }
         nlohmann::json spec = {
             {"jobId", id},
             {"name", name},
@@ -5917,6 +6139,9 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"datasetId", datasetId},
             {"datasetVersionId", datasetVersionId},
             {"experimentId", experimentId},
+            {"algorithmId", algorithmId},
+            {"algorithmVersion", algorithmVersion},
+            {"algorithmSourcePath", algorithmSourcePath},
             {"dataset", {{"labels", dsVersion->value("labels", nlohmann::json::array())},
                          {"samples", dsVersion->value("samples", nlohmann::json::array())}}},
             {"config", config},
@@ -5936,6 +6161,8 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"datasetVersionId", datasetVersionId},
             {"experimentId", experimentId},
             {"trainerRuntime", trainerRuntime},
+            {"algorithmId", algorithmId},
+            {"algorithmVersion", algorithmVersion},
             {"workflow", workflow},
             {"config", config},
             {"progress", {{"status", "queued"}}},

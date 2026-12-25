@@ -2777,6 +2777,146 @@ TEST(ControlPlaneIntegrationTest, AlgorithmDevelopmentVersionsAndModelLifecycle)
     EXPECT_EQ(evalImportJson["version"].value("sampleCount", 0), 5);
 }
 
+TEST(ControlPlaneIntegrationTest, CustomTrainingAlgorithmLifecycle) {
+    TempDir tmpDir("framedag_cp_custom_algo");
+    ASSERT_TRUE(tmpDir.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+    auto postJson = [&](const std::string& path, const nlohmann::json& body) {
+        return httpCall(port, http::verb::post, path, body.dump(), token);
+    };
+    auto getJson = [&](const std::string& path) {
+        return httpCall(port, http::verb::get, path, "", token);
+    };
+
+    const std::string source = R"PY(
+import os
+def train(dataset, config, ctx):
+    steps = int(config.get("steps", 2))
+    for i in range(1, steps + 1):
+        ctx.report_progress(epoch=i, total_epochs=steps, train_loss=1.0 / i,
+                            val_accuracy=i / steps)
+        ctx.log(f"custom step {i}/{steps}")
+    model_path = ctx.path("custom-model.txt")
+    with open(model_path, "w", encoding="utf-8") as f:
+        f.write("custom-model:" + str(steps))
+    return {
+        "metrics": {"valAccuracy": 1.0, "customMetric": 42, "steps": steps},
+        "model": {
+            "modelPath": model_path,
+            "labels": dataset.get("labels", []),
+            "inputSize": 8,
+            "device": "cpu",
+        },
+    }
+)PY";
+
+    auto badAlg = postJson("/v1/training-algorithms",
+                           {{"id", "bad-schema"}, {"name", "Bad"},
+                            {"source", source},
+                            {"configSchema", nlohmann::json::array({{{"key", "x"}, {"type", "unknown"}}})}});
+    ASSERT_EQ(badAlg.status, 400) << badAlg.body;
+
+    auto algRes = postJson(
+        "/v1/training-algorithms",
+        {{"id", "toy-linear"},
+         {"name", "Toy Linear Trainer"},
+         {"description", "test custom python algorithm"},
+         {"task", "classification"},
+         {"version", "v1"},
+         {"source", source},
+         {"configSchema",
+          nlohmann::json::array({
+              {{"key", "steps"}, {"label", "Steps"}, {"type", "int"}, {"default", 3},
+               {"min", 1}, {"max", 100}},
+          })}});
+    ASSERT_EQ(algRes.status, 201) << algRes.body;
+    auto algJson = nlohmann::json::parse(algRes.body);
+    EXPECT_EQ(algJson.value("runtime", ""), "python_algorithm");
+    EXPECT_EQ(algJson.value("framework", ""), "python");
+    auto algList = getJson("/v1/training-algorithms");
+    ASSERT_EQ(algList.status, 200) << algList.body;
+    auto algListJson = nlohmann::json::parse(algList.body);
+    EXPECT_GE(algListJson["algorithms"].size(), 1u);
+
+    const std::string img = framedag_auth::base64Encode("fake-image-bytes");
+    auto dsRes = postJson("/v1/datasets",
+                          {{"id", "ds_custom_algo"},
+                           {"name", "Custom Algo DS"},
+                           {"labels", nlohmann::json::array({"red", "blue"})},
+                           {"samples", nlohmann::json::array({
+                                           {{"label", "red"}, {"imageBase64", img}},
+                                           {{"label", "blue"}, {"imageBase64", img}},
+                                       })}});
+    ASSERT_EQ(dsRes.status, 201) << dsRes.body;
+    const std::string v1Id =
+        nlohmann::json::parse(dsRes.body).value("latestVersionId", "");
+    ASSERT_FALSE(v1Id.empty());
+
+    auto jobRes = postJson("/v1/training-jobs",
+                           {{"name", "custom job"},
+                            {"datasetId", "ds_custom_algo"},
+                            {"datasetVersionId", v1Id},
+                            {"algorithmId", "toy-linear"},
+                            {"modelName", "custom-model"},
+                            {"config", nlohmann::json::object()}});
+    ASSERT_EQ(jobRes.status, 201) << jobRes.body;
+    auto jobJson = nlohmann::json::parse(jobRes.body);
+    EXPECT_EQ(jobJson.value("algorithmId", ""), "toy-linear");
+    EXPECT_EQ(jobJson.value("trainerRuntime", ""), "python_algorithm");
+    EXPECT_EQ(jobJson["config"].value("steps", 0), 3);
+    const std::string jobId = jobJson.value("id", "");
+
+    nlohmann::json finished;
+    ASSERT_TRUE(pollFor(12s, [&] {
+        auto r = getJson("/v1/training-jobs/" + jobId);
+        if (r.status != 200) return false;
+        finished = nlohmann::json::parse(r.body, nullptr, false);
+        if (finished.is_discarded()) return false;
+        const std::string st = finished.value("status", "");
+        return st == "succeeded" || st == "failed" || st == "cancelled";
+    }, 100ms)) << "custom training job did not finish";
+    ASSERT_EQ(finished.value("status", ""), "succeeded") << finished.dump();
+    const std::string modelId = finished.value("modelId", "");
+    ASSERT_FALSE(modelId.empty());
+    EXPECT_DOUBLE_EQ(finished["metrics"].value("customMetric", 0.0), 42.0);
+
+    auto modelRes = getJson("/v1/models/" + modelId);
+    ASSERT_EQ(modelRes.status, 200) << modelRes.body;
+    auto modelJson = nlohmann::json::parse(modelRes.body);
+    EXPECT_EQ(modelJson.value("runtime", ""), "python_algorithm");
+    EXPECT_EQ(modelJson.value("framework", ""), "python");
+    EXPECT_EQ(modelJson.value("task", ""), "classification");
+    EXPECT_EQ(modelJson.value("stage", ""), "candidate");
+    EXPECT_EQ(modelJson.value("trainingJobId", ""), jobId);
+    EXPECT_EQ(modelJson["backendOptions"].value("algorithmId", ""), "toy-linear");
+
+    auto lineages = getJson("/v1/models/" + modelId + "/lineage");
+    ASSERT_EQ(lineages.status, 200) << lineages.body;
+    auto lineageJson = nlohmann::json::parse(lineages.body);
+    EXPECT_EQ(lineageJson["trainingJob"].value("algorithmId", ""), "toy-linear");
+}
+
 TEST(ControlPlaneIntegrationTest, MixedWorkerDeploymentRejected) {
     TempDir tmpDir("framedag_cp_mixed_worker");
     ASSERT_TRUE(tmpDir.valid());

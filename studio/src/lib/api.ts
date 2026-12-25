@@ -35,6 +35,7 @@ import type {
   FramedagMediaStreamInfo,
   TriggerLogEntry,
   FrameDAGEventInfo,
+  TrainingAlgorithmInfo,
   TrainingJobInfo,
   EventFilters,
   EventStats,
@@ -285,11 +286,38 @@ export async function fetchTrainingArtifacts(
   return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}/artifacts`)
 }
 
+export async function fetchTrainingAlgorithms(): Promise<TrainingAlgorithmInfo[]> {
+  const d = await requestJson<{ algorithms: TrainingAlgorithmInfo[] }>('/v1/training-algorithms')
+  return d.algorithms
+}
+
+export async function saveTrainingAlgorithm(payload: {
+  id: string
+  name: string
+  description?: string
+  task?: string
+  framework?: string
+  runtime?: string
+  version?: string
+  source: string
+  configSchema: unknown[]
+}): Promise<TrainingAlgorithmInfo> {
+  return requestJson('/v1/training-algorithms', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteTrainingAlgorithm(id: string): Promise<void> {
+  await requestJson(`/v1/training-algorithms/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
 export async function createTrainingJob(payload: {
   name: string
   datasetId: string
   datasetVersionId?: string
   experimentId?: string
+  algorithmId?: string
   config: Record<string, unknown>
   workflow?: Record<string, unknown>
   modelName?: string

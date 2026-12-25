@@ -633,6 +633,20 @@ CREATE TABLE IF NOT EXISTS evaluations (
 );
 CREATE INDEX IF NOT EXISTS idx_evaluations_created ON evaluations(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS training_algorithms (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  task TEXT NOT NULL DEFAULT 'classification',
+  framework TEXT NOT NULL DEFAULT 'python',
+  runtime TEXT NOT NULL DEFAULT 'python_algorithm',
+  version TEXT NOT NULL DEFAULT 'v1',
+  source TEXT NOT NULL,
+  config_schema_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pipelines (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -976,6 +990,8 @@ CREATE INDEX IF NOT EXISTS idx_media_clip_jobs_status ON media_clip_jobs(status)
         "ALTER TABLE training_jobs ADD COLUMN dataset_version_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE training_jobs ADD COLUMN experiment_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE training_jobs ADD COLUMN trainer_runtime TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE training_jobs ADD COLUMN algorithm_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE training_jobs ADD COLUMN algorithm_version TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE deployments ADD COLUMN pipeline_version_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE events ADD COLUMN schema_version TEXT NOT NULL DEFAULT '1.0';",
         "ALTER TABLE events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'custom';",
@@ -2151,6 +2167,86 @@ nlohmann::json MetadataStore::listEvaluations() {
     return arr;
 }
 
+bool MetadataStore::upsertTrainingAlgorithm(const nlohmann::json& a) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string id = a.value("id", "");
+    if (id.empty()) return false;
+    const int64_t ts = nowMs();
+    auto stmt = prepareSql(
+        "INSERT INTO training_algorithms (id, name, description, task, framework, runtime, "
+        "version, source, config_schema_json, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, "
+        "task=excluded.task, framework=excluded.framework, runtime=excluded.runtime, "
+        "version=excluded.version, source=excluded.source, "
+        "config_schema_json=excluded.config_schema_json, updated_at=excluded.updated_at;");
+    if (!stmt ||
+        !bindParams(stmt, "upsertTrainingAlgorithm", id, a.value("name", id),
+                    a.value("description", ""), a.value("task", "classification"),
+                    a.value("framework", "python"), a.value("runtime", "python_algorithm"),
+                    a.value("version", "v1"), a.value("source", ""),
+                    a.value("configSchema", nlohmann::json::array()).dump(),
+                    a.value<int64_t>("createdAt", ts), ts) ||
+        !stepDone(stmt, "upsertTrainingAlgorithm")) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+nlohmann::json trainingAlgorithmFromStmt(SqliteStmt& stmt) {
+    return nlohmann::json{
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"description", colText(stmt, 2)},
+        {"task", colText(stmt, 3)},
+        {"framework", colText(stmt, 4)},
+        {"runtime", colText(stmt, 5)},
+        {"version", colText(stmt, 6)},
+        {"source", colText(stmt, 7)},
+        {"configSchema", parseJsonOr(colText(stmt, 8), nlohmann::json::array())},
+        {"createdAt", sqlite3_column_int64(stmt, 9)},
+        {"updatedAt", sqlite3_column_int64(stmt, 10)},
+    };
+}
+} // namespace
+
+std::optional<nlohmann::json> MetadataStore::findTrainingAlgorithm(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql(
+        "SELECT id, name, description, task, framework, runtime, version, source, "
+        "config_schema_json, created_at, updated_at FROM training_algorithms WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "findTrainingAlgorithm", id) ||
+        !stepRow(stmt, "findTrainingAlgorithm")) {
+        return std::nullopt;
+    }
+    return trainingAlgorithmFromStmt(stmt);
+}
+
+nlohmann::json MetadataStore::listTrainingAlgorithms() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    auto stmt = prepareSql(
+        "SELECT id, name, description, task, framework, runtime, version, source, "
+        "config_schema_json, created_at, updated_at FROM training_algorithms "
+        "ORDER BY updated_at DESC, id ASC;");
+    if (!stmt) return arr;
+    int rc = SQLITE_OK;
+    while ((rc = stmt.step()) == SQLITE_ROW) arr.push_back(trainingAlgorithmFromStmt(stmt));
+    rowsFinished(rc, stmt, "listTrainingAlgorithms");
+    return arr;
+}
+
+bool MetadataStore::deleteTrainingAlgorithm(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql("DELETE FROM training_algorithms WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "deleteTrainingAlgorithm", id) ||
+        !stepDone(stmt, "deleteTrainingAlgorithm")) {
+        return false;
+    }
+    return sqlite3_changes(m_db) > 0;
+}
+
 bool MetadataStore::upsertTrainingJob(const nlohmann::json& j) {
     std::lock_guard<std::mutex> lock(m_mutex);
     const std::string id = j.value("id", "");
@@ -2159,8 +2255,9 @@ bool MetadataStore::upsertTrainingJob(const nlohmann::json& j) {
     auto stmt = prepareSql(
         "INSERT INTO training_jobs (id, name, status, dataset_id, workflow_json, config_json, "
         "progress_json, metrics_json, error, model_id, output_dir, created_at, updated_at, "
-        "started_at, finished_at, dataset_version_id, experiment_id, trainer_runtime) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "started_at, finished_at, dataset_version_id, experiment_id, trainer_runtime, "
+        "algorithm_id, algorithm_version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, "
         "dataset_id=excluded.dataset_id, workflow_json=excluded.workflow_json, "
         "config_json=excluded.config_json, progress_json=excluded.progress_json, "
@@ -2168,7 +2265,8 @@ bool MetadataStore::upsertTrainingJob(const nlohmann::json& j) {
         "output_dir=excluded.output_dir, updated_at=excluded.updated_at, "
         "started_at=excluded.started_at, finished_at=excluded.finished_at, "
         "dataset_version_id=excluded.dataset_version_id, experiment_id=excluded.experiment_id, "
-        "trainer_runtime=excluded.trainer_runtime;");
+        "trainer_runtime=excluded.trainer_runtime, algorithm_id=excluded.algorithm_id, "
+        "algorithm_version=excluded.algorithm_version;");
     if (!stmt ||
         !bindParams(stmt, "upsertTrainingJob", id, j.value("name", id), j.value("status", "queued"),
                     j.value("datasetId", ""),
@@ -2180,7 +2278,8 @@ bool MetadataStore::upsertTrainingJob(const nlohmann::json& j) {
                     j.value<int64_t>("createdAt", now), now,
                     j.value<int64_t>("startedAt", 0), j.value<int64_t>("finishedAt", 0),
                     j.value("datasetVersionId", ""), j.value("experimentId", ""),
-                    j.value("trainerRuntime", "")) ||
+                    j.value("trainerRuntime", ""), j.value("algorithmId", ""),
+                    j.value("algorithmVersion", "")) ||
         !stepDone(stmt, "upsertTrainingJob")) {
         return false;
     }
@@ -2208,6 +2307,8 @@ nlohmann::json trainingJobFromStmt(SqliteStmt& stmt) {
         {"datasetVersionId", colText(stmt, 15)},
         {"experimentId", colText(stmt, 16)},
         {"trainerRuntime", colText(stmt, 17)},
+        {"algorithmId", colText(stmt, 18)},
+        {"algorithmVersion", colText(stmt, 19)},
     };
 }
 } // namespace
@@ -2217,8 +2318,8 @@ std::optional<nlohmann::json> MetadataStore::findTrainingJob(const std::string& 
     auto stmt = prepareSql(
         "SELECT id, name, status, dataset_id, workflow_json, config_json, progress_json, "
         "metrics_json, error, model_id, output_dir, created_at, updated_at, started_at, "
-        "finished_at, dataset_version_id, experiment_id, trainer_runtime "
-        "FROM training_jobs WHERE id=?;");
+        "finished_at, dataset_version_id, experiment_id, trainer_runtime, algorithm_id, "
+        "algorithm_version FROM training_jobs WHERE id=?;");
     if (!stmt || !bindParams(stmt, "findTrainingJob", id) ||
         !stepRow(stmt, "findTrainingJob")) {
         return std::nullopt;
@@ -2232,8 +2333,8 @@ nlohmann::json MetadataStore::listTrainingJobs() {
     auto stmt = prepareSql(
         "SELECT id, name, status, dataset_id, workflow_json, config_json, progress_json, "
         "metrics_json, error, model_id, output_dir, created_at, updated_at, started_at, "
-        "finished_at, dataset_version_id, experiment_id, trainer_runtime "
-        "FROM training_jobs ORDER BY created_at DESC;");
+        "finished_at, dataset_version_id, experiment_id, trainer_runtime, algorithm_id, "
+        "algorithm_version FROM training_jobs ORDER BY created_at DESC;");
     if (!stmt) return arr;
     int rc = SQLITE_OK;
     while ((rc = stmt.step()) == SQLITE_ROW) arr.push_back(trainingJobFromStmt(stmt));

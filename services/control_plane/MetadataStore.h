@@ -238,6 +238,10 @@ public:
     bool upsertEvaluation(const nlohmann::json& e);
     std::optional<nlohmann::json> findEvaluation(const std::string& id);
     nlohmann::json listEvaluations();
+    bool upsertTrainingAlgorithm(const nlohmann::json& a);
+    std::optional<nlohmann::json> findTrainingAlgorithm(const std::string& id);
+    nlohmann::json listTrainingAlgorithms();
+    bool deleteTrainingAlgorithm(const std::string& id);
     bool upsertTrainingJob(const nlohmann::json& j);
     std::optional<nlohmann::json> findTrainingJob(const std::string& id);
     nlohmann::json listTrainingJobs();

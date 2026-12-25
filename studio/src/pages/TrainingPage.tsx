@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Ban, Database, History, Play, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react'
+import { Ban, Code2, Database, History, Play, Plus, RefreshCw, Snowflake, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/EmptyState'
 import { PageHeader } from '@/components/PageHeader'
@@ -37,12 +37,98 @@ import {
   deleteDataset,
   fetchDatasetVersions,
   fetchDatasets,
+  fetchTrainingAlgorithms,
   fetchTrainingArtifacts,
   fetchTrainingJobs,
   freezeDatasetVersion,
+  saveTrainingAlgorithm,
 } from '@/lib/api'
 import { useI18n } from '@/i18n/I18nContext'
-import type { DatasetInfo, DatasetVersionInfo, TrainingJobInfo } from '@/lib/types'
+import type {
+  DatasetInfo,
+  DatasetVersionInfo,
+  TrainingAlgorithmInfo,
+  TrainingJobInfo,
+} from '@/lib/types'
+
+const DEFAULT_ALGORITHM_SCHEMA = JSON.stringify(
+  [
+    { key: 'input_size', label: '输入尺寸', type: 'int', default: 16, min: 4, max: 128 },
+    { key: 'val_ratio', label: '验证集比例', type: 'float', default: 0.25, min: 0, max: 0.8, step: 0.05 },
+    { key: 'seed', label: '随机种子', type: 'int', default: 42, min: 0, max: 2147483647 },
+    { key: 'device', label: '训练设备', type: 'select', default: 'cpu', options: ['auto', 'cpu', 'cuda'] },
+  ],
+  null,
+  2,
+)
+
+const DEFAULT_ALGORITHM_SOURCE = `import numpy as np
+from PIL import Image
+
+
+def _load_vec(path, size):
+    img = Image.open(path).convert("RGB").resize((size, size))
+    return (np.asarray(img, dtype=np.float32) / 255.0).reshape(-1)
+
+
+def train(dataset, config, ctx):
+    labels = list(dataset.get("labels", []))
+    samples = list(dataset.get("samples", []))
+    size = int(config.get("input_size", 16))
+    seed = int(config.get("seed", 42))
+    val_ratio = float(config.get("val_ratio", 0.25))
+
+    xs, ys = [], []
+    for sample in samples:
+        label = sample.get("label", "")
+        if label not in labels:
+            continue
+        path = sample.get("imagePath") or sample.get("image_path", "")
+        try:
+            vec = _load_vec(path, size)
+        except Exception as exc:
+            ctx.log(f"skip unreadable sample: {exc}")
+            continue
+        xs.append(vec)
+        ys.append(labels.index(label))
+    if not xs:
+        raise ValueError("no readable samples")
+
+    x = np.stack(xs).astype(np.float32)
+    y = np.asarray(ys, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(y))
+    n_val = min(len(y) - 1, max(0, int(round(len(y) * val_ratio))))
+    val_idx, train_idx = order[:n_val], order[n_val:]
+    if len(train_idx) == 0:
+        train_idx = order
+
+    centroids = np.stack([
+        x[train_idx][y[train_idx] == i].mean(axis=0)
+        if np.any(y[train_idx] == i) else np.zeros(x.shape[1], dtype=np.float32)
+        for i in range(len(labels))
+    ]).astype(np.float32)
+
+    def accuracy(indices):
+        if len(indices) == 0:
+            return 1.0
+        dist = ((x[indices][:, None, :] - centroids[None, :, :]) ** 2).sum(axis=-1)
+        return float((dist.argmin(axis=1) == y[indices]).mean())
+
+    train_acc = accuracy(train_idx)
+    val_acc = accuracy(val_idx)
+    ctx.report_progress(epoch=1, total_epochs=1, train_loss=1.0 - train_acc,
+                        val_accuracy=val_acc)
+    ctx.log(f"centroid model trained: train_acc={train_acc:.3f} val_acc={val_acc:.3f}")
+    out_path = ctx.path("centroids.npz")
+    np.savez(out_path, centroids=centroids, input_size=size)
+    return {
+        "metrics": {"accuracy": val_acc, "trainAccuracy": train_acc,
+                    "valAccuracy": val_acc},
+        "model": {"modelPath": out_path, "labels": labels, "inputSize": size,
+                  "device": str(config.get("device", "cpu"))},
+    }
+`
 
 function jobBadgeVariant(status: string): NonNullable<BadgeProps['variant']> {
   if (status === 'succeeded') return 'success'
@@ -56,6 +142,17 @@ export function TrainingPage() {
   const { t, formatDateTime } = useI18n()
   const fmtTime = (ms?: number) => (ms ? formatDateTime(ms) : '-')
   const [datasets, setDatasets] = useState<DatasetInfo[]>([])
+  const [algorithms, setAlgorithms] = useState<TrainingAlgorithmInfo[]>([])
+  const [algorithmId, setAlgorithmId] = useState('')
+  const [customConfig, setCustomConfig] = useState<Record<string, unknown>>({})
+  const [algorithmOpen, setAlgorithmOpen] = useState(false)
+  const [newAlgId, setNewAlgId] = useState('')
+  const [newAlgName, setNewAlgName] = useState('')
+  const [newAlgDesc, setNewAlgDesc] = useState('')
+  const [newAlgVersion, setNewAlgVersion] = useState('v1')
+  const [newAlgSchema, setNewAlgSchema] = useState(DEFAULT_ALGORITHM_SCHEMA)
+  const [newAlgSource, setNewAlgSource] = useState(DEFAULT_ALGORITHM_SOURCE)
+  const [savingAlg, setSavingAlg] = useState(false)
   const [jobs, setJobs] = useState<TrainingJobInfo[]>([])
   const [loading, setLoading] = useState(false)
   const [datasetOpen, setDatasetOpen] = useState(false)
@@ -90,9 +187,14 @@ export function TrainingPage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [ds, js] = await Promise.all([fetchDatasets(), fetchTrainingJobs()])
+      const [ds, js, algs] = await Promise.all([
+        fetchDatasets(),
+        fetchTrainingJobs(),
+        fetchTrainingAlgorithms(),
+      ])
       setDatasets(ds)
       setJobs(js)
+      setAlgorithms(algs)
       setSelectedDatasetId((current) =>
         current && ds.some((d) => d.id === current) ? current : (ds[0]?.id ?? ''),
       )
@@ -211,6 +313,85 @@ export function TrainingPage() {
     }
   }
 
+  const selectedAlgorithm = useMemo(
+    () => algorithms.find((a) => a.id === algorithmId) ?? null,
+    [algorithms, algorithmId],
+  )
+
+  const defaultsForAlgorithm = (alg: TrainingAlgorithmInfo): Record<string, unknown> => {
+    const out: Record<string, unknown> = {}
+    for (const field of alg.configSchema ?? []) {
+      if (field.default !== undefined) out[field.key] = field.default
+    }
+    return out
+  }
+
+  const selectAlgorithm = (id: string) => {
+    setAlgorithmId(id)
+    const alg = algorithms.find((a) => a.id === id)
+    setCustomConfig(alg ? defaultsForAlgorithm(alg) : {})
+  }
+
+  const openAlgorithmDialog = () => {
+    setNewAlgId('')
+    setNewAlgName('')
+    setNewAlgDesc('')
+    setNewAlgVersion('v1')
+    setNewAlgSchema(DEFAULT_ALGORITHM_SCHEMA)
+    setNewAlgSource(DEFAULT_ALGORITHM_SOURCE)
+    setAlgorithmOpen(true)
+  }
+
+  const handleSaveAlgorithm = async () => {
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(newAlgId.trim())) {
+      toast.error(t('Algorithm ID must start with a letter or underscore and contain letters, digits, _, . or -'))
+      return
+    }
+    if (!newAlgName.trim()) {
+      toast.error(t('Please enter an algorithm name'))
+      return
+    }
+    if (!newAlgSource.trim()) {
+      toast.error(t('Please enter algorithm code'))
+      return
+    }
+    let parsedSchema: unknown
+    try {
+      parsedSchema = JSON.parse(newAlgSchema)
+    } catch {
+      toast.error(t('Config schema must be valid JSON'))
+      return
+    }
+    if (!Array.isArray(parsedSchema)) {
+      toast.error(t('Config schema must be a JSON array'))
+      return
+    }
+    setSavingAlg(true)
+    try {
+      const saved = await saveTrainingAlgorithm({
+        id: newAlgId.trim(),
+        name: newAlgName.trim(),
+        description: newAlgDesc.trim(),
+        version: newAlgVersion.trim() || 'v1',
+        task: 'classification',
+        framework: 'python',
+        runtime: 'python_algorithm',
+        source: newAlgSource,
+        configSchema: parsedSchema,
+      })
+      const next = await fetchTrainingAlgorithms()
+      setAlgorithms(next)
+      setAlgorithmId(saved.id)
+      setCustomConfig(defaultsForAlgorithm(saved))
+      setAlgorithmOpen(false)
+      toast.success(t('Saved training algorithm {name}', { name: saved.name }))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to save training algorithm'))
+    } finally {
+      setSavingAlg(false)
+    }
+  }
+
   const handleCreateJob = async () => {
     if (!selectedDatasetId) {
       toast.error(t('Select a dataset first'))
@@ -222,23 +403,27 @@ export function TrainingPage() {
     }
     setSubmitting(true)
     try {
+      const config: Record<string, unknown> = selectedAlgorithm
+        ? { ...customConfig, modelName: modelName.trim() || 'trained-classifier' }
+        : {
+            architecture: 'small_cnn_classifier',
+            inputSize,
+            epochs,
+            batchSize,
+            learningRate,
+            valRatio,
+            seed,
+            device,
+            modelName: modelName.trim() || 'trained-classifier',
+          }
       const job = await createTrainingJob({
-        name: t('{name} training', { name: modelName || 'classifier' }),
+        name: t('{name} training', { name: modelName || selectedAlgorithm?.name || 'classifier' }),
         datasetId: selectedDatasetId,
         datasetVersionId: selectedVersionId,
         experimentId: experimentId.trim() || undefined,
+        algorithmId: selectedAlgorithm?.id,
         modelName: modelName.trim() || 'trained-classifier',
-        config: {
-          architecture: 'small_cnn_classifier',
-          inputSize,
-          epochs,
-          batchSize,
-          learningRate,
-          valRatio,
-          seed,
-          device,
-          modelName: modelName.trim() || 'trained-classifier',
-        },
+        config,
       })
       toast.success(t('Training job submitted: {id}', { id: job.id }))
       await load()
@@ -325,6 +510,9 @@ export function TrainingPage() {
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
               <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} /> {t('Refresh')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={openAlgorithmDialog}>
+              <Code2 className="size-3.5" /> {t('New Training Algorithm')}
             </Button>
             <Button size="sm" onClick={openDatasetDialog}>
               <Plus className="size-3.5" /> {t('New Dataset')}
@@ -427,6 +615,27 @@ export function TrainingPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div className="col-span-2 space-y-1.5 md:col-span-4">
+                <Label className="text-xs">{t('Training Algorithm')}</Label>
+                <select
+                  className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                  value={algorithmId}
+                  onChange={(e) => selectAlgorithm(e.target.value)}
+                >
+                  <option value="">{t('Built-in Classification Trainer (LibTorch pack)')}</option>
+                  {algorithms.map((alg) => (
+                    <option key={alg.id} value={alg.id}>
+                      {alg.name} · {alg.version} ({t('Python Algorithm')})
+                    </option>
+                  ))}
+                </select>
+                {selectedAlgorithm && (
+                  <p className="text-[10.5px] text-muted-foreground">
+                    {selectedAlgorithm.description || t('Custom Python training algorithm')} ·{' '}
+                    <span className="font-mono">{selectedAlgorithm.id}@{selectedAlgorithm.version}</span>
+                  </p>
+                )}
+              </div>
               <div className="col-span-2 space-y-1.5">
                 <Label className="text-xs">{t('Dataset')}</Label>
                 <select
@@ -477,6 +686,8 @@ export function TrainingPage() {
                   className="h-8 text-xs"
                 />
               </div>
+              {!selectedAlgorithm && (
+                <>
               <div className="space-y-1.5">
                 <Label className="text-xs">{t('Epochs')}</Label>
                 <Input type="number" value={epochs} onChange={(e) => setEpochs(Number(e.target.value) || 1)} className="h-8 text-xs" />
@@ -513,6 +724,58 @@ export function TrainingPage() {
                   <option value="cpu">{t('CPU')}</option>
                 </select>
               </div>
+                </>
+              )}
+              {selectedAlgorithm &&
+                (selectedAlgorithm.configSchema ?? []).map((field) => {
+                  const value = customConfig[field.key]
+                  const setValue = (v: unknown) =>
+                    setCustomConfig((prev) => ({ ...prev, [field.key]: v }))
+                  const label = t(field.label || field.key)
+                  return (
+                    <div key={field.key} className="space-y-1.5">
+                      <Label className="text-xs">{label}</Label>
+                      {field.type === 'bool' ? (
+                        <select
+                          className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                          value={value === true ? 'true' : 'false'}
+                          onChange={(e) => setValue(e.target.value === 'true')}
+                        >
+                          <option value="true">{t('true')}</option>
+                          <option value="false">{t('false')}</option>
+                        </select>
+                      ) : field.type === 'select' ? (
+                        <select
+                          className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                          value={value === undefined ? '' : String(value)}
+                          onChange={(e) => setValue(e.target.value)}
+                        >
+                          {(field.options ?? []).map((opt) => (
+                            <option key={opt} value={opt}>{opt}</option>
+                          ))}
+                        </select>
+                      ) : field.type === 'int' || field.type === 'float' ? (
+                        <Input
+                          type="number"
+                          step={field.step ?? (field.type === 'int' ? 1 : 'any')}
+                          min={field.min}
+                          max={field.max}
+                          value={value === undefined || value === '' ? '' : Number(value)}
+                          onChange={(e) =>
+                            setValue(e.target.value === '' ? '' : Number(e.target.value))
+                          }
+                          className="h-8 text-xs"
+                        />
+                      ) : (
+                        <Input
+                          value={value === undefined ? '' : String(value)}
+                          onChange={(e) => setValue(e.target.value)}
+                          className="h-8 text-xs"
+                        />
+                      )}
+                    </div>
+                  )
+                })}
             </div>
             <div className="flex justify-end">
               <Button
@@ -524,7 +787,9 @@ export function TrainingPage() {
               </Button>
             </div>
             <div className="rounded-control bg-inset px-3 py-2.5 text-[11px] leading-relaxed text-ink-2 shadow-hairline">
-              {t('Default training workflow: dataset.version → dataset.split → model.classifier / train.cross_entropy / train.adamw → train.fit → train.evaluate → model.register')}
+              {selectedAlgorithm
+                ? t('Custom Python algorithm contract: define train(dataset, config, ctx), report progress, and return metrics plus a model artifact inside the job output directory. The training algorithm source is snapshotted per job.')
+                : t('Default training workflow: dataset.version → dataset.split → model.classifier / train.cross_entropy / train.adamw → train.fit → train.evaluate → model.register')}
             </div>
           </CardContent>
         </Card>
@@ -556,6 +821,11 @@ export function TrainingPage() {
                     <TableCell>
                       <div className="text-xs font-medium text-ink">{job.name}</div>
                       <div className="font-mono text-[10px] text-ink-3">{job.id}</div>
+                      {job.algorithmId && (
+                        <Badge variant="info" className="mt-1 text-[9px]">
+                          {job.algorithmId}@{job.algorithmVersion || 'v1'}
+                        </Badge>
+                      )}
                       {job.experimentId && (
                         <Badge variant="secondary" className="mt-1 text-[9px]">
                           {job.experimentId}
@@ -623,6 +893,89 @@ export function TrainingPage() {
           </Table>
         </CardContent>
       </Card>
+
+      <Dialog open={algorithmOpen} onOpenChange={setAlgorithmOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t('New Training Algorithm')}</DialogTitle>
+            <DialogDescription>
+              {t('Define a Python training algorithm stored in the control plane. It runs as an external process via the framedag-trainer-v1 job protocol; torch, numpy, OpenCV and Pillow are available in the configured Python runtime.')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('Algorithm ID')}</Label>
+                <Input
+                  value={newAlgId}
+                  onChange={(e) => setNewAlgId(e.target.value)}
+                  placeholder="centroid_classifier"
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('Algorithm Name')}</Label>
+                <Input
+                  value={newAlgName}
+                  onChange={(e) => setNewAlgName(e.target.value)}
+                  placeholder={t('Nearest Centroid Classifier')}
+                  className="h-8 text-xs"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('Version')}</Label>
+                <Input
+                  value={newAlgVersion}
+                  onChange={(e) => setNewAlgVersion(e.target.value)}
+                  className="h-8 text-xs"
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Description')}</Label>
+              <Input
+                value={newAlgDesc}
+                onChange={(e) => setNewAlgDesc(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-[280px_minmax(0,1fr)]">
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('Config Fields (JSON Schema)')}</Label>
+                <textarea
+                  value={newAlgSchema}
+                  onChange={(e) => setNewAlgSchema(e.target.value)}
+                  spellCheck={false}
+                  className="h-[260px] w-full resize-y rounded-control bg-inset p-2.5 font-mono text-[11px] leading-relaxed text-ink shadow-hairline outline-none focus:ring-2 focus:ring-brand/25"
+                />
+                <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+                  {t('Each field supports key, label, type (int/float/string/bool/select), default, min, max, step and options. These fields are rendered automatically in the training form.')}
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('Python Source')}</Label>
+                <textarea
+                  value={newAlgSource}
+                  onChange={(e) => setNewAlgSource(e.target.value)}
+                  spellCheck={false}
+                  className="h-[340px] w-full resize-y rounded-control bg-inset p-2.5 font-mono text-[11px] leading-relaxed text-ink shadow-hairline outline-none focus:ring-2 focus:ring-brand/25"
+                />
+                <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+                  {t('Contract: train(dataset, config, ctx) receives frozen samples and config, calls ctx.report_progress(...), writes artifacts under ctx.path(...), and returns {metrics, model}.')}
+                </p>
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAlgorithmOpen(false)}>
+              {t('Cancel')}
+            </Button>
+            <Button disabled={savingAlg} onClick={() => void handleSaveAlgorithm()}>
+              {savingAlg ? t('Saving...') : t('Save Algorithm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={versionsOpen} onOpenChange={setVersionsOpen}>
         <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">

@@ -179,6 +179,7 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
   训练完成后模型自动出现在模型库并可用于 `torch.classifier` 节点（需加载 libtorch-training pack 插件）。
 - Studio 算法开发信息架构与「模型训练 → 模型库 → 推理编排」核心研发闭环设计见
   [`docs/ALGORITHM_DEV_LOOP.md`](./docs/ALGORITHM_DEV_LOOP.md)。
+- **自定义训练算法**：Studio「模型训练 → 新建训练算法」可创建/保存自定义 Python 训练算法（源码 + 动态配置 schema），控制面以外部进程按 trainer 协议执行并自动注册模型；详见 [`docs/CUSTOM_TRAINING_ALGORITHMS.md`](./docs/CUSTOM_TRAINING_ALGORITHMS.md)。
 - 详细设计与实现状态见 [`docs/TRAINING_WORKFLOWS.md`](docs/TRAINING_WORKFLOWS.md)。
 
 ## 多流与多输入编排

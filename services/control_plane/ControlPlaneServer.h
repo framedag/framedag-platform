@@ -171,6 +171,7 @@ private:
     bool handlePipelineRoutes(RequestContext& rc);
     bool handleDatasetRoutes(RequestContext& rc);
     bool handleEvaluationRoutes(RequestContext& rc);
+    bool handleTrainingAlgorithmRoutes(RequestContext& rc);
     bool handleTrainingRoutes(RequestContext& rc);
     bool handleDeploymentRoutes(RequestContext& rc);
     bool handleEventRoutes(RequestContext& rc);

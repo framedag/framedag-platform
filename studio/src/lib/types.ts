@@ -150,6 +150,32 @@ export interface DatasetInfo {
   updatedAt: number
 }
 
+export interface TrainingAlgorithmFieldSchema {
+  key: string
+  label?: string
+  type: 'int' | 'float' | 'string' | 'bool' | 'select' | string
+  default?: unknown
+  min?: number
+  max?: number
+  step?: number
+  options?: string[]
+  required?: boolean
+}
+
+export interface TrainingAlgorithmInfo {
+  id: string
+  name: string
+  description: string
+  task: string
+  framework: string
+  runtime: string
+  version: string
+  source: string
+  configSchema: TrainingAlgorithmFieldSchema[]
+  createdAt: number
+  updatedAt: number
+}
+
 export interface TrainingProgress {
   status?: string
   epoch?: number
@@ -169,6 +195,8 @@ export interface TrainingJobInfo {
   datasetVersionId?: string
   experimentId?: string
   trainerRuntime?: string
+  algorithmId?: string
+  algorithmVersion?: string
   workflow?: DagSpec | Record<string, unknown>
   config?: Record<string, unknown>
   progress?: TrainingProgress
