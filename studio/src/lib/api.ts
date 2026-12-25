@@ -23,6 +23,9 @@ import type {
   PolicySimResult,
   StreamInfo,
   StreamProbeResult,
+  FramedagSettings,
+  FramedagSessionInfo,
+  FramedagMediaStreamInfo,
   TriggerLogEntry,
   FrameDAGEventInfo,
   TrainingJobInfo,
@@ -415,6 +418,62 @@ export async function createStream(payload: Record<string, unknown>): Promise<St
     method: 'POST',
     body: JSON.stringify(payload),
   })
+}
+
+export async function fetchFramedagSettings(): Promise<FramedagSettings> {
+  return requestJson('/v1/settings/framedag')
+}
+
+export async function updateFramedagSettings(payload: {
+  enabled?: boolean
+  managementUrl?: string
+  apiKey?: string
+  clearApiKey?: boolean
+  requestTimeoutMs?: number
+}): Promise<FramedagSettings> {
+  return requestJson('/v1/settings/framedag', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function testFramedagConnection(payload: {
+  managementUrl?: string
+  apiKey?: string
+} = {}): Promise<{
+  ok: boolean
+  error?: string
+  detail?: string
+  sessionsAccessible?: boolean
+  version?: string
+}> {
+  return requestJson('/v1/framedag/test-connection', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchFramedagSessions(): Promise<FramedagSessionInfo[]> {
+  const d = await requestJson<{ sessions: Array<Record<string, unknown>> }>('/v1/framedag/sessions')
+  return (d.sessions ?? []).map((s) => ({
+    id: String(s._id ?? s.id ?? ''),
+    name: typeof s.name === 'string' ? s.name : undefined,
+    endpointCount: typeof s.endpointCount === 'number' ? s.endpointCount : undefined,
+  })).filter((s) => s.id)
+}
+
+export async function fetchFramedagMediaStreams(sessionId: string): Promise<FramedagMediaStreamInfo[]> {
+  const d = await requestJson<{ mediaStreams: Array<Record<string, unknown>> }>(
+    `/v1/framedag/sessions/${encodeURIComponent(sessionId)}/media-streams`,
+  )
+  return (d.mediaStreams ?? [])
+    .map((s) => ({
+      id: String(s.id ?? ''),
+      type: typeof s.type === 'string' ? s.type : undefined,
+      info: typeof s.info === 'object' && s.info ? (s.info as Record<string, unknown>) : undefined,
+      media: typeof s.media === 'object' && s.media ? (s.media as FramedagMediaStreamInfo['media']) : undefined,
+    }))
+    .filter((s) => s.id)
 }
 
 export async function importFramedagLocalVideo(payload: {

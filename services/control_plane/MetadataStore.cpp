@@ -497,6 +497,13 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS workers (
   id TEXT PRIMARY KEY,
   host TEXT NOT NULL,
@@ -3976,6 +3983,31 @@ nlohmann::json MetadataStore::getStats() {
         {"mediaAssets", count("SELECT COUNT(*) FROM media_assets;")},
         {"mediaClips", count("SELECT COUNT(*) FROM media_clip_jobs;")},
     };
+}
+
+std::optional<nlohmann::json> MetadataStore::getSetting(const std::string& key) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql("SELECT value_json FROM settings WHERE key=?;");
+    if (!stmt) return std::nullopt;
+    if (!bindParams(stmt, "getSetting", key)) return std::nullopt;
+    const int rc = stmt.step();
+    if (rc == SQLITE_ROW) {
+        return parseJsonOr(colText(stmt, 0), nlohmann::json::object());
+    }
+    if (rc != SQLITE_DONE) logStepError(stmt, rc, "getSetting", "read step");
+    return std::nullopt;
+}
+
+bool MetadataStore::setSetting(const std::string& key, const nlohmann::json& value,
+                               const std::string& updatedBy) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql(
+        "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+        "updated_at=excluded.updated_at, updated_by=excluded.updated_by;");
+    if (!stmt) return false;
+    if (!bindParams(stmt, "setSetting", key, value.dump(), nowMs(), updatedBy)) return false;
+    return stepDone(stmt, "setSetting");
 }
 
 std::optional<std::string> MetadataStore::encryptJsonAuth(const nlohmann::json& authObj) const {

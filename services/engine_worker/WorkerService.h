@@ -30,7 +30,6 @@ struct WorkerConfig {
     uint16_t grpcPort = 50080;
     std::string controlPlaneAddress;
     std::string pluginDir;
-    std::string mediaInputPolicy = "local"; // local | hybrid | framedag_only
 };
 
 class WorkerService final : public framedag::worker::FrameDAGWorkerService::Service {

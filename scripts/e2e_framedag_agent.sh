@@ -85,13 +85,10 @@ if ! kill -0 "$(cat "${FRAMEDAG_PID_DIR}/platform_agent.pid" 2>/dev/null)" 2>/de
   exit 1
 fi
 
-echo "[3/8] Starting platform control plane (framedag_only)"
+echo "[3/8] Starting platform control plane (runtime-configured FrameDAG)"
 "${CP_BIN}" --host 127.0.0.1 --port "${CP_PORT}" \
   --grpc-host 127.0.0.1 --grpc-port "${CP_GRPC_PORT}" \
   --data-dir "${CP_DATA_DIR}" --admin-user admin --admin-password e2e-pass \
-  --framedag-management "http://127.0.0.1:${FRAMEDAG_EDGE_API_PORT}" \
-  --framedag-api-key "${FRAMEDAG_BOOTSTRAP_API_KEY}" \
-  --media-input-policy framedag_only \
   >"${FRAMEDAG_PID_DIR}/platform_cp.log" 2>&1 &
 CP_PID=$!
 for i in $(seq 1 40); do
@@ -107,7 +104,30 @@ TOKEN_JSON="$(curl -fsS -m 10 -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"e2e-pass"}' "${CP}/v1/auth/login")"
 TOKEN="$(printf '%s' "${TOKEN_JSON}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["accessToken"])')"
 
-echo "[4/8] Importing local video via Platform -> FrameDAG upload/session/streaming-in"
+echo "[4/8] Verifying local source with FrameDAG disabled, then enabling FrameDAG at runtime"
+curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d "{\"id\":\"str_local_e2e\",\"name\":\"Local file camera\",\"protocol\":\"file\",\"uri\":\"${MEDIA_FILE}\",\"ingestMode\":\"pull\",\"lifecycleMode\":\"always_on\",\"workerId\":\"platform-1\",\"extra\":{\"loop\":true}}" \
+  "${CP}/v1/streams" >/dev/null
+curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -X POST "${CP}/v1/streams/str_local_e2e/start" >/dev/null
+LOCAL_ONLINE=0
+for i in $(seq 1 80); do
+  LOCAL_STATUS_JSON="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOKEN}" "${CP}/v1/streams/str_local_e2e")"
+  LOCAL_ONLINE="$(printf '%s' "${LOCAL_STATUS_JSON}" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(1 if d.get("status")=="online" and int(d.get("width",0))>0 else 0)')"
+  if [[ "${LOCAL_ONLINE}" == "1" ]]; then break; fi
+  sleep 0.25
+done
+[[ "${LOCAL_ONLINE}" == "1" ]] || { echo "Local file stream did not go online while FrameDAG disabled: ${LOCAL_STATUS_JSON}" >&2; exit 1; }
+
+FD_CFG_JSON="$(curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" "${CP}/v1/settings/framedag")"
+printf '%s' "${FD_CFG_JSON}" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d.get("enabled") is False and d.get("managementUrl")=="", d'
+curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -X PUT \
+  -d "{\"enabled\":true,\"managementUrl\":\"http://127.0.0.1:${FRAMEDAG_EDGE_API_PORT}\",\"apiKey\":\"${KEY}\"}" \
+  "${CP}/v1/settings/framedag" >/dev/null
+curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d '{}' "${CP}/v1/framedag/test-connection" \
+  | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d.get("ok"), d'
+
+echo "[4b/8] Importing local video via Platform -> FrameDAG upload/session/streaming-in"
 python3 - "${MEDIA_FILE}" "${FRAMEDAG_PID_DIR}/import_local_video.json" <<'PY'
 import base64, json, sys
 data = open(sys.argv[1], "rb").read()
@@ -166,6 +186,20 @@ if [[ "${EVENT_COUNT}" -le 0 ]]; then
   exit 1
 fi
 printf '%s' "${EVENTS_JSON}" | python3 -c 'import sys,json;d=json.load(sys.stdin);e=d["events"][0];print("    event:", e["eventType"], "stream=", e["streamId"], "deploy=", e["deploymentId"], "size=", e["imageWidth"], "x", e["imageHeight"])'
+
+# Deploy the same DAG on the local file stream while the framedag stream is active.
+curl -fsS -m 15 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"id":"dep_local_e2e","name":"local e2e dep","pipelineId":"pipe_fd_e2e","streamId":"str_local_e2e","workerId":"platform-1","autoStart":true}' \
+  "${CP}/v1/deployments" >/dev/null
+LOCAL_EVENT_COUNT=0
+for i in $(seq 1 80); do
+  LOCAL_EVENTS_JSON="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOKEN}" "${CP}/v1/events?deploymentId=dep_local_e2e&limit=5")"
+  LOCAL_EVENT_COUNT="$(printf '%s' "${LOCAL_EVENTS_JSON}" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(int(d.get("count",0)))')"
+  if [[ "${LOCAL_EVENT_COUNT}" -gt 0 ]]; then break; fi
+  sleep 0.25
+done
+[[ "${LOCAL_EVENT_COUNT}" -gt 0 ]] || { echo "No events generated from local-sourced stream while FrameDAG active" >&2; exit 1; }
+printf '%s' "${LOCAL_EVENTS_JSON}" | python3 -c 'import sys,json;d=json.load(sys.stdin);e=d["events"][0];print("    local event:", e["eventType"], "stream=", e["streamId"], "deploy=", e["deploymentId"])'
 
 echo "[6b/8] Deploying Python audio_probe_py operator to verify FramePacket.audio -> Python SDK audio view"
 PY_SANDBOX="${ROOT_DIR}/python_sandbox"
@@ -235,15 +269,22 @@ AGENT_STATUS="$("${FRAMEDAG_PID_DIR}/agent_query" "127.0.0.1:${FRAMEDAG_PLATFORM
 echo "    ${AGENT_STATUS}"
 printf '%s' "${AGENT_STATUS}" | python3 -c 'import sys,re;t=sys.stdin.read();m=re.search(r"video=(\d+)\s+audio=(\d+)",t);assert m and int(m.group(1))>0 and int(m.group(2))>0, t'
 
-echo "[8/8] Verifying strict-mode rejection, local-video validation, reconciler drift replacement, and subscription cleanup"
-HTTP_CODE="$(curl -sS -m 10 -o "${FRAMEDAG_PID_DIR}/reject.json" -w '%{http_code}' \
-  -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"id":"str_local","name":"local","protocol":"rtsp","uri":"rtsp://127.0.0.1/x"}' "${CP}/v1/streams")"
-[[ "${HTTP_CODE}" == "422" ]] || { echo "Expected 422 for local input in framedag_only, got ${HTTP_CODE}" >&2; exit 1; }
+echo "[8/8] Verifying local-video validation, runtime disable isolation, reconciler drift replacement, and subscription cleanup"
 HTTP_CODE="$(curl -sS -m 10 -o "${FRAMEDAG_PID_DIR}/reject-local-video.json" -w '%{http_code}' \
   -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
   -d '{}' "${CP}/v1/framedag/local-video")"
 [[ "${HTTP_CODE}" == "400" ]] || { echo "Expected 400 for missing local-video source, got ${HTTP_CODE}" >&2; exit 1; }
+# Runtime disable: FrameDAG endpoints reject new work, local stream remains online.
+curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -X PUT \
+  -d '{"enabled":false}' "${CP}/v1/settings/framedag" >/dev/null
+HTTP_CODE="$(curl -sS -m 10 -o "${FRAMEDAG_PID_DIR}/reject-disabled.json" -w '%{http_code}' \
+  -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"filename":"x.webm","contentBase64":"eA=="}' "${CP}/v1/framedag/local-video")"
+[[ "${HTTP_CODE}" == "503" ]] || { echo "Expected 503 for FrameDAG local-video while disabled, got ${HTTP_CODE}" >&2; exit 1; }
+LOCAL_AFTER_DISABLE="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOKEN}" "${CP}/v1/streams/str_local_e2e")"
+printf '%s' "${LOCAL_AFTER_DISABLE}" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d.get("status") in ("online","connecting","reconnecting"), d'
+curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' -X PUT \
+  -d '{"enabled":true}' "${CP}/v1/settings/framedag" >/dev/null
 # Create a second publisher stream in the same media session and repoint the platform
 # source to it; the control-plane reconciler must replace the subscription.
 STREAM2_JSON="$(curl -fsS -m 15 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
@@ -271,5 +312,5 @@ curl -fsS -m 10 -H "Authorization: Bearer ${TOKEN}" -X POST "${CP}/v1/streams/st
 sleep 0.5
 SUBS="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" "${MGMT}/v1/sessions/${SESSION_ID}/platform-sources")"
 printf '%s' "${SUBS}" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d==[], d'
-echo "    local source rejected (422); subscription removed after stop"
+echo "    runtime disable rejected FrameDAG (503), local stream stayed online, subscription removed after stop"
 echo "PASS: framedag PlatformAgent -> MediaStreamHub video+audio -> DAG/events end-to-end"

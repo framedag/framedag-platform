@@ -65,8 +65,6 @@ int main(int argc, char** argv) {
             cfg.pluginDir = argv[++i];
         } else if (arg == "--metrics-port" && i + 1 < argc) {
             metricsPort = static_cast<uint16_t>(std::stoul(argv[++i]));
-        } else if (arg == "--media-input-policy" && i + 1 < argc) {
-            cfg.mediaInputPolicy = argv[++i];
         } else {
             std::cerr << "Unknown option: " << arg << "\n";
             return 2;

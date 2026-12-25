@@ -349,12 +349,13 @@ export interface StreamInfo {
   protocol: string
   uri: string
   hasAuth: boolean
-  ingestMode: 'pull' | 'push' | 'webrtc'
+  ingestMode: 'pull' | 'push' | 'webrtc' | 'gateway'
   lifecycleMode: 'always_on' | 'on_demand'
   idleTimeoutSec: number
   preRollSec: number
   reconnect?: { initial_ms?: number; max_ms?: number; max_retries?: number }
   extra?: Record<string, unknown>
+  source?: Record<string, unknown>
   probeInfo?: {
     codec?: string
     width?: number
@@ -382,6 +383,39 @@ export interface StreamInfo {
   ptzSupported?: boolean
   createdAt: number
   updatedAt: number
+}
+
+export interface FramedagSettingsStatus {
+  reachable: boolean
+  lastCheckAtMs: number
+  lastError: string
+  version: string
+}
+
+export interface FramedagSettings {
+  enabled: boolean
+  managementUrl: string
+  hasApiKey: boolean
+  apiKeyUpdatedAtMs: number
+  requestTimeoutMs: number
+  updatedAtMs: number
+  updatedBy: string
+  status: FramedagSettingsStatus
+}
+
+export interface FramedagSessionInfo {
+  id: string
+  name?: string
+  endpointCount?: number
+}
+
+export interface FramedagMediaStreamInfo {
+  id: string
+  type?: string
+  info?: Record<string, unknown>
+  media?: {
+    tracks?: Array<{ id?: string; type?: string; status?: string; format?: { codec?: string } }>
+  }
 }
 
 export interface StreamProbeResult {

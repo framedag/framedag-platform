@@ -390,6 +390,11 @@ public:
     // Summary counters
     nlohmann::json getStats();
 
+    // Runtime key/value settings (JSON persisted in SQLite)
+    std::optional<nlohmann::json> getSetting(const std::string& key);
+    bool setSetting(const std::string& key, const nlohmann::json& value,
+                    const std::string& updatedBy = "");
+
     const framedag_auth::CredentialVault& vault() const { return m_vault; }
 
 private:

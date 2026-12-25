@@ -3,6 +3,8 @@
 > 状态：设计稿（v1），**目标架构已被 [FRAMEDAG_AGENT_INTEGRATION.md](./FRAMEDAG_AGENT_INTEGRATION.md)（v2，Agent 化设计）替代**，保留作背景与 MediaStreamHub 音频/策略/测试细节参考
 >
 > 目标仓库：`framedag-platform`（本仓库）与 `framedag`（`/home/laplaceliu/Source/laplaceliu/framedag`）
+>
+> 注意：文中 `local` / `framedag_only` / `hybrid` 输入策略模式已被运行时集成模型取代，最新设计见 [`FRAMEDAG_RUNTIME_INTEGRATION.md`](./FRAMEDAG_RUNTIME_INTEGRATION.md)。
 
 ## 1. 背景与目标
 
@@ -24,7 +26,7 @@
 ### 1.2 目标
 
 1. **生产模式下 framedag 是平台唯一的音视频输入源**：摄像头上云、WebRTC 推流、SIP、RTMP/RTSP 拉流等统一由 framedag 接入、编排；平台不再直接连接摄像机或外部媒体流。
-2. **保留本地组件**：`LiveMediaStreamIn`/`WhepMediaStreamIn`/`Gb28181MediaStreamIn`/`MediaSource` 等继续存在，作为 `local` / `hybrid` 模式、离线开发、测试与降级能力，不被删除或破坏。
+2. **保留本地组件**：`LiveMediaStreamIn`/`WhepMediaStreamIn`/`Gb28181MediaStreamIn`/`MediaSource` 等始终可用，用于本地接入、离线开发、测试与降级；FrameDAG 作为可选运行时集成与其并存。
 3. **让 framedag 与 MediaStreamHub 优雅配合**：
    - MediaStreamHub 仍然是算法侧唯一媒体入口和 1-to-N 零拷贝扇出层；算法层对媒体来源无感知。
    - 引入稳定的 `framedag -> MediaStreamHub` 适配层：源解析、鉴权、会话租约、断线重连、音视频轨道接入、解码与时间轴对齐、背压隔离、可观测性。
@@ -46,7 +48,7 @@
 | --- | --- | --- |
 | 媒体入口 | `MediaStreamHub::createIngest()` 按 `protocol` 创建 `LiveMediaStreamIn`/`WhepMediaStreamIn`/`Gb28181MediaStreamIn` | 缺少 `framedag` 协议与 `FramedagMediaStreamIn`；缺少统一上游源抽象 |
 | 配置模型 | `MediaStreamConfig` 为 `streamId/protocol/uri/auth/ingestMode/extra/reconnect/...`；控制面存 SQLite `streams`，`auth` 用 `CredentialVault` 加密；Worker 通过 `MediaStreamConfigRequest` 接收 | 需要结构化的 `framedag` 源描述（实例、会话、流选择器、轨道、传输方式、租约/重试），并防止凭据明文进入 `extra`/UI/日志 |
-| 控制面 | `/v1/streams` CRUD/probe/start/stop；设备/通道可生成 rtsp 流；GB28181 SIP server 在控制面 | 需要 framedag 实例/会话/流发现代理、源绑定校验、`framedag_only` 策略、按能力路由 Worker |
+| 控制面 | `/v1/streams` CRUD/probe/start/stop；设备/通道可生成 rtsp 流；GB28181 SIP server 在控制面 | 需要 framedag 实例/会话/流发现代理、源绑定校验、运行时 FrameDAG 配置/启停、按能力路由 Worker |
 | WHEP 客户端 | `WhepMediaStreamIn` 仅视频、仅 H.264/VP8、无音频 depacketizer/解码、无流选择（`extra` 里最多自定义 URI） | WHEP 接入 framedag 需支持 `?stream=`、会话 JWT、音频 SDP 与 Opus/AAC/PCMU/PCMA 解码；且 WHEP 无会话事件/租约恢复 |
 | 音频 | 无音频模型 | 需要 `FFmpegAudioDecoder`、`IMediaStreamIn` 音频回调、MediaStreamHub 音频订阅/缓冲/pre-roll、审计和状态 |
 | 生命周期 | 每个流本地采集器自管重连；`on_demand` 由 MediaStreamHub 在无订阅时回收 | 需与 framedag 会话租约、上游流切换、发布者重连、网关重启协调；需保证崩溃后资源自动释放 |
@@ -93,7 +95,7 @@
 | B. 经 framedag MediaStreaming Agent 转 RTSP/RTMP/HLS/FLV 再 FFmpeg 拉流 | 平台几乎零改动；音频易带出 | 转封装/可能转码增加延迟与 CPU；需要额外代理会话；无帧级源事件/租约；并非 framedag 原生媒体出口 | **不推荐为主路径**；仅作为外部旧设备/第三方系统兼容手段 |
 | C. framedag 新增 server-side media egress（Source Gateway + 新订阅类型） | 直接复用 framedag 内部 `AddServerSideMediaSubscription` 机制（类似 Recording/MediaStreaming）；音视频原始压缩帧直出、无需转码；可做租约、幂等、事件、恢复、关键帧请求 | 需要改动 framedag：新服务/协议 + MediaHub 新订阅类型 | **目标态生产路径** |
 
-设计让 `FramedagMediaStreamIn` 内部通过 `transport` 选择 `gateway`（C）或 `whep`（A），对 MediaStreamHub 暴露同一个 `IMediaStreamIn` 与相同状态语义；控制面无需感知具体传输。配置 `transport: auto` 时优先 `gateway`，探测失败可按策略回退 `whep`（`framedag_only` 严格模式仍只允许这两个 framedag 来源之一，不允许回退本地协议）。
+设计让 `FramedagMediaStreamIn` 内部通过 `transport` 选择 `gateway`（C）或 `whep`（A），对 MediaStreamHub 暴露同一个 `IMediaStreamIn` 与相同状态语义；控制面无需感知具体传输。配置 `transport: auto` 时优先 `gateway`，探测失败可按策略回退 `whep`（FrameDAG 来源始终走 `protocol=framedag`，不会回退到本地 ingest）。
 
 ### ADR-03：使用稳定源标识与“流选择器”，不把临时 streamId 写死为身份
 
@@ -119,13 +121,14 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
   - 携带 `ptsNs`、`sequence`、`trackId`、`sampleRate`、`channels`、`discontinuity`。
 - 生产线程模型：网络收包、视频解码、音频解码、MediaStreamHub 分发彼此隔离；任何下游慢消费者不能反压 framedag 网关（否则会拖垮整个会话订阅）。
 
-### ADR-05：平台支持 `local` / `framedag_only` / `hybrid` 输入策略
+### ADR-05：本地与 FrameDAG 并存，FrameDAG 为可选运行时集成
 
-- Worker 侧配置 `FRAMEDAG_MEDIA_INPUT_POLICY`（权威执行点），控制面同步展示/校验：
-  - `local`：完全保持当前行为；不启用 framedag 适配器。
-  - `framedag_only`：生产模式。`MediaStreamHub::createIngest()` 仅接受 `protocol == "framedag"`；拒绝 `rtsp/rtmp/http_flv/hls/srt/mjpeg/whep/v4l2/file/gb28181` 直连；`source.video_or_rtsp` 节点禁用（`test_pattern` 仅允许显式管理员调试开关且带标签）；控制面禁用/隐藏设备直连采集、GB28181 SIP Server 与 ingest-hook 推流直入。
-  - `hybrid`：迁移/过渡模式；允许 framedag 源与本地源并存，但控制面对本地源打 `legacy/local` 标签并告警。
-- 策略在控制面与 Worker 两侧一致校验（Worker 防绕过 gRPC 直调），保证“framedag 唯一源”可审计。
+> 已被 [`FRAMEDAG_RUNTIME_INTEGRATION.md`](./FRAMEDAG_RUNTIME_INTEGRATION.md) 取代。
+
+- 不再区分 `local` / `framedag_only` / `hybrid` 运行模式，`mediaInputPolicy` / `FRAMEDAG_MEDIA_INPUT_POLICY` 语义已移除。
+- 本地源始终可用；FrameDAG 通过运行时配置（`/v1/settings/framedag` + Studio Settings）启用/停用/修改地址与 API Key。
+- local 与 framedag 流可同时存在并进入同一个 `MediaStreamHub`/DAG；混合输入部署要求所有输入流位于同一 Worker。
+- 安全不变量保留：`protocol=framedag` 仅通过 PlatformAgent subscription 进入 MediaStreamHub，普通 Worker `StartStream` 拒绝 `protocol=framedag`，`createIngest` 不回退本地 ingest。
 
 ---
 
@@ -300,7 +303,6 @@ SourceEvent {
 2. **流创建/更新校验**
    - `POST /v1/streams` / `PUT /v1/streams/:id`：
      - 校验 `source` JSON schema、实例存在、`selector` 合法。
-     - 严格模式（`framedag_only`）下若 `protocol` 非 `framedag`（或开启 `source.type` 校验）返回 `422 {error:"local_input_disabled", policy:"framedag_only"}`。
      - 可选在线校验（`validate=true`）：调用 gateway `ResolveSource` 确认会话/流/轨道存在、编解码受平台解码器支持；失败不阻止草稿保存但标记 `source.status=unresolved`。
      - `source` 与 `auth` 分列存储；`extra` 保留给通用配置/旧字段兼容。
    - `GET /v1/streams`/`:id` 返回 `source`、`hasAuth`、`sourceStatus`（最近解析结果、轨道摘要、上游状态、租约到期、lastError）。
@@ -535,21 +537,13 @@ IDLE
 
 ---
 
-## 10. 本地组件保留与模式兼容
+## 10. 本地组件保留与共存
 
-| 能力 | `local` 模式 | `framedag_only` 模式 | `hybrid` 模式 |
-| --- | --- | --- | --- |
-| `LiveMediaStreamIn`（RTSP/RTMP/FLV/HLS/SRT/MJPEG/V4L2/file） | 保留可用 | 禁用 START/创建 | 可用但标记 legacy |
-| `WhepMediaStreamIn` 通用 WHEP | 保留可用 | 仅允许 `protocol=framedag` 经 `WhepTransport`，禁止任意 `whep` | 可用但标记 legacy |
-| `Gb28181MediaStreamIn` + 平台 SIP Server | 保留可用 | 禁用（由 framedag SIP Gateway 接入会话） | 可用但告警 |
-| `MediaSource` / `source.video_or_rtsp` | 可用 | 禁用（仅 `source.managed_stream`；调试 `test_pattern` 需显式开关） | 可用但标记 |
-| 设备发现 SADP/ONVIF/ISAPI... | 可用，生成 rtsp 流 | 仅用于发现/引导上架到 framedag（后续可选），不得直接生成平台采集流 | 可用但提示迁移 |
-| `ingest-hook` 推流入口 | 可用 | 禁用或仅写 framedag 元数据（不直接作为平台输入） | 可用但标记 |
-| framedag 源（gateway/WHEP） | 禁用 | 唯一允许输入 | 可用 |
-| `test_pattern` | 可用 | 调试开关（管理员+标签） | 可用 |
+> 最新模型见 [`FRAMEDAG_RUNTIME_INTEGRATION.md`](./FRAMEDAG_RUNTIME_INTEGRATION.md)。
 
-- 判定位置：`MediaStreamHub::createIngest` + `MediaSource::configure` + 控制面接口校验 + Worker 启动策略；单元测试覆盖所有拒绝对角。
-- 迁移：默认保持 `local`（不破坏现有部署）；生产部署文档与 `start_framedag.sh`/systemd 模板推荐 `FRAMEDAG_MEDIA_INPUT_POLICY=framedag_only`；提供配置检查工具/启动自检输出当前策略与允许协议。
+- 本地组件（`LiveMediaStreamIn`/`WhepMediaStreamIn`/`Gb28181MediaStreamIn`/`MediaSource`/设备发现/ingest-hook/`test_pattern`）始终可用，不再依赖运行模式。
+- FrameDAG 源通过可选运行时配置启用；与本地源可同时创建、启动、部署到同一个 DAG。
+- 混合输入部署要求所有输入流绑定同一 Worker；Worker 侧只保留 `protocol=framedag` 只能经 PlatformAgent 的管理不变量。
 
 ---
 
@@ -562,7 +556,7 @@ IDLE
 3. **队列/背压**：视频慢解码不乱序、丢帧到关键帧恢复；音频 200ms 溢出丢最旧并标记 gap；下游慢订阅者不阻塞采集线程；MediaStreamHub 1-to-N 零拷贝与目标 FPS 行为不回归。
 4. **音频**：Opus/PCMU/PCMA/AAC/PCM 解码与重采样正确性、时间戳单调、generation 切换/reset、drain/flush。
 5. **音画同步**：时间戳映射、抖动缓冲、skew 告警与重锚；pre-roll 按时间窗取回音视频。
-6. **策略**：`framedag_only` 下所有本地协议/节点被拒绝；`local` 行为不变；Worker 侧绕过控制面直调 gRPC 也被拒绝。
+6. **共存**：本地源始终可用；FrameDAG 可运行时启用/停用，且不阻塞本地流；Worker 侧普通 gRPC 仍拒绝直接启动 framedag 流。
 7. **协议/契约**：gateway proto 兼容性黄金样本；分块重组、大关键帧、capabilities 协商；WHEP 扩展音频 SDP/answer 解析与资源 DELETE。
 
 ### 11.2 端到端集成测试
@@ -575,14 +569,14 @@ IDLE
 4. **故障注入**：杀掉/断网 gateway、MediaHub、Portal、framedag 进程、平台 Worker；验证重连、无重复会话、TTL 回收、平台 `reconnecting/online` 状态和指标；恢复后帧时间戳不倒退。
 5. **多流与多输入**：两路 framedag 流分别绑定 `cam_front/cam_rear`，VGGT 多输入 barrier 同步仍工作；两个平台流指向同一 `sourceKey` 时 Worker 只开一个上游会话。
 6. **on_demand/pre-roll**：无订阅时流停止并释放 lease；唤醒/策略触发取回音视频 pre-roll；空闲回收与重建正常。
-7. **严格模式**：`framedag_only` 下尝试 RTSP/RTMP/GB28181/WHEP 本地/文件/ingest-hook 全部被拒；`local` 全部旧测试保持通过。
+7. **运行时配置**：FrameDAG 默认关闭时本地全部测试保持通过；运行时启用后 framedag 源与 local 源可同时工作。
 8. **权限**：mTLS/Scoped Key 正确/错误/过期/越权会话，审计日志两端的记录与脱敏。
 9. **性能基准**：多路 1080p30 + 48k 音频，测量 CPU、内存、端到端 P50/P95 延迟（目标内网 gateway 路径 P95 < 200 ms，WHEP 过渡 < 350 ms，仅供验收基线可调）、MediaStreamHub 扇出零拷贝路径无额外帧拷贝、音频消费 CPU 可忽略。Playwright 在 Studio 上验证源选择、流状态页与错误提示。
 
 ### 11.3 验收标准（Definition of Done）
 
 - 生产严格模式下，任何进入 MediaStreamHub 的视频/音频帧都来自配置的 framedag 实例，且可审计（`sourceKey`/`sessionId`）。
-- 平台既有本地组件与全部现有测试在 `local` 模式不回归。
+- 平台既有本地组件与全部现有测试在 FrameDAG 关闭和启用时均不回归。
 - 流启动/停止/重连/租约清理在故障注入下无资源泄漏，无重复上游订阅；状态与错误在控制面/Studio 可见。
 - 音频与视频在 gateway 模式下可同时接入 MediaStreamHub，视频/音频互不阻塞，音画同步满足指标阈值；音频可被自定义音频算子消费。
 
@@ -592,7 +586,7 @@ IDLE
 
 | 阶段 | 内容 | 依赖 | 交付价值 |
 | --- | --- | --- | --- |
-| Phase 0 | 冻结契约与配置模型：`source_json`、`FramedagSourceConfig`、Proto 扩展、Worker 能力上报、`framedag_only` 策略骨架、Studio 只读源模型 | 仅平台 | 类型/接口稳定，后续可并行 |
+| Phase 0 | 冻结契约与配置模型：`source_json`、`FramedagSourceConfig`、Proto 扩展、Worker 能力上报、运行时 FrameDAG 配置骨架、Studio 只读源模型 | 仅平台 | 类型/接口稳定，后续可并行 |
 | Phase 1 | 平台侧 WHEP 通道：`FramedagSourceClient`（Edge API 发现+token）、`WhepMediaStreamIn` 音频/流选择扩展、`FramedagMediaStreamIn(WhepTransport)`、音频解码/MediaStreamHub 音频订阅/pre-roll、probe/UI | 现有 framedag Portal/Edge API（可加 Portal WHEP TTL 兜底） | 立即以 framedag 为唯一源跑通视频+音频；无 framedag 大改 |
 | Phase 2 | framedag `Source Gateway`：新增服务/协议与 MediaHub `platform` 订阅类型、租约/幂等/事件/关键帧请求、平台 `GatewayTransport`、`IngestPool` 去重、指标与故障恢复 | framedag + 平台 | 目标生产路径：高可靠、低开销、可观测、音视频直出 |
 | Phase 3 | 音频算子 ABI/Python SDK、音视频事件/pre-roll 片段、平台设备发现一键上架 framedag（`streaming-ins`）、`upstream_framedag_event` 事件桥接 | 平台 + framedag | 完整音视频智能分析闭环 |

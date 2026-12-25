@@ -41,9 +41,8 @@ struct ControlPlaneConfig {
     bool cookieSecure = true; // relaxed automatically for loopback dev binds unless --cookie-secure
 
     // FrameDAG media server integration (v2 PlatformAgent architecture)
-    std::string framedagManagementUrl = "http://127.0.0.1:3000";
+    std::string framedagManagementUrl; // optional startup seed; runtime config DB overrides
     std::string framedagApiKey;
-    std::string mediaInputPolicy = "local"; // local | hybrid | framedag_only
 
     std::string adminUser = "admin";
     std::string adminPassword; // must be set via --admin-password or FRAMEDAG_ADMIN_PASSWORD

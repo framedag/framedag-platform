@@ -52,6 +52,9 @@ import {
   createStream,
   deleteStream,
   fetchDevices,
+  fetchFramedagMediaStreams,
+  fetchFramedagSessions,
+  fetchFramedagSettings,
   fetchPipelines,
   fetchPolicies,
   fetchStreams,
@@ -65,6 +68,9 @@ import { useI18n } from '@/i18n/I18nContext'
 import type {
   ActivationPolicyInfo,
   DeviceInfo,
+  FramedagMediaStreamInfo,
+  FramedagSessionInfo,
+  FramedagSettings,
   PipelineInfo,
   StreamInfo,
   StreamPreviewMessage,
@@ -89,11 +95,12 @@ const PROTOCOLS = [
   'v4l2',
   'file',
   'test_pattern',
+  'framedag',
 ] as const
 
 const PROTOCOL_META: Record<
   string,
-  { label: string; placeholder: string; hint: string; ingestMode: 'pull' | 'push' | 'webrtc' }
+  { label: string; placeholder: string; hint: string; ingestMode: 'pull' | 'push' | 'webrtc' | 'gateway' }
 > = {
   rtsp: {
     label: 'RTSP',
@@ -155,6 +162,12 @@ const PROTOCOL_META: Record<
     hint: 'Built-in zero-dependency synthetic conveyor test pattern for integration and demos',
     ingestMode: 'pull',
   },
+  framedag: {
+    label: 'FrameDAG',
+    placeholder: 'framedag://<sessionId>/<mediaStreamId>',
+    hint: 'Managed FrameDAG media stream via PlatformAgent subscription',
+    ingestMode: 'gateway',
+  },
 }
 
 function statusBadge(status: string, translate: (key: string) => string) {
@@ -193,6 +206,10 @@ interface FormState {
   patternHeight: number
   patternFps: number
   fileLoop: boolean
+  frameSessionId: string
+  frameMediaStreamId: string
+  frameVideo: boolean
+  frameAudio: boolean
 }
 
 const EMPTY_FORM: FormState = {
@@ -212,6 +229,10 @@ const EMPTY_FORM: FormState = {
   patternHeight: 360,
   patternFps: 15,
   fileLoop: true,
+  frameSessionId: '',
+  frameMediaStreamId: '',
+  frameVideo: true,
+  frameAudio: true,
 }
 
 export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
@@ -239,6 +260,14 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
   const [saving, setSaving] = useState(false)
 
+  // FrameDAG optional integration state
+  const [fdSettings, setFdSettings] = useState<FramedagSettings | null>(null)
+  const [fdSessions, setFdSessions] = useState<FramedagSessionInfo[]>([])
+  const [fdMediaStreams, setFdMediaStreams] = useState<FramedagMediaStreamInfo[]>([])
+  const [fdLoadingSessions, setFdLoadingSessions] = useState(false)
+  const [fdLoadingStreams, setFdLoadingStreams] = useState(false)
+  const [fdDiscoveryError, setFdDiscoveryError] = useState('')
+
   // FrameDAG local video import dialog
   const [importOpen, setImportOpen] = useState(false)
   const [importName, setImportName] = useState('')
@@ -262,16 +291,18 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
 
   const load = useCallback(async () => {
     try {
-      const [sList, dList, pList, polList] = await Promise.all([
+      const [sList, dList, pList, polList, fd] = await Promise.all([
         fetchStreams(),
         fetchDevices().catch(() => [] as DeviceInfo[]),
         fetchPipelines().catch(() => [] as PipelineInfo[]),
         fetchPolicies().catch(() => [] as ActivationPolicyInfo[]),
+        fetchFramedagSettings().catch(() => null),
       ])
       setStreams(sList)
       setDevices(dList)
       setPipelines(pList)
       setPolicies(polList)
+      setFdSettings(fd)
       if (pList.length > 0 && !mountPipeId) setMountPipeId(pList[0].id)
       if (polList.length > 0 && !mountPolicyId) setMountPolicyId(polList[0].id)
       setDetailStream((prev) => (prev ? (sList.find((x) => x.id === prev.id) ?? prev) : null))
@@ -287,6 +318,56 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
     const id = window.setInterval(() => void load(), 5000)
     return () => window.clearInterval(id)
   }, [load])
+
+  useEffect(() => {
+    if (!editOpen || form.protocol !== 'framedag') return
+    let cancelled = false
+    setFdDiscoveryError('')
+    setFdLoadingSessions(true)
+    fetchFramedagSessions()
+      .then((list) => {
+        if (!cancelled) setFdSessions(list)
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setFdSessions([])
+          setFdDiscoveryError(err instanceof Error ? err.message : t('Failed to load FrameDAG sessions'))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFdLoadingSessions(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [editOpen, form.protocol, t])
+
+  useEffect(() => {
+    if (!editOpen || form.protocol !== 'framedag' || !form.frameSessionId.trim()) {
+      setFdMediaStreams([])
+      return
+    }
+    let cancelled = false
+    setFdLoadingStreams(true)
+    fetchFramedagMediaStreams(form.frameSessionId.trim())
+      .then((list) => {
+        if (!cancelled) setFdMediaStreams(list)
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setFdMediaStreams([])
+          setFdDiscoveryError(
+            err instanceof Error ? err.message : t('Failed to load FrameDAG media streams'),
+          )
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFdLoadingStreams(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [editOpen, form.protocol, form.frameSessionId, t])
 
   // Bare-stream live WS preview when detail dialog is open
   useEffect(() => {
@@ -372,6 +453,9 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
   const openEdit = (s: StreamInfo) => {
     setEditingStream(s)
     const extra = s.extra ?? {}
+    const framedagExtra = (extra.framedag ?? {}) as Record<string, unknown>
+    const src = (s.source ?? framedagExtra) as Record<string, unknown>
+    const tracks = (src.tracks ?? {}) as Record<string, unknown>
     setForm({
       id: s.id,
       name: s.name,
@@ -390,13 +474,34 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
       patternHeight: Number(extra.height ?? 360) || 360,
       patternFps: Number(extra.fps ?? 15) || 15,
       fileLoop: extra.loop !== false,
+      frameSessionId: String(src.sessionId ?? ''),
+      frameMediaStreamId: String(src.mediaStreamId ?? src.media_stream_id ?? ''),
+      frameVideo: tracks.video !== false,
+      frameAudio: tracks.audio !== false,
     })
     setEditOpen(true)
   }
 
   const handleSave = async () => {
-    if (!form.name.trim() || !form.uri.trim()) {
-      toast.error(t('Please enter a name and stream URL'))
+    if (!form.name.trim()) {
+      toast.error(t('Please enter a stream name'))
+      return
+    }
+    if (form.protocol === 'framedag') {
+      if (fdSettings && !fdSettings.enabled) {
+        toast.error(t('Enable FrameDAG integration in Settings first'))
+        return
+      }
+      if (!form.frameSessionId.trim() || !form.frameMediaStreamId.trim()) {
+        toast.error(t('Please select a FrameDAG session and media stream'))
+        return
+      }
+      if (!form.frameVideo && !form.frameAudio) {
+        toast.error(t('Select at least one track (video or audio)'))
+        return
+      }
+    } else if (!form.uri.trim()) {
+      toast.error(t('Please enter a stream URL'))
       return
     }
     setSaving(true)
@@ -416,17 +521,32 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
       const auth: Record<string, string> = {}
       if (form.protocol === 'whep') {
         if (form.authBearerToken.trim()) auth.bearer_token = form.authBearerToken.trim()
-      } else {
+      } else if (form.protocol !== 'framedag') {
         if (form.authUsername.trim()) auth.username = form.authUsername.trim()
         if (form.authPassword) auth.password = form.authPassword
+      }
+
+      let uri = form.uri.trim()
+      let source: Record<string, unknown> | undefined
+      if (form.protocol === 'framedag') {
+        const sessionId = form.frameSessionId.trim()
+        const mediaStreamId = form.frameMediaStreamId.trim()
+        uri = `framedag://default/${sessionId}/${mediaStreamId}`
+        source = {
+          type: 'framedag',
+          instanceId: 'default',
+          sessionId,
+          mediaStreamId,
+          tracks: { video: form.frameVideo, audio: form.frameAudio },
+        }
       }
 
       const payload: Record<string, unknown> = {
         name: form.name.trim(),
         description: form.description.trim(),
         protocol: form.protocol,
-        uri: form.uri.trim(),
-        ingestMode: meta.ingestMode,
+        uri,
+        ingestMode: form.protocol === 'framedag' ? 'gateway' : meta.ingestMode,
         lifecycleMode: form.lifecycleMode,
         idleTimeoutSec: Number(form.idleTimeoutSec) || 30,
         preRollSec: Number(form.preRollSec) || 0,
@@ -436,6 +556,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
           .filter(Boolean),
         extra,
       }
+      if (source) payload.source = source
       if (Object.keys(auth).length > 0) {
         payload.auth = auth
       }
@@ -583,7 +704,17 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
             {t('Refresh')}
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setImportOpen(true)}
+            disabled={fdSettings !== null && !fdSettings.enabled}
+            title={
+              fdSettings !== null && !fdSettings.enabled
+                ? t('Enable FrameDAG integration in Settings first')
+                : undefined
+            }
+          >
             <Upload className="h-3.5 w-3.5 mr-1.5" />
             {t('Import Local Video')}
           </Button>
@@ -903,7 +1034,9 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                           ? f.uri
                           : v === 'test_pattern'
                             ? 'test_pattern://conveyor'
-                            : '',
+                            : v === 'framedag'
+                              ? f.uri
+                              : '',
                     }))
                   }
                 >
@@ -921,16 +1054,143 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <Label className="text-xs">{t('Stream URL (URI) *')}</Label>
-              <Input
-                value={form.uri}
-                onChange={(e) => setForm((f) => ({ ...f, uri: e.target.value }))}
-                placeholder={currentMeta.placeholder}
-                className="font-mono text-xs"
-              />
-              <p className="text-[11px] text-muted-foreground">{t(currentMeta.hint)}</p>
-            </div>
+            {form.protocol !== 'framedag' && (
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('Stream URL (URI) *')}</Label>
+                <Input
+                  value={form.uri}
+                  onChange={(e) => setForm((f) => ({ ...f, uri: e.target.value }))}
+                  placeholder={currentMeta.placeholder}
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">{t(currentMeta.hint)}</p>
+              </div>
+            )}
+
+            {form.protocol === 'framedag' && (
+              <div className="space-y-3 rounded-md border p-3 bg-muted/30">
+                {fdSettings && !fdSettings.enabled && (
+                  <p className="text-xs text-amber-600 dark:text-amber-400">
+                    {t('FrameDAG integration is disabled in Settings. Enable it before starting this stream.')}
+                  </p>
+                )}
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{t('FrameDAG Session')}</Label>
+                  {fdSessions.length > 0 ? (
+                    <Select
+                      value={form.frameSessionId}
+                      onValueChange={(v) =>
+                        setForm((f) => ({
+                          ...f,
+                          frameSessionId: v,
+                          frameMediaStreamId: '',
+                        }))
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder={t('Select a FrameDAG session')} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {form.frameSessionId &&
+                          !fdSessions.some((sess) => sess.id === form.frameSessionId) && (
+                            <SelectItem value={form.frameSessionId}>
+                              {form.frameSessionId}
+                            </SelectItem>
+                          )}
+                        {fdSessions.map((sess) => (
+                          <SelectItem key={sess.id} value={sess.id}>
+                            {sess.name ? `${sess.name} (${sess.id})` : sess.id}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <Input
+                      value={form.frameSessionId}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          frameSessionId: e.target.value,
+                          frameMediaStreamId: '',
+                        }))
+                      }
+                      placeholder="session_xxx"
+                      className="font-mono text-xs"
+                    />
+                  )}
+                  {fdLoadingSessions && (
+                    <p className="text-[11px] text-muted-foreground">{t('Loading sessions...')}</p>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{t('FrameDAG Media Stream')}</Label>
+                  {fdMediaStreams.length > 0 ? (
+                    <Select
+                      value={form.frameMediaStreamId}
+                      onValueChange={(v) =>
+                        setForm((f) => ({ ...f, frameMediaStreamId: v }))
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder={t('Select a media stream')} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {form.frameMediaStreamId &&
+                          !fdMediaStreams.some((ms) => ms.id === form.frameMediaStreamId) && (
+                            <SelectItem value={form.frameMediaStreamId}>
+                              {form.frameMediaStreamId}
+                            </SelectItem>
+                          )}
+                        {fdMediaStreams.map((ms) => (
+                          <SelectItem key={ms.id} value={ms.id}>
+                            {ms.id} {ms.type ? `(${ms.type})` : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <Input
+                      value={form.frameMediaStreamId}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, frameMediaStreamId: e.target.value }))
+                      }
+                      placeholder="sin_1"
+                      className="font-mono text-xs"
+                    />
+                  )}
+                  {fdLoadingStreams && (
+                    <p className="text-[11px] text-muted-foreground">
+                      {t('Loading media streams...')}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-5 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={form.frameVideo}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, frameVideo: e.target.checked }))
+                      }
+                    />
+                    {t('Video')}
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={form.frameAudio}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, frameAudio: e.target.checked }))
+                      }
+                    />
+                    {t('Audio')}
+                  </label>
+                </div>
+                {fdDiscoveryError && (
+                  <p className="text-[11px] text-destructive">{fdDiscoveryError}</p>
+                )}
+              </div>
+            )}
 
             {/* Dynamic Auth Fields */}
             {(form.protocol === 'rtsp' || form.protocol === 'http_flv' || form.protocol === 'mjpeg') && (

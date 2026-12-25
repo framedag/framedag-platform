@@ -35,7 +35,6 @@ enum CliOverride : uint32_t {
     kCliCookieSecure = 1u << 18,
     kCliFramedagManagementUrl = 1u << 19,
     kCliFramedagApiKey = 1u << 20,
-    kCliMediaInputPolicy = 1u << 21,
     kCliMediaStorageDir = 1u << 22,
     kCliMediaPublicBaseUrl = 1u << 23,
 };
@@ -80,7 +79,6 @@ void ControlPlaneConfig::finalizeDefaults() {
     applyEnv(kCliGbSipId, "FRAMEDAG_GB28181_SIP_ID", gb28181SipId);
     applyEnv(kCliFramedagManagementUrl, "FRAMEDAG_MGMT_URL", framedagManagementUrl);
     applyEnv(kCliFramedagApiKey, "FRAMEDAG_MGMT_API_KEY", framedagApiKey);
-    applyEnv(kCliMediaInputPolicy, "FRAMEDAG_MEDIA_INPUT_POLICY", mediaInputPolicy);
     applyEnv(kCliMediaStorageDir, "FRAMEDAG_MEDIA_STORAGE_DIR", mediaStorageDir);
     applyEnv(kCliMediaPublicBaseUrl, "FRAMEDAG_MEDIA_PUBLIC_BASE_URL", mediaPublicBaseUrl);
 
@@ -268,11 +266,6 @@ bool ControlPlaneConfig::applyArgs(int argc, char* argv[], std::string& errorOut
             if (!v) return false;
             framedagApiKey.assign(*v);
             m_cliOverrides |= kCliFramedagApiKey;
-        } else if (arg == "--media-input-policy") {
-            const auto v = needVal(arg);
-            if (!v) return false;
-            mediaInputPolicy.assign(*v);
-            m_cliOverrides |= kCliMediaInputPolicy;
         } else if (arg == "--media-storage-dir") {
             const auto v = needVal(arg);
             if (!v) return false;

@@ -85,6 +85,22 @@ private:
         ControlPlaneServer* m_owner;
     };
 
+    struct FramedagRuntimeConfig {
+        bool enabled = false;
+        std::string managementUrl;
+        std::string apiKey;
+        int requestTimeoutMs = 10000;
+        int64_t updatedAtMs = 0;
+        std::string updatedBy;
+        int64_t apiKeyUpdatedAtMs = 0;
+    };
+    struct FramedagConnectionStatus {
+        bool reachable = false;
+        int64_t lastCheckAtMs = 0;
+        std::string lastError;
+        std::string version;
+    };
+
     void acceptLoop(std::stop_token stopToken);
     void policyLoop(std::stop_token stopToken);
     void trainingMonitorLoop(std::stop_token stopToken);
@@ -114,13 +130,41 @@ private:
                                    const nlohmann::json& body,
                                    int& statusOut,
                                    std::string& errorOut) const;
+    nlohmann::json framedagRequestWithConfig(const FramedagRuntimeConfig& cfg,
+                                             const std::string& method,
+                                             const std::string& path,
+                                             const nlohmann::json& body,
+                                             int& statusOut,
+                                             std::string& errorOut,
+                                             bool recordStatus = true) const;
+    FramedagRuntimeConfig framedagConfigSnapshot() const;
+    FramedagConnectionStatus framedagStatusSnapshot() const;
+    void setFramedagStatus(bool reachable, const std::string& errorOut,
+                           const std::string& version = "") const;
+    nlohmann::json framedagConfigJson() const;
+    bool ensureFramedagConfigured(std::string& errorOut) const;
+    nlohmann::json probeFramedagConnection(const FramedagRuntimeConfig& cfg,
+                                           std::string& errorOut,
+                                           bool recordStatus = true);
+    void loadFramedagRuntimeConfig();
+    bool persistFramedagRuntimeConfig(const FramedagRuntimeConfig& cfg,
+                                      std::string& errorOut);
+    void clearFramedagSubscriptions(bool deleteRemote,
+                                    const FramedagRuntimeConfig* cfgForDelete);
+    void notifyFramedagReconcile();
     std::string resolveWorkerId(const std::string& requestedWorkerId);
+    bool resolveDeploymentWorkerId(
+        const nlohmann::json& request,
+        const std::vector<std::pair<std::string, std::string>>& inputDefs,
+        std::string& workerIdOut,
+        std::string& errorOut);
     nlohmann::json annotateDiscoveredDevice(const nlohmann::json& dev);
     void handleDeviceOfflineCascade(const std::string& deviceId, const std::string& reason);
     void handleConnection(boost::asio::ip::tcp::socket socket);
     struct RequestContext;
     bool handlePublicRoutes(RequestContext& rc);
     bool handleAccountAdminRoutes(RequestContext& rc);
+    bool handleSettingsRoutes(RequestContext& rc);
     bool handleModelRoutes(RequestContext& rc);
     bool handlePipelineRoutes(RequestContext& rc);
     bool handleDatasetRoutes(RequestContext& rc);
@@ -175,6 +219,13 @@ private:
         std::string subId;
     };
     std::unordered_map<std::string, FramedagSubscription> m_framedagSubs;
+    mutable std::mutex m_framedagConfigMutex;
+    FramedagRuntimeConfig m_framedagConfig;
+    mutable std::mutex m_framedagStatusMutex;
+    mutable FramedagConnectionStatus m_framedagStatus;
+    std::mutex m_framedagReconcileMutex;
+    std::condition_variable m_framedagReconcileCv;
+    std::atomic<bool> m_framedagReconcileWake{false};
 
     AuthPrincipal authenticate(const std::string& authHeader,
                                const std::string& queryToken = "");

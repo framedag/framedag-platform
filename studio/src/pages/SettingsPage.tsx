@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { KeyRound, Plus, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { CopyButton } from '@/components/CopyButton'
 import { Badge } from '@/components/ui/badge'
@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
 import {
   Table,
@@ -28,13 +29,16 @@ import {
   createApiKey,
   fetchApiKeys,
   fetchAuditLogs,
+  fetchFramedagSettings,
   fetchMetricsText,
   fetchWorkers,
   revokeApiKey,
+  testFramedagConnection,
+  updateFramedagSettings,
 } from '@/lib/api'
 import { useAuth } from '@/lib/auth-context'
 import { useI18n } from '@/i18n/I18nContext'
-import type { ApiKeyInfo, AuditLogEntry, WorkerInfo } from '@/lib/types'
+import type { ApiKeyInfo, AuditLogEntry, FramedagSettings, WorkerInfo } from '@/lib/types'
 
 const ALL_SCOPES = [
   'pipelines:read',
@@ -49,6 +53,7 @@ const ALL_SCOPES = [
   'workers:read',
   'keys:manage',
   'audit:read',
+  'settings:manage',
 ]
 
 export function SettingsPage() {
@@ -59,22 +64,55 @@ export function SettingsPage() {
   const [logs, setLogs] = useState<AuditLogEntry[]>([])
   const [metricsRaw, setMetricsRaw] = useState('')
 
+  const [fdSettings, setFdSettings] = useState<FramedagSettings | null>(null)
+  const [fdEnabled, setFdEnabled] = useState(false)
+  const [fdUrl, setFdUrl] = useState('')
+  const [fdApiKey, setFdApiKey] = useState('')
+  const [fdClearKey, setFdClearKey] = useState(false)
+  const [fdSaving, setFdSaving] = useState(false)
+  const [fdTesting, setFdTesting] = useState(false)
+  const [fdTestResult, setFdTestResult] = useState<{
+    ok: boolean
+    detail?: string
+    error?: string
+  } | null>(null)
+  const fdInitialized = useRef(false)
+
   const [createOpen, setCreateOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [newScopes, setNewScopes] = useState<string[]>(['pipelines:read', 'events:read'])
   const [createdKey, setCreatedKey] = useState<string | null>(null)
 
+  const applyFdSettings = useCallback((s: FramedagSettings) => {
+    setFdSettings(s)
+    setFdEnabled(s.enabled)
+    setFdUrl(s.managementUrl)
+    setFdApiKey('')
+    setFdClearKey(false)
+  }, [])
+
   const load = useCallback(async () => {
-    const [ws, ks, ls, mt] = await Promise.all([
+    const [ws, ks, ls, mt, fs] = await Promise.all([
       fetchWorkers().catch(() => [] as WorkerInfo[]),
       hasScope('keys:manage') ? fetchApiKeys().catch(() => [] as ApiKeyInfo[]) : Promise.resolve([]),
       hasScope('audit:read') ? fetchAuditLogs(60).catch(() => [] as AuditLogEntry[]) : Promise.resolve([]),
       fetchMetricsText().catch(() => ''),
+      hasScope('settings:manage')
+        ? fetchFramedagSettings().catch(() => null)
+        : Promise.resolve(null),
     ])
     setWorkers(ws)
     setKeys(ks)
     setLogs(ls)
     setMetricsRaw(mt)
+    if (fs) {
+      setFdSettings(fs)
+      if (!fdInitialized.current) {
+        fdInitialized.current = true
+        setFdEnabled(fs.enabled)
+        setFdUrl(fs.managementUrl)
+      }
+    }
   }, [hasScope])
 
   useEffect(() => {
@@ -97,6 +135,44 @@ export function SettingsPage() {
       await load()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('Create failed'))
+    }
+  }
+
+  const handleSaveFramedag = async () => {
+    setFdSaving(true)
+    try {
+      const res = await updateFramedagSettings({
+        enabled: fdEnabled,
+        managementUrl: fdUrl.trim(),
+        apiKey: fdApiKey.trim() || undefined,
+        clearApiKey: fdClearKey || undefined,
+      })
+      applyFdSettings(res)
+      toast.success(t('FrameDAG settings saved'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to save FrameDAG settings'))
+    } finally {
+      setFdSaving(false)
+    }
+  }
+
+  const handleTestFramedag = async () => {
+    setFdTesting(true)
+    setFdTestResult(null)
+    try {
+      const res = await testFramedagConnection({
+        managementUrl: fdUrl.trim() || undefined,
+        apiKey: fdApiKey.trim() || undefined,
+      })
+      setFdTestResult(res)
+      if (res.ok) toast.success(t('FrameDAG connection succeeded'))
+      else toast.error(res.detail || res.error || t('FrameDAG connection failed'))
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : t('FrameDAG connection failed')
+      setFdTestResult({ ok: false, detail })
+      toast.error(detail)
+    } finally {
+      setFdTesting(false)
     }
   }
 
@@ -125,6 +201,7 @@ export function SettingsPage() {
           <TabsTrigger value="keys">API Keys ({keys.length})</TabsTrigger>
           <TabsTrigger value="audit">{t('Audit Logs')} ({logs.length})</TabsTrigger>
           <TabsTrigger value="metrics">{t('Prometheus Metrics')}</TabsTrigger>
+          <TabsTrigger value="framedag">FrameDAG</TabsTrigger>
         </TabsList>
 
         <TabsContent value="workers" className="mt-4">
@@ -296,6 +373,130 @@ export function SettingsPage() {
                   ))}
                 </TableBody>
               </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="framedag" className="mt-4">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">{t('FrameDAG Integration')}</CardTitle>
+              <CardDescription>
+                {t('Optional runtime FrameDAG Edge API integration. Local sources remain available regardless of this setting.')}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {!hasScope('settings:manage') ? (
+                <p className="text-sm text-muted-foreground">
+                  {t('Requires settings:manage permission')}
+                </p>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between rounded-md border p-3">
+                    <div>
+                      <Label className="text-sm">{t('Enable FrameDAG Integration')}</Label>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        {t('When disabled, local streams continue to work; new FrameDAG operations are rejected.')}
+                      </p>
+                    </div>
+                    <Switch checked={fdEnabled} onCheckedChange={setFdEnabled} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">{t('Edge API URL')}</Label>
+                    <Input
+                      value={fdUrl}
+                      onChange={(e) => setFdUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:3000"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">{t('API Key')}</Label>
+                    <Input
+                      type="password"
+                      value={fdApiKey}
+                      onChange={(e) => setFdApiKey(e.target.value)}
+                      placeholder={
+                        fdSettings?.hasApiKey
+                          ? t('Configured; leave blank to keep current key')
+                          : 'framedag_sk_...'
+                      }
+                      className="font-mono text-xs"
+                    />
+                    {fdSettings?.hasApiKey && (
+                      <div className="flex items-center gap-2 pt-1">
+                        <input
+                          type="checkbox"
+                          checked={fdClearKey}
+                          onChange={(e) => setFdClearKey(e.target.checked)}
+                        />
+                        <span className="text-xs text-muted-foreground">
+                          {t('Clear stored API Key')}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {fdSettings && (
+                    <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/30 p-3 text-xs">
+                      <div>
+                        <div className="text-muted-foreground">{t('Last Updated')}</div>
+                        <div className="mt-0.5">
+                          {fdSettings.updatedAtMs > 0
+                            ? `${formatDateTime(fdSettings.updatedAtMs)} (${fdSettings.updatedBy || '—'})`
+                            : '—'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-muted-foreground">{t('Connection Status')}</div>
+                        <div className="mt-0.5 flex items-center gap-1.5">
+                          <Badge
+                            variant={fdSettings.status.reachable ? 'secondary' : 'outline'}
+                            className={fdSettings.status.reachable ? 'bg-emerald-600 text-white' : ''}
+                          >
+                            {fdSettings.status.reachable
+                              ? t('Reachable')
+                              : t('Not Checked / Unreachable')}
+                          </Badge>
+                          {fdSettings.status.version && (
+                            <span className="font-mono text-muted-foreground">
+                              {fdSettings.status.version}
+                            </span>
+                          )}
+                        </div>
+                        {fdSettings.status.lastError && (
+                          <div className="mt-1 text-destructive break-all">
+                            {fdSettings.status.lastError}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  {fdTestResult && (
+                    <div
+                      className={`rounded-md border p-3 text-xs ${
+                        fdTestResult.ok ? 'border-emerald-500/40' : 'border-destructive/40'
+                      }`}
+                    >
+                      {fdTestResult.ok
+                        ? t('Connection test passed')
+                        : fdTestResult.detail || fdTestResult.error || t('Connection test failed')}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button onClick={() => void handleSaveFramedag()} disabled={fdSaving}>
+                      {fdSaving ? t('Saving...') : t('Save FrameDAG Settings')}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => void handleTestFramedag()}
+                      disabled={fdTesting || !fdUrl.trim()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                      {fdTesting ? t('Testing...') : t('Test Connection')}
+                    </Button>
+                  </div>
+                </>
+              )}
             </CardContent>
           </Card>
         </TabsContent>

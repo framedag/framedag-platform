@@ -2105,7 +2105,6 @@ TEST(ControlPlaneIntegrationTest, FramedagLocalVideoImportProxyAndCleanup) {
     cfg.adminPassword = "test-password-123";
     cfg.framedagManagementUrl = edgeServer.baseUrl();
     cfg.framedagApiKey = "test-edge-key";
-    cfg.mediaInputPolicy = "framedag_only";
     cfg.finalizeDefaults();
 
     framedag_cp::ControlPlaneServer cp(cfg);
@@ -2291,4 +2290,356 @@ TEST(ControlPlaneIntegrationTest, FramedagLocalVideoImportProxyAndCleanup) {
         EXPECT_TRUE(sawDeleteMedia);
         EXPECT_GE(sessionDeletes, 1);
     }
+}
+
+TEST(ControlPlaneIntegrationTest, FramedagRuntimeConfigLifecycleAndPersistence) {
+    TempDir tmpDir("framedag_cp_rt_config");
+    ASSERT_TRUE(tmpDir.valid());
+
+    struct EdgeReq {
+        std::string method;
+        std::string target;
+        std::string body;
+        std::string auth;
+    };
+    std::mutex mu;
+    std::vector<EdgeReq> reqs;
+    std::atomic<int> subCreateCount{0};
+    std::atomic<int> mediaCreateCount{0};
+    LoopbackHttpServer edge([&](const HttpRequestView& req) -> HttpResponseSpec {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            reqs.push_back({req.method, req.target, req.body, req.header("Authorization")});
+        }
+        if (req.target == "/health") {
+            return makeJsonResponse(200, R"({"status":"ok","version":"mock-edge-1"})");
+        }
+        if (req.method == "GET" && req.target == "/v1/sessions?page=1&per_page=1") {
+            if (req.header("Authorization") != "Bearer key1" &&
+                req.header("Authorization") != "Bearer key2") {
+                return makeJsonResponse(401, R"({"error":"unauthorized"})");
+            }
+            return makeJsonResponse(200, "[]");
+        }
+        if (req.method == "GET" && req.target == "/v1/sessions?page=1&per_page=100") {
+            return makeJsonResponse(200, R"([{"_id":"sess_rt_1","name":"rt"}])");
+        }
+        if (req.method == "POST" && req.target == "/v1/sessions") {
+            return makeJsonResponse(200, R"({"_id":"sess_rt_1","name":"rt"})");
+        }
+        if (req.method == "GET" && req.target == "/v1/sessions/sess_rt_1/media-streams") {
+            return makeJsonResponse(
+                200,
+                R"([{"id":"sin_rt_1","type":"forward","info":{"type":"streaming"},"media":{"tracks":[]}}])");
+        }
+        if (req.method == "POST" && req.target == "/v1/sessions/sess_rt_1/streaming-ins") {
+            mediaCreateCount.fetch_add(1);
+            return makeJsonResponse(200, R"({"id":"sin_rt_1","type":"forward"})");
+        }
+        if (req.method == "GET" && req.target == "/v1/sessions/sess_rt_1/platform-sources") {
+            return makeJsonResponse(200, "[]");
+        }
+        if (req.method == "POST" && req.target == "/v1/sessions/sess_rt_1/platform-sources") {
+            subCreateCount.fetch_add(1);
+            return makeJsonResponse(201, R"({"id":"sub_rt_1"})");
+        }
+        if (req.method == "DELETE" && req.target.find("/platform-sources/") != std::string::npos) {
+            return makeTextResponse(200, "MediaSubscription deleted");
+        }
+        if (req.method == "DELETE" && req.target.find("/media-streams/") != std::string::npos) {
+            return makeTextResponse(200, "MediaStream deleted");
+        }
+        if (req.method == "DELETE" && req.target.rfind("/v1/sessions/", 0) == 0) {
+            return makeTextResponse(200, "MediaSession deleted");
+        }
+        return makeJsonResponse(404, R"({"error":"not_found"})");
+    });
+    ASSERT_TRUE(edge.valid());
+
+    auto makeCfg = [&]() {
+        framedag_cp::ControlPlaneConfig cfg;
+        cfg.httpHost = "127.0.0.1";
+        cfg.httpPort = 0;
+        cfg.grpcHost = "127.0.0.1";
+        cfg.grpcPort = 0;
+        cfg.dataDir = tmpDir.string();
+        cfg.adminUser = "admin";
+        cfg.adminPassword = "test-password-123";
+        cfg.finalizeDefaults();
+        return cfg;
+    };
+
+    framedag_cp::ControlPlaneServer cp(makeCfg());
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    uint16_t port = cp.boundHttpPort();
+    framedag_cp::WorkerRecord worker;
+    worker.id = "platform-1";
+    worker.host = "127.0.0.1";
+    worker.grpcPort = 0;
+    ASSERT_TRUE(cp.store().upsertWorker(worker));
+
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    // Default disabled; local protocol remains createable.
+    auto cfgRes = httpCall(port, http::verb::get, "/v1/settings/framedag", "", token);
+    ASSERT_EQ(cfgRes.status, 200) << cfgRes.body;
+    auto cfgJson = nlohmann::json::parse(cfgRes.body);
+    EXPECT_FALSE(cfgJson.value("enabled", true));
+    EXPECT_EQ(cfgJson.value("managementUrl", "x"), "");
+    EXPECT_FALSE(cfgJson.value("hasApiKey", true));
+    auto localRes = httpCall(
+        port, http::verb::post, "/v1/streams",
+        nlohmann::json({{"id", "str_local"}, {"name", "local"}, {"protocol", "file"},
+                        {"uri", "/tmp/local.mp4"}, {"workerId", "platform-1"}})
+            .dump(),
+        token);
+    ASSERT_EQ(localRes.status, 201) << localRes.body;
+    auto disSessions = httpCall(port, http::verb::get, "/v1/framedag/sessions", "", token);
+    EXPECT_EQ(disSessions.status, 503) << disSessions.body;
+    EXPECT_EQ(nlohmann::json::parse(disSessions.body).value("error", ""),
+              "framedag_not_configured");
+    auto disImport = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"filename", "x.webm"}, {"contentBase64", framedag_auth::base64Encode("x")}})
+            .dump(),
+        token);
+    EXPECT_EQ(disImport.status, 503) << disImport.body;
+    EXPECT_EQ(nlohmann::json::parse(disImport.body).value("error", ""),
+              "framedag_not_configured");
+
+    // Invalid config rejected.
+    auto badCfg = httpCall(port, http::verb::put, "/v1/settings/framedag",
+                           nlohmann::json({{"enabled", true}, {"managementUrl", ""}}).dump(),
+                           token);
+    EXPECT_EQ(badCfg.status, 400) << badCfg.body;
+    auto badUrl = httpCall(port, http::verb::put, "/v1/settings/framedag",
+                           nlohmann::json({{"enabled", true},
+                                           {"managementUrl", "ftp://bad"}})
+                               .dump(),
+                           token);
+    EXPECT_EQ(badUrl.status, 400) << badUrl.body;
+
+    // Enable at runtime with URL and API key.
+    auto putCfg = httpCall(
+        port, http::verb::put, "/v1/settings/framedag",
+        nlohmann::json({{"enabled", true},
+                        {"managementUrl", edge.baseUrl()},
+                        {"apiKey", "key1"}})
+            .dump(),
+        token);
+    ASSERT_EQ(putCfg.status, 200) << putCfg.body;
+    auto putJson = nlohmann::json::parse(putCfg.body);
+    EXPECT_TRUE(putJson.value("enabled", false));
+    EXPECT_TRUE(putJson.value("hasApiKey", false));
+    EXPECT_FALSE(putJson.contains("apiKey"));
+
+    // API key encrypted at rest, never plaintext in DB row.
+    auto stored = cp.store().getSetting("framedag.integration");
+    ASSERT_TRUE(stored.has_value());
+    const std::string enc = stored->value("apiKeyEncrypted", "");
+    EXPECT_TRUE(enc.rfind("enc:v1:", 0) == 0) << enc;
+    EXPECT_EQ(stored->dump().find("key1"), std::string::npos);
+
+    // Discovery proxies use configured Edge URL/key.
+    auto discSessions = httpCall(port, http::verb::get, "/v1/framedag/sessions", "", token);
+    ASSERT_EQ(discSessions.status, 200) << discSessions.body;
+    EXPECT_EQ(nlohmann::json::parse(discSessions.body)["sessions"].size(), 1u);
+    auto discStreams = httpCall(
+        port, http::verb::get, "/v1/framedag/sessions/sess_rt_1/media-streams", "", token);
+    ASSERT_EQ(discStreams.status, 200) << discStreams.body;
+    EXPECT_EQ(nlohmann::json::parse(discStreams.body)["mediaStreams"].size(), 1u);
+
+    // Test connection.
+    auto testConn = httpCall(port, http::verb::post, "/v1/framedag/test-connection", "{}", token);
+    ASSERT_EQ(testConn.status, 200) << testConn.body;
+    EXPECT_TRUE(nlohmann::json::parse(testConn.body).value("ok", false));
+    auto testBad = httpCall(
+        port, http::verb::post, "/v1/framedag/test-connection",
+        nlohmann::json({{"managementUrl", "http://127.0.0.1:1"}}).dump(), token);
+    ASSERT_EQ(testBad.status, 200) << testBad.body;
+    EXPECT_FALSE(nlohmann::json::parse(testBad.body).value("ok", true));
+
+    // Import local video now works and reconciles subscription.
+    const std::string fake = "runtime-fake-video";
+    auto imp = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"id", "str_rt"}, {"filename", "rt.webm"},
+                        {"contentBase64", framedag_auth::base64Encode(fake)},
+                        {"workerId", "platform-1"}})
+            .dump(),
+        token);
+    ASSERT_EQ(imp.status, 201) << imp.body;
+    ASSERT_TRUE(pollFor(3s, [&] { return subCreateCount.load() >= 1; }, 50ms));
+    EXPECT_EQ(mediaCreateCount.load(), 1);
+
+    // Update API key: old subscription best-effort deleted, new key used for reconcile.
+    auto putKey2 = httpCall(
+        port, http::verb::put, "/v1/settings/framedag",
+        nlohmann::json({{"apiKey", "key2"}}).dump(), token);
+    ASSERT_EQ(putKey2.status, 200) << putKey2.body;
+    ASSERT_TRUE(pollFor(4s, [&] {
+        std::lock_guard<std::mutex> lock(mu);
+        bool sawDeleteOld = false;
+        bool sawKey2Post = false;
+        for (const auto& r : reqs) {
+            if (r.method == "DELETE" && r.target.find("/platform-sources/") != std::string::npos &&
+                r.auth == "Bearer key1") {
+                sawDeleteOld = true;
+            }
+            if (r.method == "POST" && r.target.find("/platform-sources") != std::string::npos &&
+                r.auth == "Bearer key2") {
+                sawKey2Post = true;
+            }
+        }
+        return sawDeleteOld && sawKey2Post;
+    }, 100ms));
+
+    // Disable at runtime: new FrameDAG calls fail, local stream remains.
+    auto disableRes = httpCall(port, http::verb::put, "/v1/settings/framedag",
+                               nlohmann::json({{"enabled", false}}).dump(), token);
+    ASSERT_EQ(disableRes.status, 200) << disableRes.body;
+    EXPECT_FALSE(nlohmann::json::parse(disableRes.body).value("enabled", true));
+    auto disImport2 = httpCall(
+        port, http::verb::post, "/v1/framedag/local-video",
+        nlohmann::json({{"filename", "x.webm"}, {"contentBase64", framedag_auth::base64Encode("x")}})
+            .dump(),
+        token);
+    EXPECT_EQ(disImport2.status, 503) << disImport2.body;
+    auto localGet = httpCall(port, http::verb::get, "/v1/streams/str_local", "", token);
+    EXPECT_EQ(localGet.status, 200) << localGet.body;
+    const int beforeReenable = subCreateCount.load();
+    std::this_thread::sleep_for(2300ms);
+    EXPECT_EQ(subCreateCount.load(), beforeReenable);
+
+    // Re-enable: existing framedag stream reconciles again.
+    auto enableRes = httpCall(port, http::verb::put, "/v1/settings/framedag",
+                              nlohmann::json({{"enabled", true}}).dump(), token);
+    ASSERT_EQ(enableRes.status, 200) << enableRes.body;
+    ASSERT_TRUE(pollFor(4s, [&] { return subCreateCount.load() > beforeReenable; }, 100ms));
+
+    // Persistence across control-plane restart.
+    cp.stop();
+    framedag_cp::ControlPlaneServer cp2(makeCfg());
+    ScopeExit cp2Guard([&] { cp2.stop(); });
+    ASSERT_TRUE(cp2.start(err)) << err;
+    port = cp2.boundHttpPort();
+    auto login2 = httpCall(port, http::verb::post, "/v1/auth/login",
+                           nlohmann::json({{"username", "admin"},
+                                           {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login2.status, 200) << login2.body;
+    token = nlohmann::json::parse(login2.body).value("accessToken", "");
+    auto persisted = httpCall(port, http::verb::get, "/v1/settings/framedag", "", token);
+    ASSERT_EQ(persisted.status, 200) << persisted.body;
+    auto pj = nlohmann::json::parse(persisted.body);
+    EXPECT_TRUE(pj.value("enabled", false));
+    EXPECT_EQ(pj.value("managementUrl", ""), edge.baseUrl());
+    EXPECT_TRUE(pj.value("hasApiKey", false));
+}
+
+TEST(ControlPlaneIntegrationTest, MixedWorkerDeploymentRejected) {
+    TempDir tmpDir("framedag_cp_mixed_worker");
+    ASSERT_TRUE(tmpDir.valid());
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.finalizeDefaults();
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    framedag_cp::WorkerRecord w1;
+    w1.id = "worker-a";
+    w1.host = "127.0.0.1";
+    w1.grpcPort = 0;
+    framedag_cp::WorkerRecord w2 = w1;
+    w2.id = "worker-b";
+    ASSERT_TRUE(cp.store().upsertWorker(w1));
+    ASSERT_TRUE(cp.store().upsertWorker(w2));
+
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto s1 = httpCall(port, http::verb::post, "/v1/streams",
+                       nlohmann::json({{"id", "str_local_a"}, {"name", "local"},
+                                       {"protocol", "file"}, {"uri", "/tmp/a.mp4"},
+                                       {"workerId", "worker-a"}})
+                           .dump(),
+                       token);
+    ASSERT_EQ(s1.status, 201) << s1.body;
+    auto s2 = httpCall(
+        port, http::verb::post, "/v1/streams",
+        nlohmann::json({{"id", "str_fd_b"}, {"name", "fd"},
+                        {"protocol", "framedag"}, {"workerId", "worker-b"},
+                        {"source", {{"type", "framedag"},
+                                    {"sessionId", "sess_x"},
+                                    {"mediaStreamId", "sin_x"}}}})
+            .dump(),
+        token);
+    ASSERT_EQ(s2.status, 201) << s2.body;
+
+    auto dep = httpCall(
+        port, http::verb::post, "/v1/deployments",
+        nlohmann::json({{"pipelineId", "python-sandbox-demo"},
+                        {"name", "mixed"},
+                        {"autoStart", false},
+                        {"inputs", nlohmann::json::array({
+                                       {{"name", "local"}, {"streamId", "str_local_a"}},
+                                       {{"name", "fd"}, {"streamId", "str_fd_b"}},
+                                   })}})
+            .dump(),
+        token);
+    ASSERT_EQ(dep.status, 409) << dep.body;
+    EXPECT_EQ(nlohmann::json::parse(dep.body).value("error", ""), "mixed_worker_inputs");
+
+    auto dep2 = httpCall(
+        port, http::verb::post, "/v1/deployments",
+        nlohmann::json({{"pipelineId", "python-sandbox-demo"},
+                        {"name", "mismatch"},
+                        {"autoStart", false},
+                        {"workerId", "worker-b"},
+                        {"streamId", "str_local_a"}})
+            .dump(),
+        token);
+    ASSERT_EQ(dep2.status, 409) << dep2.body;
+    EXPECT_EQ(nlohmann::json::parse(dep2.body).value("error", ""), "mixed_worker_inputs");
+
+    // Mixed local + framedag inputs on the same worker are accepted.
+    auto s3 = httpCall(
+        port, http::verb::post, "/v1/streams",
+        nlohmann::json({{"id", "str_fd_a"}, {"name", "fd-a"},
+                        {"protocol", "framedag"}, {"workerId", "worker-a"},
+                        {"source", {{"type", "framedag"},
+                                    {"sessionId", "sess_x"},
+                                    {"mediaStreamId", "sin_a"}}}})
+            .dump(),
+        token);
+    ASSERT_EQ(s3.status, 201) << s3.body;
+    auto depOk = httpCall(
+        port, http::verb::post, "/v1/deployments",
+        nlohmann::json({{"pipelineId", "python-sandbox-demo"},
+                        {"name", "mixed-ok"},
+                        {"autoStart", false},
+                        {"inputs", nlohmann::json::array({
+                                       {{"name", "local"}, {"streamId", "str_local_a"}},
+                                       {{"name", "fd"}, {"streamId", "str_fd_a"}},
+                                   })}})
+            .dump(),
+        token);
+    ASSERT_EQ(depOk.status, 201) << depOk.body;
+    EXPECT_EQ(nlohmann::json::parse(depOk.body)["inputs"].size(), 2u);
 }
