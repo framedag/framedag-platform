@@ -246,11 +246,10 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Media Library')}
         description={t('Recordings, playback, VOD assets and event-linked clips')}
-        icon={<Film />}
         actions={
           <>
             <Input

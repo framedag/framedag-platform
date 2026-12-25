@@ -679,7 +679,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
   const currentMeta = PROTOCOL_META[form.protocol] ?? PROTOCOL_META.rtsp_manual
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Header */}
       <PageHeader
         title={t('Device Management')}

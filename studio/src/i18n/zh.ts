@@ -1241,6 +1241,8 @@ export const zh: Record<string, string> = {
   "LibTorch": "LibTorch",
   "Other": "其他",
   "Media Library": "媒体库",
+  "Watch live overlay frames, activation policy state and per-node latency": "实时查看叠加帧、生效策略状态与逐节点延迟",
+  "Compose typed operator nodes and debug single frames": "编排类型化算子节点并调试单帧",
 }
 
 export default zh

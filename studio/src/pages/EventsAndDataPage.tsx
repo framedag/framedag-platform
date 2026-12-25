@@ -252,7 +252,7 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
   )
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Event Center & Hard-Example Loop')}
         description={t('Unified Event v1 search, analytics, WebSocket/Webhook notifications and YOLO / COCO hard-example export')}

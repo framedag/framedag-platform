@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Ban, Database, GraduationCap, Play, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Ban, Database, Play, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/EmptyState'
 import { PageHeader } from '@/components/PageHeader'
@@ -217,11 +217,10 @@ export function TrainingPage() {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Training Workflows')}
         description={t('Dataset → classification training → metrics/model registration → deploy inference workflow')}
-        icon={<GraduationCap />}
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>

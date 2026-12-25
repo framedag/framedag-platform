@@ -148,7 +148,7 @@ export function DashboardPage({ onOpenMonitor, onNavigate }: Props) {
   const onlineWorkers = workers.filter((w) => w.status === 'online').length
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Platform Overview')}
         description={t('C++20 engine nodes, live inference tasks and hard-example data loop status')}

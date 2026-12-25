@@ -202,11 +202,10 @@ export function ModelsPage() {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Model Library')}
         description={t('Upload models, tag runtime/device metadata and benchmark P50/P95/P99 through worker plugin backends')}
-        icon={<Box />}
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -342,7 +341,7 @@ export function ModelsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4">
+          <div className="space-y-6">
             <div className="space-y-1.5">
               <Label>{t('Model File')}</Label>
               <input

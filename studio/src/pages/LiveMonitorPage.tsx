@@ -23,6 +23,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -340,71 +341,69 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
         }))
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-ink">
-            {t('Live Monitor & Overlays')}
-          </h1>
-          <Select value={selectedId} onValueChange={setSelectedId}>
-            <SelectTrigger className="h-8 w-[min(300px,60vw)] text-xs">
-              <SelectValue placeholder={t('Select a deployment')} />
-            </SelectTrigger>
-            <SelectContent>
-              {deployments.map((d) => (
-                <SelectItem key={d.id} value={d.id}>
-                  {d.name} ({d.status === 'running' ? t('Running') : t('Stopped')})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Badge variant={connected ? 'success' : 'outline'}>
-            {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-            {connected ? t('WS Connected') : t('Disconnected')}
-          </Badge>
-          {selectedDep && (
-            <div className="flex items-center gap-1.5" title={activationReason || undefined}>
-              {activationBadgeEl}
+    <div className="space-y-6">
+      <PageHeader
+        title={t('Live Monitor & Overlays')}
+        description={t('Watch live overlay frames, activation policy state and per-node latency')}
+        actions={
+          <>
+            <Select value={selectedId} onValueChange={setSelectedId}>
+              <SelectTrigger className="h-8 w-[min(280px,60vw)] text-xs">
+                <SelectValue placeholder={t('Select a deployment')} />
+              </SelectTrigger>
+              <SelectContent>
+                {deployments.map((d) => (
+                  <SelectItem key={d.id} value={d.id}>
+                    {d.name} ({d.status === 'running' ? t('Running') : t('Stopped')})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Badge variant={connected ? 'success' : 'outline'}>
+              {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+              {connected ? t('WS Connected') : t('Disconnected')}
+            </Badge>
+            {selectedDep && (
+              <div className="flex items-center gap-1.5" title={activationReason || undefined}>
+                {activationBadgeEl}
+              </div>
+            )}
+            <div className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn">
+              <Switch id="roi-draw" checked={drawMode} onCheckedChange={setDrawMode} />
+              <Label htmlFor="roi-draw" className="text-xs cursor-pointer">
+                {t('Draw ROI Polygon')}
+              </Label>
             </div>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn">
-            <Switch id="roi-draw" checked={drawMode} onCheckedChange={setDrawMode} />
-            <Label htmlFor="roi-draw" className="text-xs cursor-pointer">
-              {t('Draw ROI Polygon')}
-            </Label>
-          </div>
-          {roiPoints.length > 0 && (
-            <>
-              <Button variant="outline" size="sm" onClick={() => setRoiPoints([])}>
-                <Eraser className="h-3.5 w-3.5" />
-                {t('Clear')} ({roiPoints.length})
+            {roiPoints.length > 0 && (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setRoiPoints([])}>
+                  <Eraser className="h-3.5 w-3.5" />
+                  {t('Clear')} ({roiPoints.length})
+                </Button>
+                <Button size="sm" onClick={() => void handleApplyRoi()}>
+                  <Save className="h-3.5 w-3.5" />
+                  {t('Hot Update ROI')}
+                </Button>
+              </>
+            )}
+            {selectedDep && (
+              <Button variant="outline" size="sm" onClick={() => void handleToggleRun()}>
+                {selectedDep.status === 'running' ? (
+                  <>
+                    <Square className="h-3.5 w-3.5" />
+                    {t('Stop')}
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" />
+                    {t('Start')}
+                  </>
+                )}
               </Button>
-              <Button size="sm" onClick={() => void handleApplyRoi()}>
-                <Save className="h-3.5 w-3.5" />
-                {t('Hot Update ROI')}
-              </Button>
-            </>
-          )}
-          {selectedDep && (
-            <Button variant="outline" size="sm" onClick={() => void handleToggleRun()}>
-              {selectedDep.status === 'running' ? (
-                <>
-                  <Square className="h-3.5 w-3.5" />
-                  {t('Stop')}
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5" />
-                  {t('Start')}
-                </>
-              )}
-            </Button>
-          )}
-        </div>
-      </div>
+            )}
+          </>
+        }
+      />
 
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-4">
         <Card className="overflow-hidden lg:col-span-3">
@@ -435,7 +434,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
           </CardContent>
         </Card>
 
-        <div className="space-y-4">
+        <div className="space-y-6">
           {selectedDep && (
             <Card>
               <CardHeader className="pb-2">

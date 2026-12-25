@@ -449,7 +449,7 @@ export function PoliciesPage() {
   )
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Activation Policies')}
         description={t('Configure 7×24 schedules, Webhook/PLC external events, motion pre-triggers, upstream cascading and Dry-Run simulation')}

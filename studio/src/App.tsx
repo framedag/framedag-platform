@@ -223,7 +223,7 @@ export function App() {
         </div>
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-auto">
+      <main className="app-main min-w-0 flex-1 overflow-auto">
         <div className="mx-auto w-full max-w-[1600px] p-5 sm:p-6 xl:p-7">
           {tab === 'overview' && (
             <DashboardPage onOpenMonitor={openMonitor} onNavigate={setTab} />

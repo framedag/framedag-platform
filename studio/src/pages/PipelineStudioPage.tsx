@@ -22,6 +22,7 @@ import {
 import '@xyflow/react/dist/style.css'
 import { Bug, Play, Plus, Save, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
+import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -1351,74 +1352,73 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   }, [activeDebugNode, activeDebugPort])
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-ink">
-            {t('DAG Pipeline Studio')}
-          </h1>
-          <Select
-            value={selectedPipeId}
-            onValueChange={(id) => {
-              setSelectedPipeId(id)
-              const p = pipelines.find((x) => x.id === id)
-              if (p) loadPipelineIntoCanvas(p, operators)
-            }}
-          >
-            <SelectTrigger className="h-8 w-[min(360px,60vw)] text-xs">
-              <SelectValue placeholder={t('Select a pipeline')} />
-            </SelectTrigger>
-            <SelectContent>
-              {pipelines.map((p) => (
-                <SelectItem key={p.id} value={p.id}>
-                  {p.name} (v{p.version})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <label className="cursor-pointer">
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => handleUploadImage(e.target.files?.[0] ?? null)}
-            />
-            <span className="inline-flex h-8 items-center gap-1.5 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs font-medium text-ink shadow-btn transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-hover active:scale-[0.98]">
-              <Upload className="h-3.5 w-3.5" />
-              {customImageB64 ? t('Test Image Selected') : t('Load Test Image')}
-            </span>
-          </label>
-          <Button variant="outline" size="sm" onClick={openCustomDialog} title={t('Manage custom Python operators')}>
-            {t('Custom Operators')}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={openGroupDialog}
-            disabled={selectedNodeIds.length === 0}
-            title={t('Wrap selected nodes into a reusable node group')}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {t('Create Node Group')}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => void handleDebugFrame()} disabled={busy}>
-            <Bug className="h-3.5 w-3.5" />
-            {t('Step Debug Single Frame')}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => void handleSave()} disabled={busy}>
-            <Save className="h-3.5 w-3.5" />
-            {t('Save')}
-          </Button>
-          <Button size="sm" onClick={openDeployDialog} disabled={busy}>
-            <Play className="h-3.5 w-3.5" />
-            {t('Deploy and Run')}
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        title={t('DAG Pipeline Studio')}
+        description={t('Compose typed operator nodes and debug single frames')}
+        actions={
+          <>
+            <Select
+              value={selectedPipeId}
+              onValueChange={(id) => {
+                setSelectedPipeId(id)
+                const p = pipelines.find((x) => x.id === id)
+                if (p) loadPipelineIntoCanvas(p, operators)
+              }}
+            >
+              <SelectTrigger className="h-8 w-[min(320px,60vw)] text-xs">
+                <SelectValue placeholder={t('Select a pipeline')} />
+              </SelectTrigger>
+              <SelectContent>
+                {pipelines.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name} (v{p.version})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <label className="cursor-pointer">
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => handleUploadImage(e.target.files?.[0] ?? null)}
+              />
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs font-medium text-ink shadow-btn transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-hover active:scale-[0.98]">
+                <Upload className="h-3.5 w-3.5" />
+                {customImageB64 ? t('Test Image Selected') : t('Load Test Image')}
+              </span>
+            </label>
+            <Button variant="outline" size="sm" onClick={openCustomDialog} title={t('Manage custom Python operators')}>
+              {t('Custom Operators')}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={openGroupDialog}
+              disabled={selectedNodeIds.length === 0}
+              title={t('Wrap selected nodes into a reusable node group')}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {t('Create Node Group')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void handleDebugFrame()} disabled={busy}>
+              <Bug className="h-3.5 w-3.5" />
+              {t('Step Debug Single Frame')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void handleSave()} disabled={busy}>
+              <Save className="h-3.5 w-3.5" />
+              {t('Save')}
+            </Button>
+            <Button size="sm" onClick={openDeployDialog} disabled={busy}>
+              <Play className="h-3.5 w-3.5" />
+              {t('Deploy and Run')}
+            </Button>
+          </>
+        }
+      />
 
-      <div className="grid h-[calc(100vh-148px)] min-h-[600px] max-h-[1180px] grid-cols-1 gap-4 lg:grid-cols-12">
+      <div className="grid h-[calc(100vh-137px)] min-h-[600px] max-h-[1180px] grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Operator Palette */}
         <Card className="min-h-0 lg:col-span-3">
           <CardHeader className="shrink-0 gap-0 px-4 pt-1 pb-0">
@@ -1516,7 +1516,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
               {!selectedNode ? (
                 <p className="py-6 text-xs text-ink-3">{t('Click an operator node on the canvas to edit parameters')}</p>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-6">
                   <div className="rounded-md bg-muted/60 p-2.5">
                     <div className="text-xs font-semibold">{t(selectedNode.data.label)}</div>
                     <div className="text-[11px] font-mono text-muted-foreground mt-0.5">

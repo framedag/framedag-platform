@@ -391,11 +391,10 @@ export function ReconstructionPage({ initialEventId }: Props) {
   const depthStats = rec.depth_stats ?? []
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('3D Reconstruction Viewer')}
         description={t('View PLY / GLB point clouds and meshes, camera poses and depth statistics in the browser; load reconstruction events or drag in local files')}
-        icon={<Box />}
         actions={
           <>
             <select
@@ -648,7 +647,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
           </div>
         </Card>
 
-        <div className="space-y-4">
+        <div className="space-y-6">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm flex items-center gap-1.5">

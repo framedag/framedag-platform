@@ -193,7 +193,7 @@ export function SettingsPage() {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Settings & Nodes')}
         description={t('Worker cluster status, prefixed API Keys (framedag_sk_...), audit logs and Prometheus metrics')}
@@ -537,7 +537,7 @@ export function SettingsPage() {
               </DialogFooter>
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className="space-y-6">
               <div className="space-y-1.5">
                 <Label>{t('Name')}</Label>
                 <Input

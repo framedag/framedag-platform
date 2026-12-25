@@ -698,7 +698,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
   const currentMeta = PROTOCOL_META[form.protocol] ?? PROTOCOL_META.rtsp
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title={t('Stream Management')}
         description={t('Unified multi-protocol ingest (RTSP / native C++20 WHEP / RTMP / HTTP-FLV / HLS / SRT / MJPEG) with 1-to-N zero-copy fan-out')}
@@ -1403,7 +1403,7 @@ export function StreamsPage({ initialDeviceId, onOpenMonitor }: Props) {
                 </div>
               </DialogHeader>
 
-              <div className="space-y-4">
+              <div className="space-y-6">
                 {/* Live Canvas Preview */}
                 <div className="overflow-hidden rounded-lg border bg-zinc-950 flex items-center justify-center min-h-[280px] relative">
                   {previewFrame?.previewJpegBase64 ? (
