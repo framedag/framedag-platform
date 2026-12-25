@@ -498,6 +498,37 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
     [discovered, selectedKeys],
   )
 
+  const allDiscoveredSelected =
+    discovered.length > 0 &&
+    discovered.every((item, idx) => selectedKeys[discoveredKey(item, idx)])
+
+  const handleSelectAllDiscovered = () => {
+    const next: Record<string, boolean> = {}
+    discovered.forEach((item, idx) => {
+      next[discoveredKey(item, idx)] = true
+    })
+    setSelectedKeys(next)
+  }
+
+  const handleDeselectAllDiscovered = () => {
+    const next: Record<string, boolean> = {}
+    discovered.forEach((item, idx) => {
+      next[discoveredKey(item, idx)] = false
+    })
+    setSelectedKeys(next)
+  }
+
+  const handleInvertDiscoveredSelection = () => {
+    setSelectedKeys((prev) => {
+      const next: Record<string, boolean> = {}
+      discovered.forEach((item, idx) => {
+        const key = discoveredKey(item, idx)
+        next[key] = !prev[key]
+      })
+      return next
+    })
+  }
+
   const handleBatchAdopt = async () => {
     if (selectedDiscovered.length === 0) {
       toast.error(t('Select devices to adopt first'))
@@ -981,9 +1012,48 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
               {/* Discovered Results */}
               <div className="min-w-0 overflow-hidden rounded-control bg-surface shadow-hairline">
-                <div className="flex items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-xs">
-                  <span className="font-medium">{t('Discovered ({count})', { count: discovered.length })}</span>
-                  <span className="text-muted-foreground">{t('{count} selected', { count: selectedDiscovered.length })}</span>
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-xs">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-medium">{t('Discovered ({count})', { count: discovered.length })}</span>
+                    <span className="text-muted-foreground">{t('{count} selected', { count: selectedDiscovered.length })}</span>
+                  </div>
+                  {discovered.length > 0 && (
+                    <div
+                      className="flex min-w-0 flex-wrap items-center gap-0.5"
+                      role="group"
+                      aria-label={t('Selection Actions')}
+                    >
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={allDiscoveredSelected}
+                        onClick={handleSelectAllDiscovered}
+                      >
+                        {t('Select All')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={selectedDiscovered.length === 0}
+                        onClick={handleDeselectAllDiscovered}
+                      >
+                        {t('Deselect All')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={handleInvertDiscoveredSelection}
+                      >
+                        {t('Invert Selection')}
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 <div className="max-h-60 divide-y divide-line overflow-y-auto">
                   {discovered.length === 0 ? (
