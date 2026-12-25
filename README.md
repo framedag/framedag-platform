@@ -175,8 +175,10 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 - **推理节点**：`torch.classifier` 由 `packs/libtorch-training` 构建的 native 插件提供，
   加载训练产出的原生 LibTorch/TorchScript 分类模型，输出分类 annotations 和统一事件；
   模型路径、标签、架构、输入尺寸、设备由控制面按照 pack manifest 的 `modelBinding` 自动注入。
-- **Studio「训练工作流」页面**：创建/浏览数据集、提交训练任务、实时查看进度和指标、取消任务，
+- **Studio「模型训练」页面**：创建/浏览数据集、提交训练任务、实时查看进度和指标、取消任务，
   训练完成后模型自动出现在模型库并可用于 `torch.classifier` 节点（需加载 libtorch-training pack 插件）。
+- Studio 算法开发信息架构与「模型训练 → 模型库 → 推理编排」核心研发闭环设计见
+  [`docs/ALGORITHM_DEV_LOOP.md`](./docs/ALGORITHM_DEV_LOOP.md)。
 - 详细设计与实现状态见 [`docs/TRAINING_WORKFLOWS.md`](docs/TRAINING_WORKFLOWS.md)。
 
 ## 多流与多输入编排

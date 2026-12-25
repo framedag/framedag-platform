@@ -136,7 +136,8 @@ queued → running → succeeded
 - 训练任务 API：创建、查询、日志、取消，控制面按单任务进程调度并在成功后自动注册模型；
 - `torch.classifier` 推理节点在 libtorch-training pack 中实现（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
 - 控制面按 pack manifest `modelBinding` 声明自动注入模型元数据（模型路径、架构、输入尺寸、标签、类别数、设备等），不再按 `torch.` 前缀写死；
-- Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务，支持训练设备 `auto/cuda/cpu` 选择；
+- Studio「模型训练」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务，支持训练设备 `auto/cuda/cpu` 选择；
+- 算法开发统一信息架构与核心研发闭环设计见 [`ALGORITHM_DEV_LOOP.md`](./ALGORITHM_DEV_LOOP.md)；
 - 端到端测试已移至 `framedag-example-packs` 的 `packs/libtorch-training`（`tests/test_libtorch_e2e.py` 等），在有 GPU 的环境下自动覆盖 CUDA 训练与 CUDA 推理路径；无 GPU 时自动回退 CPU。
 
 后续增量（规划中）：完整训练节点编辑模式、检测/分割训练、事件/难例自动构建数据集、
