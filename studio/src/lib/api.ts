@@ -22,6 +22,7 @@ import type {
   ModelBenchmark,
   ModelInfo,
   ModelLineageInfo,
+  EvaluationInfo,
   OperatorDescriptor,
   OverviewStats,
   PipelineInfo,
@@ -363,6 +364,37 @@ export async function fetchPipelineVersions(pipelineId: string): Promise<Pipelin
   return d.versions
 }
 
+export async function fetchEvaluations(): Promise<EvaluationInfo[]> {
+  const d = await requestJson<{ evaluations: EvaluationInfo[] }>('/v1/evaluations')
+  return d.evaluations
+}
+
+export async function fetchEvaluation(id: string): Promise<EvaluationInfo> {
+  return requestJson(`/v1/evaluations/${encodeURIComponent(id)}`)
+}
+
+export async function createEvaluation(payload: {
+  name?: string
+  targetType?: 'pipeline_version' | 'pipeline'
+  pipelineId: string
+  pipelineVersionId?: string
+  datasetId: string
+  datasetVersionId?: string
+  split?: string
+}): Promise<EvaluationInfo> {
+  return requestJson('/v1/evaluations', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function cancelEvaluation(id: string): Promise<EvaluationInfo> {
+  return requestJson(`/v1/evaluations/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+}
+
 export async function debugPipelineFrame(
   pipelineId: string,
   dag: DagSpec,
@@ -446,6 +478,7 @@ export function buildStreamPreviewWsUrl(streamId: string): string {
 
 export async function createDeployment(payload: {
   pipelineId: string
+  pipelineVersionId?: string
   name: string
   streamId?: string
   inputs?: { name: string; streamId: string }[]

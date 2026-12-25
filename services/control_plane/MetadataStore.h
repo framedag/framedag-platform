@@ -235,6 +235,9 @@ public:
     std::optional<nlohmann::json> findDatasetVersion(const std::string& id,
                                                      bool includeSamples = true);
     nlohmann::json listDatasetVersions(const std::string& datasetId);
+    bool upsertEvaluation(const nlohmann::json& e);
+    std::optional<nlohmann::json> findEvaluation(const std::string& id);
+    nlohmann::json listEvaluations();
     bool upsertTrainingJob(const nlohmann::json& j);
     std::optional<nlohmann::json> findTrainingJob(const std::string& id);
     nlohmann::json listTrainingJobs();

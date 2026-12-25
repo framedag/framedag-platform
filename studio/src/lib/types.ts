@@ -259,6 +259,30 @@ export interface ModelInfo {
   benchmarks: ModelBenchmark[]
 }
 
+export interface EvaluationInfo {
+  id: string
+  name: string
+  targetType: string
+  targetId: string
+  pipelineId: string
+  pipelineVersionId: string
+  datasetId: string
+  datasetVersionId: string
+  split: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string
+  progress?: { processed?: number; total?: number }
+  metrics?: Record<string, unknown>
+  perClass?: Record<string, Record<string, number>>
+  confusionMatrix?: { labels?: string[]; matrix?: number[][] }
+  samples?: Array<Record<string, unknown>>
+  sampleCount?: number
+  error?: string
+  createdAt: number
+  updatedAt: number
+  startedAt?: number
+  finishedAt?: number
+}
+
 export interface ModelLineageInfo {
   model: ModelInfo
   versions?: ModelInfo[]
@@ -271,6 +295,7 @@ export interface DeploymentInfo {
   id: string
   name: string
   pipelineId: string
+  pipelineVersionId?: string
   workerId: string
   status: 'running' | 'stopped' | 'error'
   dag: DagSpec

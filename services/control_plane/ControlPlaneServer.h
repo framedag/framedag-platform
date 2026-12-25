@@ -104,6 +104,8 @@ private:
     void acceptLoop(std::stop_token stopToken);
     void policyLoop(std::stop_token stopToken);
     void trainingMonitorLoop(std::stop_token stopToken);
+    void evaluationLoop(std::stop_token stopToken);
+    void runEvaluation(const std::string& evalId);
     std::string trainerBinaryPath(const std::string& requestedRuntime = {}) const;
     bool startTrainingProcess(const nlohmann::json& job, pid_t& pidOut, std::string& errorOut);
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
@@ -168,6 +170,7 @@ private:
     bool handleModelRoutes(RequestContext& rc);
     bool handlePipelineRoutes(RequestContext& rc);
     bool handleDatasetRoutes(RequestContext& rc);
+    bool handleEvaluationRoutes(RequestContext& rc);
     bool handleTrainingRoutes(RequestContext& rc);
     bool handleDeploymentRoutes(RequestContext& rc);
     bool handleEventRoutes(RequestContext& rc);
@@ -313,6 +316,12 @@ private:
     std::jthread m_trainThread;
     std::unordered_map<std::string, pid_t> m_trainPids;
     std::unordered_set<std::string> m_trainCancelRequested;
+
+    // Evaluation job manager (pipeline replay against dataset versions)
+    std::mutex m_evalMutex;
+    std::condition_variable m_evalCv;
+    std::jthread m_evalThread;
+    std::unordered_set<std::string> m_evalCancelRequested;
 
     // Loop stop notification (policy/notify/accept)
     std::mutex m_stopMutex;

@@ -969,6 +969,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     m_framedagReconcileThread =
         std::jthread([this](std::stop_token st) { framedagReconcileLoop(st); });
     m_trainThread = std::jthread([this](std::stop_token st) { trainingMonitorLoop(st); });
+    m_evalThread = std::jthread([this](std::stop_token st) { evaluationLoop(st); });
 
     spdlog::info("FrameDAGControlPlane HTTP/WS listening on http://{}:{}", m_cfg.httpHost,
                  m_boundHttpPort);
@@ -1010,6 +1011,8 @@ void ControlPlaneServer::stop() {
     if (m_mediaCleanupThread.joinable()) m_mediaCleanupThread.request_stop();
     if (m_trainThread.joinable()) m_trainThread.request_stop();
     m_trainCv.notify_all();
+    if (m_evalThread.joinable()) m_evalThread.request_stop();
+    m_evalCv.notify_all();
 
     // Unblock the synchronous accept() call by connecting to ourselves.
     if (m_acceptor && m_boundHttpPort > 0) {
@@ -1051,6 +1054,9 @@ void ControlPlaneServer::stop() {
     }
     if (m_trainThread.joinable()) {
         m_trainThread.join();
+    }
+    if (m_evalThread.joinable()) {
+        m_evalThread.join();
     }
 
     // Cancel any gRPC server-streaming calls held by WebSocket workers.
@@ -1642,6 +1648,259 @@ void ControlPlaneServer::reconcileDeployment(const nlohmann::json& dep, bool for
     req.set_motion_config_json(eval.motionConfig.dump());
     framedag::common::StatusReply rep;
     stub->SetDeploymentActivation(&ctx, req, &rep);
+}
+
+namespace {
+bool findLastClassification(const nlohmann::json& j, std::string& label, double& score) {
+    bool found = false;
+    if (j.is_object()) {
+        if (j.contains("class_id") && j.contains("label") && j["label"].is_string()) {
+            label = j["label"].get<std::string>();
+            score = j.value("score", j.value("confidence", 0.0));
+            found = true;
+        }
+        for (const auto& [_, v] : j.items()) {
+            if (findLastClassification(v, label, score)) found = true;
+        }
+    } else if (j.is_array()) {
+        for (const auto& v : j) {
+            if (findLastClassification(v, label, score)) found = true;
+        }
+    }
+    return found;
+}
+} // namespace
+
+void ControlPlaneServer::runEvaluation(const std::string& evalId) {
+    auto evOpt = m_store.findEvaluation(evalId);
+    if (!evOpt) return;
+    auto ev = *evOpt;
+    auto finishFail = [&](const std::string& error) {
+        ev["status"] = "failed";
+        ev["error"] = error;
+        ev["finishedAt"] = nowMs();
+        ev["updatedAt"] = ev["finishedAt"];
+        m_store.upsertEvaluation(ev);
+        std::lock_guard<std::mutex> lock(m_evalMutex);
+        m_evalCancelRequested.erase(evalId);
+        (void)m_store.appendAuditLog("system", "system", "evaluation.failed", evalId, "error",
+                                     error);
+    };
+    const int64_t startedAt = nowMs();
+    ev["status"] = "running";
+    ev["startedAt"] = startedAt;
+    ev["updatedAt"] = startedAt;
+    m_store.upsertEvaluation(ev);
+    auto cancelRequested = [&]() {
+        std::lock_guard<std::mutex> lock(m_evalMutex);
+        return m_evalCancelRequested.count(evalId) > 0;
+    };
+    try {
+        auto dsVersion = m_store.findDatasetVersion(ev.value("datasetVersionId", ""), true);
+        if (!dsVersion) return finishFail("dataset_version_not_found");
+        auto p = m_store.pickActiveWorker();
+        if (!p) return finishFail("no_worker_available");
+        const std::string pipelineId = ev.value("pipelineId", "");
+        const std::string versionId = ev.value("pipelineVersionId", "");
+        nlohmann::json dag;
+        if (!versionId.empty()) {
+            auto pv = m_store.findPipelineVersion(pipelineId, versionId);
+            if (!pv) return finishFail("pipeline_version_not_found");
+            dag = (*pv)["dag"];
+        } else {
+            auto pipe = m_store.findPipeline(pipelineId);
+            if (!pipe) return finishFail("pipeline_not_found");
+            dag = (*pipe)["dag"];
+        }
+        const std::string dagJson =
+            injectCustomOperators(applyModelMetadata(dag, m_store), m_store).dump();
+        const auto labelsJson = dsVersion->value("labels", nlohmann::json::array());
+        std::vector<std::string> labels;
+        for (const auto& l : labelsJson) {
+            if (l.is_string()) labels.push_back(l.get<std::string>());
+        }
+        const auto dsSamples = dsVersion->value("samples", nlohmann::json::array());
+        const size_t total = dsSamples.is_array() ? dsSamples.size() : 0;
+        auto stub = getWorkerStub(p->host + ":" + std::to_string(p->grpcPort));
+        std::unordered_map<std::string, std::string> modelPaths = collectModelPaths();
+        std::unordered_map<std::string, std::unordered_map<std::string, int>> confusion;
+        nlohmann::json sampleResults = nlohmann::json::array();
+        int correctCount = 0;
+        int errorCount = 0;
+        const int64_t loopStart = nowMs();
+        bool cancelled = false;
+        size_t processed = 0;
+        auto updateProgress = [&](size_t done) {
+            ev["progress"] = {{"processed", done}, {"total", total}};
+            ev["updatedAt"] = nowMs();
+            m_store.upsertEvaluation(ev);
+        };
+        for (const auto& sample : dsSamples) {
+            if (cancelRequested()) {
+                cancelled = true;
+                break;
+            }
+            const std::string sampleId = sample.value("id", "");
+            const std::string gt = sample.value("label", "");
+            const std::string imagePath = sample.value("imagePath", "");
+            const int64_t t0 = nowMs();
+            std::string prediction;
+            double confidence = 0.0;
+            std::string sampleErr;
+            const std::string bytes = readFileBytes(imagePath);
+            if (bytes.empty()) {
+                sampleErr = "image_not_found";
+            } else {
+                grpc::ClientContext ctx;
+                setRpcDeadline(ctx, std::chrono::seconds(30));
+                framedag::worker::DebugFrameRequest dreq;
+                dreq.set_pipeline_json(dagJson);
+                dreq.set_image_bytes(bytes.data(), bytes.size());
+                for (const auto& [mid, mp] : modelPaths) {
+                    (*dreq.mutable_model_paths())[mid] = mp;
+                }
+                framedag::worker::DebugFrameReply drep;
+                auto st = stub->DebugSingleFrame(&ctx, dreq, &drep);
+                if (!st.ok()) {
+                    sampleErr = "worker_rpc_failed: " + st.error_message();
+                } else if (!drep.ok()) {
+                    sampleErr = drep.error().empty() ? "debug_frame_failed" : drep.error();
+                } else {
+                    auto fin = parseJsonSafe(drep.final_annotations_json(),
+                                             nlohmann::json::object());
+                    findLastClassification(fin, prediction, confidence);
+                }
+            }
+            const bool correct = !sampleErr.empty() ? false : (!prediction.empty() && prediction == gt);
+            if (!sampleErr.empty()) ++errorCount;
+            if (correct) ++correctCount;
+            confusion[gt][prediction.empty() ? "__unknown__" : prediction]++;
+            sampleResults.push_back({
+                {"sampleId", sampleId},
+                {"label", gt},
+                {"prediction", prediction},
+                {"confidence", confidence},
+                {"correct", correct},
+                {"error", sampleErr},
+                {"durationMs", nowMs() - t0},
+                {"imagePath", imagePath},
+            });
+            processed++;
+            if (processed == total || processed % 1 == 0) updateProgress(processed);
+        }
+        if (cancelled) {
+            ev["status"] = "cancelled";
+            ev["error"] = "cancelled";
+            ev["samples"] = std::move(sampleResults);
+            ev["finishedAt"] = nowMs();
+            ev["updatedAt"] = ev["finishedAt"];
+            ev["metrics"] = {{"total", total}, {"processed", processed}, {"correct", correctCount},
+                             {"accuracy", processed > 0 ? static_cast<double>(correctCount) /
+                                                              static_cast<double>(processed)
+                                                        : 0.0},
+                             {"errors", errorCount}};
+            m_store.upsertEvaluation(ev);
+            {
+                std::lock_guard<std::mutex> lock(m_evalMutex);
+                m_evalCancelRequested.erase(evalId);
+            }
+            return;
+        }
+        nlohmann::json matrix = nlohmann::json::array();
+        nlohmann::json perClass = nlohmann::json::object();
+        for (const auto& gt : labels) {
+            nlohmann::json row = nlohmann::json::array();
+            for (const auto& pred : labels) {
+                int cnt = 0;
+                auto it = confusion.find(gt);
+                if (it != confusion.end()) {
+                    auto pit = it->second.find(pred);
+                    if (pit != it->second.end()) cnt = pit->second;
+                }
+                row.push_back(cnt);
+            }
+            int support = 0;
+            auto git = confusion.find(gt);
+            if (git != confusion.end()) {
+                for (const auto& [_, cnt] : git->second) {
+                    (void)_;
+                    support += cnt;
+                }
+            }
+            matrix.push_back(std::move(row));
+            int tp = 0;
+            auto it = confusion.find(gt);
+            if (it != confusion.end()) {
+                auto pit = it->second.find(gt);
+                if (pit != it->second.end()) tp = pit->second;
+            }
+            int predicted = 0;
+            for (const auto& other : labels) {
+                auto oit = confusion.find(other);
+                if (oit != confusion.end()) {
+                    auto pit = oit->second.find(gt);
+                    if (pit != oit->second.end()) predicted += pit->second;
+                }
+            }
+            const double precision = predicted > 0 ? static_cast<double>(tp) / predicted : 0.0;
+            const double recall = support > 0 ? static_cast<double>(tp) / support : 0.0;
+            const double f1 = (precision + recall) > 0.0
+                                  ? 2.0 * precision * recall / (precision + recall)
+                                  : 0.0;
+            perClass[gt] = {{"precision", precision},
+                            {"recall", recall},
+                            {"f1", f1},
+                            {"support", support},
+                            {"predicted", predicted}};
+        }
+        const int64_t durationMs = nowMs() - loopStart;
+        ev["status"] = "succeeded";
+        ev["error"] = "";
+        ev["samples"] = std::move(sampleResults);
+        ev["sampleCount"] = total;
+        ev["progress"] = {{"processed", processed}, {"total", total}};
+        ev["confusionMatrix"] = {{"labels", labels}, {"matrix", matrix}};
+        ev["perClass"] = perClass;
+        ev["metrics"] = {
+            {"accuracy", processed > 0 ? static_cast<double>(correctCount) / processed : 0.0},
+            {"total", total},
+            {"processed", processed},
+            {"correct", correctCount},
+            {"errors", errorCount},
+            {"durationMs", durationMs},
+            {"avgDurationMs", processed > 0 ? static_cast<double>(durationMs) / processed : 0.0},
+        };
+        ev["finishedAt"] = nowMs();
+        ev["updatedAt"] = ev["finishedAt"];
+        m_store.upsertEvaluation(ev);
+        std::lock_guard<std::mutex> lock(m_evalMutex);
+        m_evalCancelRequested.erase(evalId);
+        (void)m_store.appendAuditLog("system", "system", "evaluation.complete", evalId, "ok");
+    } catch (const std::exception& ex) {
+        finishFail(std::string("evaluation exception: ") + ex.what());
+    } catch (...) {
+        finishFail("evaluation exception");
+    }
+}
+
+void ControlPlaneServer::evaluationLoop(std::stop_token st) {
+    while (!st.stop_requested()) {
+        {
+            std::unique_lock<std::mutex> lock(m_evalMutex);
+            m_evalCv.wait_for(lock, std::chrono::milliseconds(150),
+                              [&] { return st.stop_requested(); });
+        }
+        if (st.stop_requested()) break;
+        std::string nextId;
+        auto evals = m_store.listEvaluations();
+        for (auto it = evals.rbegin(); it != evals.rend(); ++it) {
+            if ((*it).value("status", "") == "queued") {
+                nextId = (*it).value("id", "");
+                break;
+            }
+        }
+        if (!nextId.empty()) runEvaluation(nextId);
+    }
 }
 
 void ControlPlaneServer::policyLoop(std::stop_token stopToken) {
@@ -3331,6 +3590,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
         if (handleModelRoutes(ctx)) return;
         if (handlePipelineRoutes(ctx)) return;
         if (handleDatasetRoutes(ctx)) return;
+        if (handleEvaluationRoutes(ctx)) return;
         if (handleTrainingRoutes(ctx)) return;
         if (handleDeploymentRoutes(ctx)) return;
         if (handleEventRoutes(ctx)) return;
@@ -5234,6 +5494,179 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
     return false;
 }
 
+bool ControlPlaneServer::handleEvaluationRoutes(RequestContext& rc) {
+    static const std::regex evalRe("^/v1/evaluations(?:/([^/]+)(?:/(cancel))?)?$");
+    std::smatch m;
+    if (!std::regex_match(rc.path, m, evalRe)) return false;
+    const bool item = m[1].matched;
+    const std::string evalId = item ? m[1].str() : "";
+    const std::string action = m[2].matched ? m[2].str() : "";
+    if (rc.req.method() == http::verb::get && !item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"evaluations", m_store.listEvaluations()}}, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::get && item) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        auto ev = m_store.findEvaluation(evalId);
+        if (!ev) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+            return true;
+        }
+        rc.send(makeJsonResp(http::status::ok, *ev, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && !item) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        const std::string targetType = body.value("targetType", "pipeline_version");
+        if (targetType != "pipeline_version" && targetType != "pipeline") {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_target_type"},
+                                  {"detail", targetType}}, rc.cors));
+            return true;
+        }
+        const std::string pipelineId = body.value("pipelineId", "");
+        auto pipe = m_store.findPipeline(pipelineId);
+        if (!pipe) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "pipeline_not_found"}},
+                                 rc.cors));
+            return true;
+        }
+        std::string pipelineVersionId = body.value("pipelineVersionId", "");
+        nlohmann::json pipeVerDoc;
+        if (!pipelineVersionId.empty()) {
+            auto pv = m_store.findPipelineVersion(pipelineId, pipelineVersionId);
+            if (!pv) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "pipeline_version_not_found"}}, rc.cors));
+                return true;
+            }
+            pipeVerDoc = *pv;
+            pipelineVersionId = pipeVerDoc.value("id", "");
+        } else {
+            auto versions = m_store.listPipelineVersions(pipelineId);
+            if (versions.is_array() && !versions.empty()) {
+                pipeVerDoc = versions[0];
+                pipelineVersionId = pipeVerDoc.value("id", "");
+            }
+        }
+        const std::string datasetId = body.value("datasetId", "");
+        if (!m_store.findDataset(datasetId)) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "dataset_not_found"}},
+                                 rc.cors));
+            return true;
+        }
+        std::string datasetVersionId = body.value("datasetVersionId", "");
+        std::optional<nlohmann::json> dsVersion;
+        if (!datasetVersionId.empty()) {
+            dsVersion = m_store.findDatasetVersion(datasetVersionId, true);
+            if (!dsVersion) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_not_found"}}, rc.cors));
+                return true;
+            }
+            if (dsVersion->value("datasetId", "") != datasetId) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_mismatch"}}, rc.cors));
+                return true;
+            }
+            if (dsVersion->value("status", "") != "frozen") {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_not_frozen"}}, rc.cors));
+                return true;
+            }
+        } else {
+            dsVersion = latestFrozenDatasetVersion(m_store, datasetId);
+            if (!dsVersion) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "dataset_version_required"}}, rc.cors));
+                return true;
+            }
+            datasetVersionId = dsVersion->value("id", "");
+        }
+        if (dsVersion->value("task", "classification") != "classification") {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_evaluation_task"}}, rc.cors));
+            return true;
+        }
+        const auto labels = dsVersion->value("labels", nlohmann::json::array());
+        const auto samples = dsVersion->value("samples", nlohmann::json::array());
+        if (!samples.is_array() || samples.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "samples_required"}},
+                                 rc.cors));
+            return true;
+        }
+        const std::string id = "eval_" + framedag_auth::randomHex(6);
+        const int64_t ts = nowMs();
+        const int versionNo = pipeVerDoc.is_object()
+                                  ? pipeVerDoc.value("version", pipe->value("version", 1))
+                                  : pipe->value("version", 1);
+        nlohmann::json doc = {
+            {"id", id},
+            {"name", body.value("name", pipe->value("name", pipelineId) + " v" +
+                                              std::to_string(versionNo))},
+            {"targetType", targetType},
+            {"targetId", pipelineVersionId.empty() ? pipelineId : pipelineVersionId},
+            {"pipelineId", pipelineId},
+            {"pipelineVersionId", pipelineVersionId},
+            {"datasetId", datasetId},
+            {"datasetVersionId", datasetVersionId},
+            {"split", body.value("split", "all")},
+            {"status", "queued"},
+            {"progress", {{"processed", 0}, {"total", samples.size()}}},
+            {"metrics", nlohmann::json::object()},
+            {"perClass", nlohmann::json::object()},
+            {"confusionMatrix", nlohmann::json::object()},
+            {"samples", nlohmann::json::array()},
+            {"error", ""},
+            {"createdAt", ts},
+            {"updatedAt", ts},
+            {"startedAt", 0},
+            {"finishedAt", 0},
+        };
+        if (!m_store.upsertEvaluation(doc)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                     "evaluation.create", id, "ok");
+        m_evalCv.notify_all();
+        rc.send(makeJsonResp(http::status::created, doc, rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && item && action == "cancel") {
+        if (!rc.requireScope("pipelines:write")) return true;
+        auto ev = m_store.findEvaluation(evalId);
+        if (!ev) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "not_found"}}, rc.cors));
+            return true;
+        }
+        const std::string status = ev->value("status", "");
+        if (status == "queued") {
+            const int64_t ts = nowMs();
+            (*ev)["status"] = "cancelled";
+            (*ev)["error"] = "cancelled";
+            (*ev)["finishedAt"] = ts;
+            (*ev)["updatedAt"] = ts;
+            m_store.upsertEvaluation(*ev);
+        } else if (status == "running") {
+            {
+                std::lock_guard<std::mutex> lock(m_evalMutex);
+                m_evalCancelRequested.insert(evalId);
+            }
+            m_evalCv.notify_all();
+        }
+        auto latest = m_store.findEvaluation(evalId);
+        rc.send(makeJsonResp(http::status::ok, latest ? *latest : *ev, rc.cors));
+        return true;
+    }
+    return false;
+}
+
 bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
     static const std::regex jobRe("^/v1/training-jobs(?:/([^/]+)(?:/(cancel|logs))?)?$");
     std::smatch m;
@@ -5453,6 +5886,24 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
                               rc.cors));
             return true;
         }
+        std::string pipelineVersionId = body.value("pipelineVersionId", "");
+        nlohmann::json pipelineVersionDoc;
+        if (!pipelineVersionId.empty()) {
+            auto pv = m_store.findPipelineVersion(pipeId, pipelineVersionId);
+            if (!pv) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "pipeline_version_not_found"}}, rc.cors));
+                return true;
+            }
+            pipelineVersionDoc = *pv;
+            pipelineVersionId = pipelineVersionDoc.value("id", "");
+        } else {
+            auto versions = m_store.listPipelineVersions(pipeId);
+            if (versions.is_array() && !versions.empty()) {
+                pipelineVersionDoc = versions[0];
+                pipelineVersionId = pipelineVersionDoc.value("id", "");
+            }
+        }
         const std::string depId = body.value("id", "dep_" + framedag_auth::randomHex(6));
         const auto inputDefs = extractDeploymentInputs(body);
         std::string targetWorkerId;
@@ -5481,7 +5932,10 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             sourceInputsJson.push_back({{"name", name}, {"stream_id", sid}});
         }
         const std::string policyId = body.value("policyId", "");
-        auto dag = body.contains("dag") ? body["dag"] : (*pipe)["dag"];
+        auto dag = body.contains("dag")
+                       ? body["dag"]
+                       : (pipelineVersionDoc.is_object() ? pipelineVersionDoc["dag"]
+                                                         : (*pipe)["dag"]);
         if (!inputDefs.empty() && dag.contains("nodes") && dag["nodes"].is_array()) {
             for (auto& n : dag["nodes"]) {
                 if (n.value("type", "").rfind("source.", 0) == 0) {
@@ -5505,6 +5959,7 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             {"id", depId},
             {"name", body.value("name", pipe->value("name", depId))},
             {"pipelineId", pipeId},
+            {"pipelineVersionId", pipelineVersionId},
             {"workerId", w->id},
             {"status", "stopped"},
             {"dag", dag},

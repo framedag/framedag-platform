@@ -609,6 +609,30 @@ CREATE TABLE IF NOT EXISTS dataset_versions (
 CREATE INDEX IF NOT EXISTS idx_dataset_versions_dataset
   ON dataset_versions(dataset_id, version DESC);
 
+CREATE TABLE IF NOT EXISTS evaluations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  target_type TEXT NOT NULL DEFAULT 'pipeline_version',
+  target_id TEXT NOT NULL DEFAULT '',
+  pipeline_id TEXT NOT NULL DEFAULT '',
+  pipeline_version_id TEXT NOT NULL DEFAULT '',
+  dataset_id TEXT NOT NULL DEFAULT '',
+  dataset_version_id TEXT NOT NULL DEFAULT '',
+  split TEXT NOT NULL DEFAULT 'all',
+  status TEXT NOT NULL DEFAULT 'queued',
+  progress_json TEXT NOT NULL DEFAULT '{}',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  per_class_json TEXT NOT NULL DEFAULT '{}',
+  confusion_matrix_json TEXT NOT NULL DEFAULT '{}',
+  samples_json TEXT NOT NULL DEFAULT '[]',
+  error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  started_at INTEGER NOT NULL DEFAULT 0,
+  finished_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_evaluations_created ON evaluations(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS pipelines (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -952,6 +976,7 @@ CREATE INDEX IF NOT EXISTS idx_media_clip_jobs_status ON media_clip_jobs(status)
         "ALTER TABLE training_jobs ADD COLUMN dataset_version_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE training_jobs ADD COLUMN experiment_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE training_jobs ADD COLUMN trainer_runtime TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE deployments ADD COLUMN pipeline_version_id TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE events ADD COLUMN schema_version TEXT NOT NULL DEFAULT '1.0';",
         "ALTER TABLE events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'custom';",
         "ALTER TABLE events ADD COLUMN category TEXT NOT NULL DEFAULT 'custom';",
@@ -2028,6 +2053,104 @@ nlohmann::json MetadataStore::listDatasetVersions(const std::string& datasetId) 
     return arr;
 }
 
+bool MetadataStore::upsertEvaluation(const nlohmann::json& e) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string id = e.value("id", "");
+    if (id.empty()) return false;
+    const int64_t now = nowMs();
+    auto stmt = prepareSql(
+        "INSERT INTO evaluations (id, name, target_type, target_id, pipeline_id, "
+        "pipeline_version_id, dataset_id, dataset_version_id, split, status, progress_json, "
+        "metrics_json, per_class_json, confusion_matrix_json, samples_json, error, created_at, "
+        "updated_at, started_at, finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, target_type=excluded.target_type, "
+        "target_id=excluded.target_id, pipeline_id=excluded.pipeline_id, "
+        "pipeline_version_id=excluded.pipeline_version_id, dataset_id=excluded.dataset_id, "
+        "dataset_version_id=excluded.dataset_version_id, split=excluded.split, "
+        "status=excluded.status, progress_json=excluded.progress_json, "
+        "metrics_json=excluded.metrics_json, per_class_json=excluded.per_class_json, "
+        "confusion_matrix_json=excluded.confusion_matrix_json, samples_json=excluded.samples_json, "
+        "error=excluded.error, updated_at=excluded.updated_at, started_at=excluded.started_at, "
+        "finished_at=excluded.finished_at;");
+    if (!stmt ||
+        !bindParams(stmt, "upsertEvaluation", id, e.value("name", ""),
+                    e.value("targetType", "pipeline_version"), e.value("targetId", ""),
+                    e.value("pipelineId", ""), e.value("pipelineVersionId", ""),
+                    e.value("datasetId", ""), e.value("datasetVersionId", ""),
+                    e.value("split", "all"), e.value("status", "queued"),
+                    e.value("progress", nlohmann::json::object()).dump(),
+                    e.value("metrics", nlohmann::json::object()).dump(),
+                    e.value("perClass", nlohmann::json::object()).dump(),
+                    e.value("confusionMatrix", nlohmann::json::object()).dump(),
+                    e.value("samples", nlohmann::json::array()).dump(),
+                    e.value("error", ""), e.value<int64_t>("createdAt", now), now,
+                    e.value<int64_t>("startedAt", 0), e.value<int64_t>("finishedAt", 0)) ||
+        !stepDone(stmt, "upsertEvaluation")) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+nlohmann::json evaluationFromRow(SqliteStmt& stmt, bool includeSamples) {
+    nlohmann::json out = {
+        {"id", colText(stmt, 0)},
+        {"name", colText(stmt, 1)},
+        {"targetType", colText(stmt, 2)},
+        {"targetId", colText(stmt, 3)},
+        {"pipelineId", colText(stmt, 4)},
+        {"pipelineVersionId", colText(stmt, 5)},
+        {"datasetId", colText(stmt, 6)},
+        {"datasetVersionId", colText(stmt, 7)},
+        {"split", colText(stmt, 8)},
+        {"status", colText(stmt, 9)},
+        {"progress", parseJsonOr(colText(stmt, 10), nlohmann::json::object())},
+        {"metrics", parseJsonOr(colText(stmt, 11), nlohmann::json::object())},
+        {"perClass", parseJsonOr(colText(stmt, 12), nlohmann::json::object())},
+        {"confusionMatrix", parseJsonOr(colText(stmt, 13), nlohmann::json::object())},
+        {"error", colText(stmt, 15)},
+        {"createdAt", sqlite3_column_int64(stmt, 16)},
+        {"updatedAt", sqlite3_column_int64(stmt, 17)},
+        {"startedAt", sqlite3_column_int64(stmt, 18)},
+        {"finishedAt", sqlite3_column_int64(stmt, 19)},
+    };
+    auto samples = parseJsonOr(colText(stmt, 14), nlohmann::json::array());
+    out["sampleCount"] = samples.is_array() ? samples.size() : 0;
+    if (includeSamples) out["samples"] = std::move(samples);
+    return out;
+}
+} // namespace
+
+std::optional<nlohmann::json> MetadataStore::findEvaluation(const std::string& id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto stmt = prepareSql(
+        "SELECT id, name, target_type, target_id, pipeline_id, pipeline_version_id, dataset_id, "
+        "dataset_version_id, split, status, progress_json, metrics_json, per_class_json, "
+        "confusion_matrix_json, samples_json, error, created_at, updated_at, started_at, "
+        "finished_at FROM evaluations WHERE id=?;");
+    if (!stmt || !bindParams(stmt, "findEvaluation", id) ||
+        !stepRow(stmt, "findEvaluation")) {
+        return std::nullopt;
+    }
+    return evaluationFromRow(stmt, true);
+}
+
+nlohmann::json MetadataStore::listEvaluations() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    nlohmann::json arr = nlohmann::json::array();
+    auto stmt = prepareSql(
+        "SELECT id, name, target_type, target_id, pipeline_id, pipeline_version_id, dataset_id, "
+        "dataset_version_id, split, status, progress_json, metrics_json, per_class_json, "
+        "confusion_matrix_json, samples_json, error, created_at, updated_at, started_at, "
+        "finished_at FROM evaluations ORDER BY created_at DESC;");
+    if (!stmt) return arr;
+    int rc = SQLITE_OK;
+    while ((rc = stmt.step()) == SQLITE_ROW) arr.push_back(evaluationFromRow(stmt, false));
+    rowsFinished(rc, stmt, "listEvaluations");
+    return arr;
+}
+
 bool MetadataStore::upsertTrainingJob(const nlohmann::json& j) {
     std::lock_guard<std::mutex> lock(m_mutex);
     const std::string id = j.value("id", "");
@@ -2373,7 +2496,8 @@ bool MetadataStore::insertDeployment(const nlohmann::json& d) {
     auto stmt = prepareSql(
         "INSERT INTO deployments (id, name, pipeline_id, worker_id, status, dag_json, "
         "stream_id, policy_id, activation_state, activation_reason, manual_override_json, "
-        "created_at, updated_at, inputs_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
+        "created_at, updated_at, inputs_json, pipeline_version_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
     if (!stmt) return false;
     const std::string inputsJson =
         d.contains("inputs") && d["inputs"].is_array() ? d["inputs"].dump() : "[]";
@@ -2383,7 +2507,7 @@ bool MetadataStore::insertDeployment(const nlohmann::json& d) {
                     d.value("policyId", ""), d.value("activationState", "ACTIVE"),
                     d.value("activationReason", "always_active"),
                     d.value("manualOverride", nlohmann::json::object()).dump(), ts, ts,
-                    inputsJson)) {
+                    inputsJson, d.value("pipelineVersionId", ""))) {
         return false;
     }
     return stepDone(stmt, "insertDeployment");
@@ -2453,7 +2577,7 @@ std::optional<nlohmann::json> MetadataStore::findDeployment(const std::string& i
     auto stmt = prepareSql(
         "SELECT id, name, pipeline_id, worker_id, status, dag_json, stream_id, "
         "policy_id, activation_state, activation_reason, manual_override_json, "
-        "created_at, updated_at, inputs_json FROM deployments WHERE id=?;");
+        "created_at, updated_at, inputs_json, pipeline_version_id FROM deployments WHERE id=?;");
     if (!stmt) return std::nullopt;
     if (!bindParams(stmt, "findDeployment", id)) return std::nullopt;
     if (!stepRow(stmt, "findDeployment")) return std::nullopt;
@@ -2477,6 +2601,7 @@ std::optional<nlohmann::json> MetadataStore::findDeployment(const std::string& i
         {"manualOverride", parseJsonOr(colText(stmt, 10), nlohmann::json::object())},
         {"createdAt", sqlite3_column_int64(stmt, 11)},
         {"updatedAt", sqlite3_column_int64(stmt, 12)},
+        {"pipelineVersionId", colText(stmt, 14)},
     };
 }
 
@@ -2486,7 +2611,7 @@ nlohmann::json MetadataStore::listDeployments() {
     auto stmt = prepareSql(
         "SELECT id, name, pipeline_id, worker_id, status, dag_json, stream_id, policy_id, "
         "activation_state, activation_reason, manual_override_json, created_at, updated_at, "
-        "inputs_json FROM deployments ORDER BY updated_at DESC;");
+        "inputs_json, pipeline_version_id FROM deployments ORDER BY updated_at DESC;");
     if (!stmt) return arr;
     int rc = SQLITE_OK;
     while ((rc = stmt.step()) == SQLITE_ROW) {
@@ -2510,6 +2635,7 @@ nlohmann::json MetadataStore::listDeployments() {
             {"manualOverride", parseJsonOr(colText(stmt, 10), nlohmann::json::object())},
             {"createdAt", sqlite3_column_int64(stmt, 11)},
             {"updatedAt", sqlite3_column_int64(stmt, 12)},
+            {"pipelineVersionId", colText(stmt, 14)},
         });
     }
     rowsFinished(rc, stmt, "listDeployments");

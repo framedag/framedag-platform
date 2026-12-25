@@ -24,7 +24,7 @@ import {
   type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { ArrowRight, Bug, Play, Plus, Save, Trash2, Upload, X } from 'lucide-react'
+import { ArrowRight, Bug, Gauge, History, Play, Plus, Save, Trash2, Upload, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
@@ -51,10 +51,15 @@ import {
 } from '@/components/ui/dialog'
 import {
   createDeployment,
+  createEvaluation,
   debugPipelineFrame,
   deleteCustomOperator,
   fetchCustomOperators,
+  fetchDatasetVersions,
+  fetchDatasets,
+  fetchEvaluation,
   fetchOperators,
+  fetchPipelineVersions,
   fetchPipelines,
   fetchPolicies,
   fetchStreams,
@@ -68,7 +73,10 @@ import type {
   DagEdgeSpec,
   DagNodeSpec,
   DagSpec,
+  DatasetInfo,
+  DatasetVersionInfo,
   DebugFrameResponse,
+  EvaluationInfo,
   GroupInputSpec,
   GroupOutputSpec,
   NodeDebugOutput,
@@ -78,6 +86,7 @@ import type {
   PipelineInfo,
   StreamInfo,
 } from '@/lib/types'
+import type { PipelineVersionInfo } from '@/lib/api'
 
 type PortDirection = 'input' | 'output'
 
@@ -657,6 +666,22 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const [deployName, setDeployName] = useState('')
   const [deployStreamId, setDeployStreamId] = useState('__builtin__')
   const [deployPolicyId, setDeployPolicyId] = useState('__none__')
+
+  // Version history state
+  const [versionsOpen, setVersionsOpen] = useState(false)
+  const [versions, setVersions] = useState<PipelineVersionInfo[]>([])
+  const [versionsBusy, setVersionsBusy] = useState(false)
+  const [versionNote, setVersionNote] = useState('')
+
+  // Evaluation state
+  const [evalOpen, setEvalOpen] = useState(false)
+  const [evalDatasets, setEvalDatasets] = useState<DatasetInfo[]>([])
+  const [evalDatasetId, setEvalDatasetId] = useState('')
+  const [evalVersions, setEvalVersions] = useState<DatasetVersionInfo[]>([])
+  const [evalVersionId, setEvalVersionId] = useState('')
+  const [evalBusy, setEvalBusy] = useState(false)
+  const [evalResult, setEvalResult] = useState<EvaluationInfo | null>(null)
+  const [evalHistory, setEvalHistory] = useState<EvaluationInfo[]>([])
 
   const groupOperators = useMemo(
     () => Object.entries(groups).map(([key, def]) => groupToDescriptor(key, def)),
@@ -1403,7 +1428,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     toast.success(t('Inserted custom node {id}', { id }))
   }
 
-  const handleSave = async () => {
+  const handleSave = async (note = 'Saved from Studio') => {
     if (!currentPipe) return
     setBusy(true)
     try {
@@ -1411,13 +1436,98 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         name: currentPipe.name,
         description: currentPipe.description,
         dag: buildDag(),
+        note,
       })
       setPipelines((ps) => ps.map((p) => (p.id === updated.id ? updated : p)))
       toast.success(t('Saved v{version}', { version: updated.version }))
+      if (versionsOpen) {
+        setVersions(await fetchPipelineVersions(updated.id))
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('Save failed'))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const openVersionsDialog = async () => {
+    if (!currentPipe) return
+    setVersionsOpen(true)
+    setVersionsBusy(true)
+    setVersionNote('')
+    try {
+      setVersions(await fetchPipelineVersions(currentPipe.id))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to load pipeline versions'))
+    } finally {
+      setVersionsBusy(false)
+    }
+  }
+
+  const handleRestoreVersion = (ver: PipelineVersionInfo) => {
+    if (!currentPipe) return
+    loadPipelineIntoCanvas(
+      { ...currentPipe, version: ver.version, dag: ver.dag },
+      operators,
+    )
+    setVersionsOpen(false)
+    toast.success(t('Loaded version v{version}; save to publish a new version', { version: ver.version }))
+  }
+
+  const openEvalDialog = async () => {
+    if (!currentPipe) return
+    setEvalOpen(true)
+    setEvalResult(null)
+    setEvalHistory([])
+    try {
+      const ds = await fetchDatasets()
+      setEvalDatasets(ds)
+      const first = ds[0]
+      setEvalDatasetId(first?.id ?? '')
+      if (first) {
+        const vs = await fetchDatasetVersions(first.id)
+        setEvalVersions(vs)
+        const frozen = vs.filter((v) => v.status === 'frozen')
+        setEvalVersionId(frozen[0]?.id ?? '')
+      } else {
+        setEvalVersions([])
+        setEvalVersionId('')
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to load datasets'))
+    }
+  }
+
+  const handleRunEvaluation = async () => {
+    if (!currentPipe || !evalDatasetId || !evalVersionId) {
+      toast.error(t('Select a dataset version first'))
+      return
+    }
+    setEvalBusy(true)
+    setEvalResult(null)
+    setEvalHistory([])
+    try {
+      let ev = await createEvaluation({
+        pipelineId: currentPipe.id,
+        datasetId: evalDatasetId,
+        datasetVersionId: evalVersionId,
+      })
+      setEvalResult(ev)
+      const deadline = Date.now() + 120000
+      while (ev.status === 'queued' || ev.status === 'running') {
+        if (Date.now() > deadline) throw new Error(t('Evaluation timed out'))
+        await new Promise((resolve) => setTimeout(resolve, 800))
+        ev = await fetchEvaluation(ev.id)
+        setEvalResult(ev)
+      }
+      setEvalHistory((prev) => [ev, ...prev].slice(0, 5))
+      if (ev.status === 'succeeded') toast.success(t('Evaluation completed'))
+      else if (ev.status === 'cancelled') toast.message(t('Evaluation cancelled'))
+      else toast.error(ev.error || t('Evaluation failed'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Evaluation failed'))
+    } finally {
+      setEvalBusy(false)
     }
   }
 
@@ -1577,6 +1687,14 @@ export function PipelineStudioPage({ onDeployed }: Props) {
             >
               <Plus className="h-3.5 w-3.5" />
               {t('Create Node Group')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void openVersionsDialog()} title={t('Pipeline version history')}>
+              <History className="h-3.5 w-3.5" />
+              {t('Versions')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void openEvalDialog()} title={t('Replay evaluation on a dataset version')}>
+              <Gauge className="h-3.5 w-3.5" />
+              {t('Dataset Evaluation')}
             </Button>
             <Button variant="outline" size="sm" onClick={() => void handleDebugFrame()} disabled={busy}>
               <Bug className="h-3.5 w-3.5" />
@@ -1914,6 +2032,250 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           )}
         </Card>
       )}
+
+      {/* Pipeline Version History Dialog */}
+      <Dialog open={versionsOpen} onOpenChange={setVersionsOpen}>
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t('Pipeline Version History')} · {currentPipe?.name}</DialogTitle>
+            <DialogDescription>
+              {t('Each saved pipeline is an immutable version. Deployments pin a saved version; restoring loads it into the canvas and requires saving a new version.')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="min-w-[200px] flex-1 space-y-1.5">
+              <Label className="text-xs">{t('Version Note')}</Label>
+              <Input
+                value={versionNote}
+                onChange={(e) => setVersionNote(e.target.value)}
+                placeholder={t('e.g. adjust threshold and model binding')}
+                className="h-8 text-xs"
+              />
+            </div>
+            <Button size="sm" disabled={busy} onClick={() => void handleSave(versionNote.trim() || undefined)}>
+              <Save className="size-3.5" /> {t('Save New Version')}
+            </Button>
+          </div>
+          <div className="space-y-2">
+            {versionsBusy ? (
+              <div className="py-6 text-center text-xs text-muted-foreground">{t('Loading...')}</div>
+            ) : (
+              versions.map((ver) => (
+                <div
+                  key={ver.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-inset px-3 py-2.5 shadow-hairline"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <Badge variant="outline" className="font-mono">v{ver.version}</Badge>
+                      <span className="truncate font-medium">{ver.note || t('No note')}</span>
+                    </div>
+                    <div className="mt-0.5 font-mono text-[10px] text-ink-3">
+                      {ver.id} · {new Date(ver.createdAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-[11px]"
+                    onClick={() => handleRestoreVersion(ver)}
+                  >
+                    {t('Load into Canvas')}
+                  </Button>
+                </div>
+              ))
+            )}
+            {!versionsBusy && versions.length === 0 && (
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                {t('No saved versions yet')}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dataset Replay Evaluation Dialog */}
+      <Dialog open={evalOpen} onOpenChange={setEvalOpen}>
+        <DialogContent className="max-w-3xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t('Dataset Replay Evaluation')} · {currentPipe?.name}</DialogTitle>
+            <DialogDescription>
+              {t('Replay the latest saved pipeline version on a frozen dataset version and compare predictions with ground-truth labels. Save the pipeline before evaluating.')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Dataset')}</Label>
+              <select
+                className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                value={evalDatasetId}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setEvalDatasetId(next)
+                  void fetchDatasetVersions(next).then((vs) => {
+                    setEvalVersions(vs)
+                    const frozen = vs.filter((v) => v.status === 'frozen')
+                    setEvalVersionId(frozen[0]?.id ?? '')
+                  }).catch(() => {
+                    setEvalVersions([])
+                    setEvalVersionId('')
+                  })
+                }}
+              >
+                <option value="">{t('Select a dataset...')}</option>
+                {evalDatasets.map((ds) => (
+                  <option key={ds.id} value={ds.id}>{ds.name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Dataset Version')}</Label>
+              <select
+                className="h-8 w-full rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+                value={evalVersionId}
+                onChange={(e) => setEvalVersionId(e.target.value)}
+              >
+                <option value="">{t('Select a frozen version...')}</option>
+                {evalVersions
+                  .filter((v) => v.status === 'frozen')
+                  .map((v) => (
+                    <option key={v.id} value={v.id}>
+                      v{v.version} · {v.sampleCount} {t('samples')}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10.5px] text-muted-foreground">
+              {t('Requires an online Worker with the pipeline plugins loaded.')}
+            </span>
+            <Button
+              size="sm"
+              disabled={evalBusy || !evalDatasetId || !evalVersionId}
+              onClick={() => void handleRunEvaluation()}
+            >
+              <Gauge className="size-3.5" />
+              {evalBusy ? t('Evaluating...') : t('Run Evaluation')}
+            </Button>
+          </div>
+          {evalResult && (
+            <div className="space-y-3 rounded-control bg-inset p-3 shadow-hairline">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge
+                    variant={
+                      evalResult.status === 'succeeded'
+                        ? 'success'
+                        : evalResult.status === 'failed'
+                          ? 'destructive'
+                          : 'secondary'
+                    }
+                  >
+                    {t(evalResult.status)}
+                  </Badge>
+                  <span className="font-mono text-[10px] text-ink-3">{evalResult.id}</span>
+                </div>
+                <span className="text-[10.5px] text-muted-foreground">
+                  {evalResult.progress
+                    ? `${evalResult.progress.processed ?? 0}/${evalResult.progress.total ?? 0}`
+                    : ''}
+                </span>
+              </div>
+              {evalResult.error && (
+                <p className="text-xs text-destructive">{evalResult.error}</p>
+              )}
+              {evalResult.status === 'succeeded' && (
+                <>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="rounded-control bg-surface px-3 py-2 shadow-hairline">
+                      <div className="text-[10px] text-ink-3">{t('Accuracy')}</div>
+                      <div className="text-base font-semibold tabular-nums">
+                        {(Number(evalResult.metrics?.accuracy ?? 0) * 100).toFixed(1)}%
+                      </div>
+                    </div>
+                    <div className="rounded-control bg-surface px-3 py-2 shadow-hairline">
+                      <div className="text-[10px] text-ink-3">{t('Correct / Total')}</div>
+                      <div className="text-base font-semibold tabular-nums">
+                        {String(evalResult.metrics?.correct ?? 0)} / {String(evalResult.metrics?.processed ?? evalResult.metrics?.total ?? 0)}
+                      </div>
+                    </div>
+                    <div className="rounded-control bg-surface px-3 py-2 shadow-hairline">
+                      <div className="text-[10px] text-ink-3">{t('Errors')}</div>
+                      <div className="text-base font-semibold tabular-nums">
+                        {String(evalResult.metrics?.errors ?? 0)}
+                      </div>
+                    </div>
+                    <div className="rounded-control bg-surface px-3 py-2 shadow-hairline">
+                      <div className="text-[10px] text-ink-3">{t('Avg Latency')}</div>
+                      <div className="text-base font-semibold tabular-nums">
+                        {Number(evalResult.metrics?.avgDurationMs ?? 0).toFixed(1)} ms
+                      </div>
+                    </div>
+                  </div>
+                  {evalResult.perClass && Object.keys(evalResult.perClass).length > 0 && (
+                    <div className="overflow-x-auto rounded-control bg-surface shadow-hairline">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="border-b border-line text-left text-[10px] text-ink-3">
+                            <th className="px-2 py-1.5">{t('Label')}</th>
+                            <th className="px-2 py-1.5">Precision</th>
+                            <th className="px-2 py-1.5">Recall</th>
+                            <th className="px-2 py-1.5">F1</th>
+                            <th className="px-2 py-1.5">Support</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.entries(evalResult.perClass).map(([label, m]) => (
+                            <tr key={label} className="border-b border-line/60 last:border-0">
+                              <td className="px-2 py-1.5 font-mono">{label}</td>
+                              <td className="px-2 py-1.5 tabular-nums">{((m.precision ?? 0) * 100).toFixed(1)}%</td>
+                              <td className="px-2 py-1.5 tabular-nums">{((m.recall ?? 0) * 100).toFixed(1)}%</td>
+                              <td className="px-2 py-1.5 tabular-nums">{((m.f1 ?? 0) * 100).toFixed(1)}%</td>
+                              <td className="px-2 py-1.5 tabular-nums">{m.support ?? 0}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {evalResult.samples && evalResult.samples.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                        {t('Failed Samples')} (
+                        {evalResult.samples.filter((s) => !s.correct).length})
+                      </div>
+                      <div className="max-h-48 space-y-1 overflow-y-auto">
+                        {evalResult.samples
+                          .filter((s) => !s.correct)
+                          .slice(0, 50)
+                          .map((s, idx) => (
+                            <div
+                              key={`${String(s.sampleId ?? idx)}-${idx}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-surface px-2.5 py-1.5 text-[11px] shadow-hairline"
+                            >
+                              <span className="font-mono text-ink-3">{String(s.sampleId ?? '')}</span>
+                              <span>
+                                {t('Ground Truth')}: <b>{String(s.label ?? '')}</b> · {t('Prediction')}:{' '}
+                                <b>{String(s.prediction ?? '—')}</b>
+                                {s.error ? ` · ${String(s.error)}` : ''}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                  {evalHistory.length > 0 && (
+                    <p className="text-[10px] text-muted-foreground">
+                      {t('Evaluation history')}: {evalHistory.map((h) => `${h.id} (${t(h.status)})`).join(' · ')}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Custom Python Operator Dialog */}
       <Dialog open={customOpen} onOpenChange={setCustomOpen}>

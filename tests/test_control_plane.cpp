@@ -2690,6 +2690,39 @@ TEST(ControlPlaneIntegrationTest, AlgorithmDevelopmentVersionsAndModelLifecycle)
     auto pvDetail = getJson("/v1/pipelines/pipe_versions_test/versions/" + pvId);
     ASSERT_EQ(pvDetail.status, 200) << pvDetail.body;
     EXPECT_EQ(nlohmann::json::parse(pvDetail.body).value("version", 0), 2);
+
+    // Evaluation API validation and no-worker failure path.
+    auto badEval = postJson("/v1/evaluations",
+                            {{"pipelineId", "pipe_versions_test"},
+                             {"pipelineVersionId", "pv_missing"},
+                             {"datasetId", "ds_algo_test"}});
+    ASSERT_EQ(badEval.status, 400) << badEval.body;
+    EXPECT_EQ(nlohmann::json::parse(badEval.body).value("error", ""),
+              "pipeline_version_not_found");
+
+    auto evalRes = postJson("/v1/evaluations",
+                            {{"pipelineId", "pipe_versions_test"},
+                             {"pipelineVersionId", pvId},
+                             {"datasetId", "ds_algo_test"},
+                             {"datasetVersionId", v2Id}});
+    ASSERT_EQ(evalRes.status, 201) << evalRes.body;
+    const std::string evalId = nlohmann::json::parse(evalRes.body).value("id", "");
+    ASSERT_FALSE(evalId.empty());
+    auto evalList = getJson("/v1/evaluations");
+    ASSERT_EQ(evalList.status, 200) << evalList.body;
+    EXPECT_GE(nlohmann::json::parse(evalList.body)["evaluations"].size(), 1u);
+
+    nlohmann::json evalDoc;
+    ASSERT_TRUE(pollFor(4s, [&] {
+        auto r = getJson("/v1/evaluations/" + evalId);
+        if (r.status != 200) return false;
+        evalDoc = nlohmann::json::parse(r.body, nullptr, false);
+        if (evalDoc.is_discarded()) return false;
+        const std::string st = evalDoc.value("status", "");
+        return st == "failed" || st == "succeeded" || st == "cancelled";
+    }, 100ms)) << "evaluation did not finish";
+    EXPECT_EQ(evalDoc.value("status", ""), "failed");
+    EXPECT_EQ(evalDoc.value("error", ""), "no_worker_available");
 }
 
 TEST(ControlPlaneIntegrationTest, MixedWorkerDeploymentRejected) {
