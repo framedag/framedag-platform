@@ -894,21 +894,31 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
             </DialogDescription>
           </DialogHeader>
 
-          <Tabs value={scanTab} onValueChange={(v) => setScanTab(v === 'gb28181' ? 'gb28181' : 'lan')}>
+          <Tabs
+            value={scanTab}
+            onValueChange={(v) => setScanTab(v === 'gb28181' ? 'gb28181' : 'lan')}
+            className="min-w-0"
+          >
             <TabsList className="grid w-full grid-cols-2">
-              <TabsTrigger value="lan">{t('Multi-Protocol LAN Scan')}</TabsTrigger>
-              <TabsTrigger value="gb28181">{t('GB28181 National Registration')}</TabsTrigger>
+              <TabsTrigger value="lan" className="min-w-0 text-center leading-tight whitespace-normal">
+                {t('Multi-Protocol LAN Scan')}
+              </TabsTrigger>
+              <TabsTrigger value="gb28181" className="min-w-0 text-center leading-tight whitespace-normal">
+                {t('GB28181 National Registration')}
+              </TabsTrigger>
             </TabsList>
 
             {/* Tab 1: Multi-protocol LAN Scan */}
-            <TabsContent value="lan" className="space-y-4 mt-3">
-              <div className="rounded-lg border p-3.5 space-y-3 bg-muted/20">
+            <TabsContent value="lan" className="min-w-0 space-y-4">
+              <div className="min-w-0 space-y-3 rounded-control bg-inset p-3.5 shadow-hairline">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Label className="text-xs font-medium">{t('Scan Protocols')}</Label>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-muted-foreground">{t('Executor Node')}</span>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 text-[11px] whitespace-nowrap text-muted-foreground">
+                      {t('Executor Node')}
+                    </span>
                     <Select value={scanWorkerId || '__auto__'} onValueChange={setScanWorkerId}>
-                      <SelectTrigger className="h-7 w-40 text-xs">
+                      <SelectTrigger className="h-7 w-40 max-w-[52vw] text-xs">
                         <SelectValue placeholder={t('Auto Select')} />
                       </SelectTrigger>
                       <SelectContent>
@@ -970,12 +980,12 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
               </div>
 
               {/* Discovered Results */}
-              <div className="rounded-lg border">
-                <div className="flex items-center justify-between px-3 py-2 border-b bg-muted/30 text-xs">
+              <div className="min-w-0 overflow-hidden rounded-control bg-surface shadow-hairline">
+                <div className="flex items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-xs">
                   <span className="font-medium">{t('Discovered ({count})', { count: discovered.length })}</span>
                   <span className="text-muted-foreground">{t('{count} selected', { count: selectedDiscovered.length })}</span>
                 </div>
-                <div className="max-h-60 overflow-y-auto divide-y">
+                <div className="max-h-60 divide-y divide-line overflow-y-auto">
                   {discovered.length === 0 ? (
                     <div className="py-8 text-center text-xs text-muted-foreground">
                       {scanning ? t('Sending SADP / WS-Discovery / DHIP / mDNS probe packets...') : t('Click Start Scan to discover LAN cameras or local V4L2 devices.')}
@@ -985,14 +995,14 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                       const key = discoveredKey(item, idx)
                       const checked = !!selectedKeys[key]
                       return (
-                        <div key={key} className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs">
-                          <div className="flex items-center gap-3 min-w-0">
+                        <div key={key} className="flex min-w-0 items-center justify-between gap-3 px-3 py-2.5 text-xs">
+                          <div className="flex min-w-0 flex-1 items-center gap-3">
                             <Switch
                               checked={checked}
                               onCheckedChange={(v) => setSelectedKeys((prev) => ({ ...prev, [key]: v }))}
                             />
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                                 <Badge variant="outline" className="text-[10px] font-mono">
                                   {t(PROTOCOL_META[item.protocol]?.label ?? item.protocol)}
                                 </Badge>
@@ -1002,12 +1012,21 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
                                   {item.port > 0 ? `:${item.port}` : ''}
                                 </span>
                                 {(item.vendor || item.model) && (
-                                  <span className="text-muted-foreground truncate">
+                                  <span className="min-w-0 max-w-full truncate text-muted-foreground">
                                     {[item.vendor, item.model].filter(Boolean).join(' ')}
                                   </span>
                                 )}
                               </div>
-                              <div className="text-[11px] text-muted-foreground font-mono mt-0.5 truncate">
+                              <div
+                                className="mt-0.5 min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+                                title={[
+                                  item.macAddress ? `MAC ${item.macAddress}` : '',
+                                  item.serialNumber ? `SN ${item.serialNumber}` : '',
+                                  item.channelCount ? `${item.channelCount} ${t('channels')}` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              >
                                 {item.macAddress ? `MAC ${item.macAddress}` : ''}
                                 {item.serialNumber ? ` · SN ${item.serialNumber}` : ''}
                                 {item.channelCount ? ` · ${item.channelCount} ${t('channels')}` : ''}
@@ -1025,8 +1044,8 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
               </div>
 
               {/* Batch Adopt Controls */}
-              <div className="rounded-lg border p-3 bg-muted/20 flex flex-wrap items-end justify-between gap-3">
-                <div className="flex flex-wrap items-end gap-3">
+              <div className="flex min-w-0 flex-wrap items-end justify-between gap-3 rounded-control bg-inset p-3 shadow-hairline">
+                <div className="flex min-w-0 flex-wrap items-end gap-3">
                   <div className="space-y-1">
                     <Label className="text-xs">{t('Default Username')}</Label>
                     <Input
@@ -1069,8 +1088,8 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
             </TabsContent>
 
             {/* Tab 2: GB28181 SIP Registration */}
-            <TabsContent value="gb28181" className="space-y-4 mt-3">
-              <div className="rounded-lg border p-4 space-y-3 bg-muted/20">
+            <TabsContent value="gb28181" className="min-w-0 space-y-4">
+              <div className="min-w-0 space-y-3 rounded-control bg-inset p-4 shadow-hairline">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <Server className="h-4 w-4" />
