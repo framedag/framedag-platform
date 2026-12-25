@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 
 #include <opencv2/imgproc.hpp>
 
@@ -356,6 +357,52 @@ void appendInferenceRun(nlohmann::json& ann,
     if (!modelId.empty()) run["modelId"] = modelId;
     if (!modelPath.empty()) run["modelPath"] = modelPath;
     ann["inference_runs"].push_back(std::move(run));
+}
+
+nlohmann::json buildBenchmarkResult(const std::string& backend,
+                                    const std::string& resolvedBackend,
+                                    std::vector<double> latenciesMs,
+                                    int warmupRuns,
+                                    const nlohmann::json& inputNames,
+                                    const nlohmann::json& outputNames,
+                                    const nlohmann::json& inputShapes,
+                                    const nlohmann::json& outputShapes)
+{
+    latenciesMs.erase(
+        std::remove_if(latenciesMs.begin(), latenciesMs.end(),
+                       [](double v) { return !std::isfinite(v) || v < 0.0; }),
+        latenciesMs.end());
+    std::sort(latenciesMs.begin(), latenciesMs.end());
+    auto percentile = [&latenciesMs](double p) -> double {
+        if (latenciesMs.empty()) return 0.0;
+        const double idx = p * static_cast<double>(latenciesMs.size() - 1);
+        const size_t lo = static_cast<size_t>(idx);
+        const size_t hi = std::min(lo + 1, latenciesMs.size() - 1);
+        const double frac = idx - static_cast<double>(lo);
+        return latenciesMs[lo] * (1.0 - frac) + latenciesMs[hi] * frac;
+    };
+    const double meanMs =
+        latenciesMs.empty()
+            ? 0.0
+            : std::accumulate(latenciesMs.begin(), latenciesMs.end(), 0.0) /
+                  static_cast<double>(latenciesMs.size());
+    return nlohmann::json{
+        {"backend", backend},
+        {"resolvedBackend", resolvedBackend},
+        {"fps", meanMs > 1e-9 ? 1000.0 / meanMs : 0.0},
+        {"meanMs", meanMs},
+        {"minMs", latenciesMs.empty() ? 0.0 : latenciesMs.front()},
+        {"maxMs", latenciesMs.empty() ? 0.0 : latenciesMs.back()},
+        {"p50Ms", percentile(0.50)},
+        {"p95Ms", percentile(0.95)},
+        {"p99Ms", percentile(0.99)},
+        {"runs", latenciesMs.size()},
+        {"warmupRuns", std::max(0, warmupRuns)},
+        {"inputNames", inputNames},
+        {"outputNames", outputNames},
+        {"inputShapes", inputShapes},
+        {"outputShapes", outputShapes},
+    };
 }
 
 } // namespace framedag_sdk::inference

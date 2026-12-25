@@ -72,4 +72,17 @@ void appendInferenceRun(nlohmann::json& ann,
                         const std::string& modelId = "",
                         const std::string& modelPath = "");
 
+// Builds the canonical JSON payload returned by framedag_benchmark_model():
+// real per-run latencies in milliseconds -> fps mean/percentiles plus tensor
+// metadata. Plugins perform the actual model executions; this helper only
+// summarizes the samples and keeps the response schema consistent.
+nlohmann::json buildBenchmarkResult(const std::string& backend,
+                                    const std::string& resolvedBackend,
+                                    std::vector<double> latenciesMs,
+                                    int warmupRuns,
+                                    const nlohmann::json& inputNames,
+                                    const nlohmann::json& outputNames,
+                                    const nlohmann::json& inputShapes,
+                                    const nlohmann::json& outputShapes);
+
 } // namespace framedag_sdk::inference

@@ -17,9 +17,9 @@ of duplicating helper code.
 | `plugins/builtin_tracking` | Core `track.*` / `rule.*` / `sink.hard_example` nodes |
 | `plugins/builtin_python_proxy` | Python sandbox bridge (`python.*`) |
 | `framedag-example-packs`: `packs/onnx-inference/native` | `ort.yolo_detect`, `ort.classifier`; ONNX Runtime EP selection/fallback, capabilities + benchmark ABI |
-| `framedag-example-packs`: `packs/openvino-inference/native` | `ov.yolo_detect`, `ov.classifier`; native Intel OpenVINO CPU/GPU/NPU |
-| `framedag-example-packs`: `packs/tensorrt-inference/native` | `trt.yolo_detect`, `trt.classifier`; NVIDIA TensorRT + CUDA engine cache |
-| `framedag-example-packs`: `packs/libtorch-training/native` | `torch.classifier` + `framedag_trainer` |
+| `framedag-example-packs`: `packs/openvino-inference/native` | `ov.yolo_detect`, `ov.classifier`; native Intel OpenVINO CPU/GPU/NPU, capabilities + benchmark ABI |
+| `framedag-example-packs`: `packs/tensorrt-inference/native` | `trt.yolo_detect`, `trt.classifier`; NVIDIA TensorRT + CUDA engine cache, capabilities + benchmark ABI |
+| `framedag-example-packs`: `packs/libtorch-training/native` | `torch.classifier` + `framedag_trainer`, capabilities + benchmark ABI |
 
 The platform worker loads plugins from one or more `--plugin-dir` directories
 (or `FRAMEDAG_PLUGIN_DIRS` colon-separated). The pack tool builds native pack
@@ -72,7 +72,13 @@ platform.
 Built from `packs/onnx-inference/native/src` against ONNX Runtime SDK
 (`FRAMEDAG_ORT_DIR`, platform build cache, or `scripts/setup_ort_sdk.sh`).
 The plugin exports `framedag_plugin_capabilities` (EP-derived worker backends)
-and `framedag_benchmark_model` (model benchmark endpoint). `ort.*` operators
+and `framedag_benchmark_model` (model benchmark endpoint). The platform
+dispatches `POST /v1/models/:id/benchmark` to the loaded plugin whose
+capabilities `provider` matches the model `runtime`, then forwards model
+metadata (`device`, `precision`, `labels`, `backend_options`) to that plugin.
+Benchmark calls perform real model executions (warmup + timed runs) and
+validate outputs; `fps`/percentiles are computed from those measured samples.
+`ort.*` operators
 accept `backend`, `precision`, `backend_options` and `cache_dir`:
 
 ```json
@@ -153,3 +159,18 @@ done in the worker.
 - TensorRT builder-resource libraries (`libnvinfer_builder_resource_sm*.so`)
   must be discoverable in the loader path; `/opt/tensorrt/lib` and
   `/usr/local/cuda/lib64` are registered via `/etc/ld.so.conf.d/framedag-sdk.conf`.
+
+## Model Benchmarks
+
+Every native example pack exports `framedag_benchmark_model`:
+
+- ONNX Runtime: warmup + timed `Ort::Session::Run`, real output validation.
+- OpenVINO: compiled-model `InferRequest::infer`, real output validation.
+- TensorRT: real CUDA staging + `enqueueV3` + stream synchronization.
+- LibTorch: warmup + timed classifier forward passes (`torch::cuda::synchronize`
+  on CUDA), real finite-output validation.
+
+The deterministic ONNX fixture generators build small Conv/MatMul graphs whose
+outputs depend on the input tensor, so the Model Library benchmark shows
+representative latencies rather than sub-microsecond Constant-node timings.
+The Studio latency display uses ms/µs/ns units according to magnitude.

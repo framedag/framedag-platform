@@ -14,7 +14,7 @@ FrameDAG 平台核心只提供稳定的插件协议与 SDK，不内置任何推�
 - `sdk/cpp/include/framedag_sdk/framedag_operator.h` — 稳定 C ABI：`FrameDAGNodeDescriptor`、
   `FrameDAGValue`、`FrameDAGRegisterOperatorsFn`，以及可选导出：
   - `framedag_plugin_capabilities()`：返回 JSON 字符串描述 runtime backend 能力
-  - `framedag_benchmark_model()`：实现模型 benchmark（`POST /v1/models/:id/benchmark`）
+  - `framedag_benchmark_model()`：实现模型 benchmark（`POST /v1/models/:id/benchmark`）。平台按 capabilities 的 `provider` 与模型 `runtime` 路由到对应插件；请求 JSON 包含 `model_path`、`runtime`、`framework`、`device`、`precision`、`labels`、`backend`、`backend_options`、`input_width`、`input_height`、`warmup_runs`、`benchmark_runs`，响应包含 `fps`、`p50Ms`/`p95Ms`/`p99Ms`、`runs`、`resolvedBackend` 与输入/输出张量元数据。
 - `sdk/cpp/include/framedag_sdk/framedag_operator_cpp.h` — C++ 类型化适配器
   (`FRAMEDAG_TYPED_WRAPPER`、`FRAMEDAG_PORT_*`、`OperatorInstance`)。
 - `sdk/cpp/include/framedag_sdk/framedag_inference.h` + `sdk/cpp/src/framedag_inference.cpp` — 可选推理公共工具（Letterbox NCHW、

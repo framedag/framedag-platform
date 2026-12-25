@@ -55,6 +55,7 @@ private:
     struct PluginRecord {
         DlHandle handle;
         std::string path;
+        std::string provider;
         FrameDAGPluginCapabilitiesFn capabilities = nullptr;
         FrameDAGBenchmarkModelFn benchmark = nullptr;
     };

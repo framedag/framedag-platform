@@ -574,9 +574,24 @@ grpc::Status WorkerService::BenchmarkModel(
             }
             options = std::move(parsed);
         }
+        nlohmann::json labels = json::array();
+        if (!request->labels_json().empty()) {
+            auto parsedLabels = json::parse(request->labels_json(), nullptr, false);
+            if (parsedLabels.is_discarded() || !parsedLabels.is_array()) {
+                response->set_ok(false);
+                response->set_error("invalid labels_json (expected JSON array)");
+                return grpc::Status::OK;
+            }
+            labels = std::move(parsedLabels);
+        }
         nlohmann::json benchReq = {
             {"model_id", request->model_id()},
             {"model_path", request->model_path()},
+            {"runtime", request->runtime()},
+            {"framework", request->framework()},
+            {"device", request->device()},
+            {"precision", request->precision()},
+            {"labels", labels},
             {"backend", request->backend().empty() ? std::string("cpu") : request->backend()},
             {"backend_options", options},
             {"input_width", request->input_width()},

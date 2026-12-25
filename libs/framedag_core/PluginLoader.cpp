@@ -5,10 +5,14 @@
 
 #include <dlfcn.h>
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <system_error>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace framedag_core {
 
@@ -84,10 +88,22 @@ bool PluginLoader::loadPluginFile(const std::string& soPath, std::string& errorO
     const auto benchmarkFn = loadOptionalSymbol<FrameDAGBenchmarkModelFn>(
         handle.get(), "framedag_benchmark_model");
 
+    std::string provider;
+    if (capabilitiesFn) {
+        const char* rawCaps = capabilitiesFn();
+        if (rawCaps && *rawCaps) {
+            auto caps = nlohmann::json::parse(rawCaps, nullptr, false);
+            if (caps.is_object() && caps.contains("provider") && caps["provider"].is_string()) {
+                provider = caps["provider"].get<std::string>();
+            }
+        }
+    }
+
     std::lock_guard<std::mutex> lock(m_mutex);
     PluginRecord record;
     record.handle = std::move(handle);
     record.path = soPath;
+    record.provider = std::move(provider);
     record.capabilities = capabilitiesFn;
     record.benchmark = benchmarkFn;
     m_plugins.push_back(std::move(record));
@@ -182,34 +198,87 @@ bool PluginLoader::callBenchmark(const std::string& requestJson,
                                  std::string& responseJson,
                                  std::string& errorOut) const
 {
-    FrameDAGBenchmarkModelFn fn = nullptr;
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return s;
+    };
+    std::string requestedRuntime;
+    const auto requestDoc = nlohmann::json::parse(requestJson, nullptr, false);
+    if (requestDoc.is_object() && requestDoc.contains("runtime") &&
+        requestDoc["runtime"].is_string()) {
+        requestedRuntime = lower(requestDoc["runtime"].get<std::string>());
+    }
+
+    struct Candidate {
+        FrameDAGBenchmarkModelFn fn = nullptr;
+        std::string provider;
+        std::string path;
+    };
+    std::vector<Candidate> candidates;
+    std::vector<std::string> providers;
+    bool runtimeProviderSeen = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (const auto& plugin : m_plugins) {
+            const std::string p = lower(plugin.provider);
+            if (!p.empty() &&
+                std::find(providers.begin(), providers.end(), p) == providers.end()) {
+                providers.push_back(p);
+            }
+            if (!requestedRuntime.empty()) {
+                if (p != requestedRuntime) continue;
+                runtimeProviderSeen = true;
+            }
             if (plugin.benchmark) {
-                fn = plugin.benchmark;
-                break;
+                candidates.push_back(Candidate{plugin.benchmark, p, plugin.path});
             }
         }
     }
-    if (!fn) {
-        errorOut = "no loaded plugin provides framedag_benchmark_model";
+
+    if (candidates.empty()) {
+        if (!requestedRuntime.empty()) {
+            if (runtimeProviderSeen) {
+                errorOut = "model runtime '" + requestedRuntime +
+                           "' plugin does not implement framedag_benchmark_model";
+            } else {
+                std::string available;
+                for (const auto& p : providers) {
+                    if (!available.empty()) available += ", ";
+                    available += p;
+                }
+                errorOut = "no benchmark plugin registered for runtime '" + requestedRuntime +
+                           "' (plugin providers: " +
+                           (available.empty() ? std::string("none") : available) + ")";
+            }
+        } else {
+            errorOut = "no loaded plugin provides framedag_benchmark_model";
+        }
         return false;
     }
-    std::vector<char> response(64 * 1024, '\0');
-    std::vector<char> err(1024, '\0');
-    const int rc = fn(requestJson.c_str(), response.data(), response.size(),
-                      err.data(), err.size());
-    if (rc != 0) {
-        errorOut = err[0] ? std::string(err.data()) : "benchmark failed";
-        return false;
+
+    std::string lastError;
+    for (const auto& candidate : candidates) {
+        std::vector<char> response(64 * 1024, '\0');
+        std::vector<char> err(1024, '\0');
+        const int rc = candidate.fn(requestJson.c_str(), response.data(), response.size(),
+                                    err.data(), err.size());
+        if (rc == 0) {
+            if (response[0] == '\0') {
+                lastError = "benchmark plugin returned empty response";
+                continue;
+            }
+            responseJson.assign(response.data());
+            return true;
+        }
+        const std::string detail = err[0] ? std::string(err.data()) : "benchmark failed";
+        lastError = candidate.provider.empty()
+                        ? detail
+                        : (candidate.provider + ": " + detail);
     }
-    if (response[0] == '\0') {
-        errorOut = "benchmark plugin returned empty response";
-        return false;
-    }
-    responseJson.assign(response.data());
-    return true;
+    errorOut = lastError.empty() ? "benchmark failed" : lastError;
+    return false;
 }
 
 } // namespace framedag_core
