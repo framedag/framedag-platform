@@ -101,7 +101,7 @@ export function LoginPage() {
               <BrandMark className="h-9 w-9 rounded-[10px] shadow-btn" />
               <div className="leading-tight">
                 <div className="text-[14px] font-semibold tracking-[-0.015em] text-ink">FrameDAG</div>
-                <div className="text-[10.5px] text-ink-3">Visual DAG Studio</div>
+                <div className="text-[10.5px] text-ink-3">{t('Visual DAG Studio')}</div>
               </div>
             </div>
 
@@ -171,7 +171,7 @@ export function LoginPage() {
               </TabsTrigger>
               <TabsTrigger value="apikey" className="gap-1.5">
                 <KeyRound className="h-3.5 w-3.5" />
-                API Key
+                {t('API Key')}
               </TabsTrigger>
             </TabsList>
 

@@ -364,7 +364,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
               {connected ? t('WS Connected') : t('Disconnected')}
             </Badge>
             {selectedDep && (
-              <div className="flex items-center gap-1.5" title={activationReason || undefined}>
+              <div className="flex items-center gap-1.5" title={activationReason ? t(activationReason) : undefined}>
                 {activationBadgeEl}
               </div>
             )}
@@ -445,8 +445,8 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
                   </span>
                   {activationBadgeEl}
                 </CardTitle>
-                <CardDescription className="text-[11px] font-mono truncate" title={activationReason}>
-                  {activationReason || t('Always on by default')}
+                <CardDescription className="text-[11px] font-mono truncate" title={activationReason ? t(activationReason) : undefined}>
+                  {activationReason ? t(activationReason) : t('Always on by default')}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2.5 text-xs">
@@ -568,7 +568,7 @@ export function LiveMonitorPage({ initialDeploymentId }: Props) {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm">{t('Live Metrics')}</CardTitle>
               <CardDescription className="text-xs font-mono">
-                Frame #{frame?.frameId ?? 0}
+                {t('Frame #{id}', { id: frame?.frameId ?? 0 })}
               </CardDescription>
             </CardHeader>
             <CardContent className="divide-y divide-line/70 py-1 text-xs tabular-nums">

@@ -325,7 +325,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                                     : 'secondary'
                             }
                           >
-                            {r.status}
+                            {t(r.status)}
                           </Badge>
                         </TableCell>
                         <TableCell className="font-mono text-xs">{r.streamId || r.sessionId || '—'}</TableCell>
@@ -391,7 +391,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                         <TableCell><Badge variant="outline">{a.kind}</Badge></TableCell>
                         <TableCell>
                           <Badge variant={a.status === 'ready' ? 'success' : a.status === 'error' ? 'destructive' : 'secondary'}>
-                            {a.status}
+                            {t(a.status)}
                           </Badge>
                         </TableCell>
                         <TableCell className="tabular-nums text-xs">{formatDuration(a.durationMs)}</TableCell>
@@ -464,7 +464,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                                     : 'secondary'
                             }
                           >
-                            {c.status}
+                            {t(c.status)}
                           </Badge>
                         </TableCell>
                       </TableRow>
@@ -548,7 +548,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                   <div className="flex flex-wrap gap-1.5">
                     {playback.events.map((ev) => (
                       <Button key={ev.id} size="sm" variant="outline" onClick={() => seekTo(ev.assetTimeMs)}>
-                        {formatDuration(ev.assetTimeMs)} · {ev.eventType}
+                        {formatDuration(ev.assetTimeMs)} · {t(ev.eventType)}
                       </Button>
                     ))}
                   </div>
@@ -558,7 +558,7 @@ export function MediaAssetsPage({ initialSearch, initialSeekMs }: { initialSearc
                 {playback.events.map((ev) => (
                   <Button key={`clip-${ev.id}`} size="sm" variant="secondary"
                     onClick={() => { setPlaybackOpen(false); openClip(playback.asset, ev.assetTimeMs) }}>
-                    <Scissors className="h-3 w-3 mr-1" /> {t('Clip around')} {ev.eventType}
+                    <Scissors className="h-3 w-3 mr-1" /> {t('Clip around')} {t(ev.eventType)}
                   </Button>
                 ))}
               </div>

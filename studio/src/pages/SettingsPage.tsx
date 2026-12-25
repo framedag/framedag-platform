@@ -201,11 +201,11 @@ export function SettingsPage() {
 
       <Tabs defaultValue="workers">
         <TabsList>
-          <TabsTrigger value="workers">Workers ({workers.length})</TabsTrigger>
-          <TabsTrigger value="keys">API Keys ({keys.length})</TabsTrigger>
+          <TabsTrigger value="workers">{t('Workers')} ({workers.length})</TabsTrigger>
+          <TabsTrigger value="keys">{t('API Keys')} ({keys.length})</TabsTrigger>
           <TabsTrigger value="audit">{t('Audit Logs')} ({logs.length})</TabsTrigger>
           <TabsTrigger value="metrics">{t('Prometheus Metrics')}</TabsTrigger>
-          <TabsTrigger value="framedag">FrameDAG</TabsTrigger>
+          <TabsTrigger value="framedag">{t('FrameDAG')}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="workers">
@@ -214,7 +214,7 @@ export function SettingsPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Worker ID</TableHead>
+                    <TableHead>{t('Worker ID')}</TableHead>
                     <TableHead>{t('gRPC Address')}</TableHead>
                     <TableHead>{t('Backend Capabilities')}</TableHead>
                     <TableHead>{t('Operators')}</TableHead>
@@ -290,7 +290,7 @@ export function SettingsPage() {
                   <TableRow>
                     <TableHead>{t('Name')}</TableHead>
                     <TableHead>{t('Prefix')}</TableHead>
-                    <TableHead>Scopes</TableHead>
+                    <TableHead>{t('Scopes')}</TableHead>
                     <TableHead>{t('Status')}</TableHead>
                     <TableHead className="text-right">{t('Actions')}</TableHead>
                   </TableRow>

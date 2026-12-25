@@ -90,11 +90,12 @@ function StatBars({
         {rows.slice(0, 10).map((row, idx) => {
           const rr = rec(row)
           const label = String(rr[labelKey] ?? row.eventType ?? row.label ?? row.nodeId ?? '—')
+          const displayLabel = label ? t(label) : '—'
           const value = Number(rr[valueKey] ?? 0)
           return (
             <div key={`${label}-${idx}`} className="space-y-1">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="truncate font-mono">{label || '—'}</span>
+                <span className="truncate font-mono">{displayLabel}</span>
                 <span className="tabular-nums text-muted-foreground">{value}</span>
               </div>
               <div className="h-1.5 rounded bg-muted overflow-hidden">
@@ -301,9 +302,9 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
               onChange={(e) => setFilters((f) => ({ ...f, severity: e.target.value || undefined, offset: 0 }))}
             >
               <option value="">{t('All severities')}</option>
-              <option value="info">info</option>
-              <option value="warning">warning</option>
-              <option value="critical">critical</option>
+              <option value="info">{t('info')}</option>
+              <option value="warning">{t('warning')}</option>
+              <option value="critical">{t('critical')}</option>
             </select>
             <select
               className="h-8 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
@@ -311,11 +312,11 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
               onChange={(e) => setFilters((f) => ({ ...f, category: e.target.value || undefined, offset: 0 }))}
             >
               <option value="">{t('All categories')}</option>
-              <option value="inference">inference</option>
-              <option value="algorithm">algorithm</option>
-              <option value="quality">quality</option>
-              <option value="rule">rule</option>
-              <option value="system">system</option>
+              <option value="inference">{t('inference')}</option>
+              <option value="algorithm">{t('algorithm')}</option>
+              <option value="quality">{t('quality')}</option>
+              <option value="rule">{t('rule')}</option>
+              <option value="system">{t('system')}</option>
             </select>
             <select
               className="h-8 rounded-control border border-line-strong/80 bg-surface px-2.5 text-xs text-ink shadow-btn outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
@@ -323,15 +324,15 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
               onChange={(e) => setFilters((f) => ({ ...f, eventType: e.target.value || undefined, offset: 0 }))}
             >
               <option value="">{t('All event types')}</option>
-              <option value="inference.detection">inference.detection</option>
-              <option value="inference.classification">inference.classification</option>
-              <option value="inference.segmentation">inference.segmentation</option>
-              <option value="inference.reconstruction">inference.reconstruction</option>
-              <option value="algorithm.detection">algorithm.detection</option>
-              <option value="algorithm.measurement">algorithm.measurement</option>
-              <option value="quality.judgement">quality.judgement</option>
-              <option value="rule.zone_intrusion">rule.zone_intrusion</option>
-              <option value="system.hard_example">system.hard_example</option>
+              <option value="inference.detection">{t('inference.detection')}</option>
+              <option value="inference.classification">{t('inference.classification')}</option>
+              <option value="inference.segmentation">{t('inference.segmentation')}</option>
+              <option value="inference.reconstruction">{t('inference.reconstruction')}</option>
+              <option value="algorithm.detection">{t('algorithm.detection')}</option>
+              <option value="algorithm.measurement">{t('algorithm.measurement')}</option>
+              <option value="quality.judgement">{t('quality.judgement')}</option>
+              <option value="rule.zone_intrusion">{t('rule.zone_intrusion')}</option>
+              <option value="system.hard_example">{t('system.hard_example')}</option>
             </select>
             <span className="text-xs text-ink-3">{t('{count} events', { count: totalEvents })}</span>
           </div>
@@ -356,17 +357,17 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
                     <div className="flex items-center justify-between gap-2">
                       <CardTitle className="text-sm flex items-center gap-1.5 truncate">
                         <Flag className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                        {ev.label || ev.kind}
+                        {ev.label || t(ev.kind)}
                       </CardTitle>
                       <div className="flex gap-1 shrink-0">
                         <Badge variant="outline" className="text-[10px]">
-                          {ev.eventType || ev.kind}
+                          {t(ev.eventType || ev.kind)}
                         </Badge>
                         <Badge
                           variant={ev.severity === 'critical' ? 'destructive' : 'secondary'}
                           className="text-[10px]"
                         >
-                          {ev.severity}
+                          {t(ev.severity)}
                         </Badge>
                       </div>
                     </div>
@@ -382,9 +383,11 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
                         {ev.nodeId ? ` @${ev.nodeId}` : ''}
                       </div>
                       <div>
-                        frame #{ev.frameId ?? 0}
+                        {t('Frame #{id}', { id: ev.frameId ?? 0 })}
                         {ev.streamId ? ` · ${ev.streamId}` : ''}
-                        {ev.hasArtifacts ? ` · ${ev.artifacts?.length ?? 0} artifacts` : ''}
+                        {ev.hasArtifacts
+                          ? ` · ${t('{count} artifacts', { count: ev.artifacts?.length ?? 0 })}`
+                          : ''}
                       </div>
                     </CardDescription>
                   </CardHeader>
@@ -555,8 +558,9 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
                     </div>
                     <div className="text-[11px] font-mono text-muted-foreground break-all">{sub.url}</div>
                     <div className="text-[11px] text-muted-foreground">
-                      types: {sub.eventTypes.length ? sub.eventTypes.join(', ') : '*'} · min:{' '}
-                      {sub.minSeverity} · secret:{sub.hasSecret ? 'yes' : 'no'}
+                      {t('types:')} {sub.eventTypes.length ? sub.eventTypes.map((et) => t(et)).join(', ') : '*'} ·{' '}
+                      {t('min:')} {t(sub.minSeverity)} · {t('secret:')}{' '}
+                      {sub.hasSecret ? t('yes') : t('no')}
                     </div>
                     <div className="flex gap-1.5 pt-1">
                       <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void handleTestSubscription(sub.id)}>
@@ -603,7 +607,7 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
                         <TableCell className="font-mono text-[11px]">{d.eventId}</TableCell>
                         <TableCell>
                           <Badge variant={d.status === 'delivered' ? 'default' : 'destructive'} className="text-[10px]">
-                            {d.status}
+                            {t(d.status)}
                           </Badge>
                         </TableCell>
                         <TableCell className="text-xs tabular-nums">{d.httpStatus || '—'}</TableCell>
@@ -636,7 +640,7 @@ export function EventsAndDataPage({ onOpen3D, onOpenMedia }: EventsAndDataPagePr
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold truncate">{hx.label}</span>
                       <Badge variant="secondary" className="text-[10px]">
-                        {hx.status}
+                        {t(hx.status)}
                       </Badge>
                     </div>
                     <div className="text-[11px] font-mono text-muted-foreground tabular-nums">

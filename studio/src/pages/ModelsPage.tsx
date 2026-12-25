@@ -270,9 +270,9 @@ export function ModelsPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1.5">
-                          <Badge variant="secondary">{m.task}</Badge>
+                          <Badge variant="secondary">{t(m.task)}</Badge>
                           <Badge variant="info" className="font-mono">
-                            {runtimeLabel(m.runtime)}
+                            {t(runtimeLabel(m.runtime))}
                           </Badge>
                           <Badge variant="outline" className="uppercase">
                             {m.device || 'cpu'} · {m.precision || 'fp32'}

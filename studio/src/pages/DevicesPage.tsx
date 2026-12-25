@@ -1744,7 +1744,7 @@ export function DevicesPage({ onOpenStreamsForDevice }: Props) {
 
                   {detailDevice.xaddr && (
                     <div className="rounded-md border p-2.5 text-xs">
-                      <div className="text-muted-foreground">ONVIF XAddr</div>
+                      <div className="text-muted-foreground">{t('ONVIF XAddr')}</div>
                       <div className="font-mono mt-0.5 break-all">{detailDevice.xaddr}</div>
                     </div>
                   )}

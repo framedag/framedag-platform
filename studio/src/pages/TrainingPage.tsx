@@ -331,11 +331,11 @@ export function TrainingPage() {
                 <Input value={modelName} onChange={(e) => setModelName(e.target.value)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">Epochs</Label>
+                <Label className="text-xs">{t('Epochs')}</Label>
                 <Input type="number" value={epochs} onChange={(e) => setEpochs(Number(e.target.value) || 1)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">Batch Size</Label>
+                <Label className="text-xs">{t('Batch Size')}</Label>
                 <Input type="number" value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value) || 1)} className="h-8 text-xs" />
               </div>
               <div className="space-y-1.5">
@@ -362,8 +362,8 @@ export function TrainingPage() {
                   onChange={(e) => setDevice(e.target.value)}
                 >
                   <option value="auto">{t('auto (prefer GPU)')}</option>
-                  <option value="cuda">CUDA GPU</option>
-                  <option value="cpu">CPU</option>
+                  <option value="cuda">{t('CUDA GPU')}</option>
+                  <option value="cpu">{t('CPU')}</option>
                 </select>
               </div>
             </div>
@@ -409,20 +409,20 @@ export function TrainingPage() {
                     </TableCell>
                     <TableCell>
                       <Badge variant={jobBadgeVariant(job.status)} className="text-[10px]">
-                        {job.status}
+                        {t(job.status)}
                       </Badge>
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">
                       {p.epoch ?? 0}/{p.totalEpochs ?? '-'}
                       {typeof p.trainLoss === 'number' && (
                         <div className="text-[10px] text-muted-foreground">
-                          loss {p.trainLoss.toFixed(4)}
+                          {t('loss')} {p.trainLoss.toFixed(4)}
                         </div>
                       )}
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">
                       {typeof m.valAccuracy === 'number' ? (
-                        <span>val acc {(m.valAccuracy * 100).toFixed(1)}%</span>
+                        <span>{t('val acc')} {(m.valAccuracy * 100).toFixed(1)}%</span>
                       ) : (
                         '-'
                       )}
@@ -541,7 +541,7 @@ export function TrainingPage() {
           <DialogHeader>
             <DialogTitle>{t('Training Job Details')} · {detailJob?.name}</DialogTitle>
             <DialogDescription>
-              {detailJob?.id} · {detailJob?.status}
+              {detailJob?.id} · {detailJob?.status ? t(detailJob.status) : ''}
               {detailJob?.modelId ? ` · ${t('Model')} ${detailJob.modelId}` : ''}
             </DialogDescription>
           </DialogHeader>

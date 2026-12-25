@@ -787,7 +787,7 @@ export function ReconstructionPage({ initialEventId }: Props) {
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <Badge variant="outline" className="text-[10px]">
-                        {a.kind}
+                        {t(a.kind)}
                       </Badge>
                       {(VIEWER_ARTIFACT_KINDS.has(a.kind) || a.mimeType?.startsWith('video/')) && (
                         <span className="text-[10px] text-muted-foreground">{t('Previewable')}</span>
