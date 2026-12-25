@@ -24,11 +24,11 @@
 但建议**不要把平台整个控制面塞进同一个 Agent 进程**：
 
 - **`framedag_platform_agent`（新建，framedag 形态的 Agent）**：承载平台引擎侧——`MediaStreamHub`、`DagExecutor`、`TypedGraph`、插件加载器、Python 沙箱代理、本地/直连流组件（保留）+ 新增的 `PlatformAgent` gRPC 服务与 `FrameDAGWorkerService`（供平台控制面下发 DAG/部署/策略）。可横向扩展，由 Cluster Manager 调度/上报负载。
-- **`framedag_control_plane`（保持独立进程）**：平台业务控制面（Studio HTTP/WS、SQLite、认证/审计、模型/训练管理、策略、事件存储）。它是“平台领域”的有状态控制面，不适合作为 Cluster Manager 的媒体 worker 被调度/驱逐；但可以作为普通服务与 framedag 通过 Management API/gRPC 交互。
+- **`framedag_control_plane`（保持独立进程）**：平台业务控制面（Studio HTTP/WS、SQLite、认证/审计、模型/训练管理、策略、事件存储）。它是“平台领域”的有状态控制面，不适合作为 Cluster Manager 的媒体 worker 被调度/驱逐；但可以作为普通服务与 framedag 通过 Edge API/gRPC 交互。
 - **`framedag-trainer` 与 `python_sandbox`** 保持独立进程/子进程，不进入 Agent。
 - 如果需要一个“单机一体化”部署，可提供一个 supervisor/Compose 把 `framedag_cluster_manager + media_hub + platform_agent + platform_control_plane + python_sandbox` 一起启动；但生产仍建议控制面与 Agent 分离。
 
-> 可选进阶：未来希望 framedag Management API/Console 统一管理平台，可把平台控制面注册为 `purpose="platform-control"` 的服务或通过 framedag Portal 反向代理 `/platform-api`；这属于管理面集成，不影响本文媒体链路。
+> 可选进阶：未来希望 framedag Edge API/Console 统一管理平台，可把平台控制面注册为 `purpose="platform-control"` 的服务或通过 framedag Portal 反向代理 `/platform-api`；这属于管理面集成，不影响本文媒体链路。
 
 ---
 
@@ -57,7 +57,7 @@
                           ┌──────────────────────────────┴───────────────────────────────────┐
                           │            framedag-platform control_plane（独立）                │
                           │ Studio REST/WS · SQLite · PolicyEngine · 模型/训练 · 事件 · 审计 │
-                          │ FramedagControlClient ──► framedag Management API (平台源订阅)   │
+                          │ FramedagControlClient ──► framedag Edge API (平台源订阅)   │
                           └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -209,7 +209,7 @@ service PlatformAgent {
 4. `GetMediaSubscriptions`（当前实现忽略 `TypeRequest.type()`，可顺手按 type 过滤，保持其他调用方兼容）；`GetMediaSubscriptionInfo` 返回订阅详情。
 5. 订阅生命周期注意：`m_mediaSubscriptions` 当前只在 MediaHub 内存中；MediaHub 重启会丢订阅。由平台控制面复活 reconciler 负责重建（见第 6 节），后续可选在 MediaHub 持久化 subscriptions 或加入管理面查询重建接口。
 
-### 3.5 Management API 新增路由
+### 3.5 Edge API 新增路由
 
 沿用并扩展现有 `/v1/sessions/:session/{recordings|streaming-outs}` 模式，新增 `platform-sources`：
 
@@ -236,7 +236,7 @@ service PlatformAgent {
   - `GET /v1/sessions/:session/media-streams`、`GET .../media-streams/:sid`
   - `GET /v1/sessions/:session/endpoints`
   - 未来可加 OAM `WatchMediaSessionMediaStreams` server-stream 事件，减少轮询延迟（首版用轮询 + Agent 状态回调已可用）。
-- 鉴权：这些路由走 framedag Management API 认证；为平台服务账号签发 scoped API Key/JWT（权限至少 `sessions:read`、新增 `platform:subscribe` 或复用 `endpoints:manage`；按最小权限原则新增专用 scope 更好），审计日志记录平台服务身份、session、from stream、platformMediaStreamId、agentId。
+- 鉴权：这些路由走 framedag Edge API 认证；为平台服务账号签发 scoped API Key/JWT（权限至少 `sessions:read`、新增 `platform:subscribe` 或复用 `endpoints:manage`；按最小权限原则新增专用 scope 更好），审计日志记录平台服务身份、session、from stream、platformMediaStreamId、agentId。
 
 ---
 
@@ -288,10 +288,10 @@ PlatformAgentService::StartMediaSession(req)
 
 - framedag 订阅的生命周期由 **平台控制面 orchestrator** 与 MediaHub 订阅记录共同决定：
   - `always_on`：`/v1/streams/:id/start`（或部署需要）时创建 `platform-source`，`stop` 时删除；Agent 媒体会话一直存在。
-  - `on_demand`：控制面在首个绑定部署启动时创建订阅；无活跃部署/订阅者时（依据 Agent 上报的 subscriberCount/MediaStreamHub 状态或控制面部署状态）调用 Management API 删除订阅；Agent 的 MediaStreamHub 对“外部托管会话”不自行销毁 framedag 订阅（避免越过控制面改 framedag 状态），空闲时向控制面报告 `idle` 由控制面回收。
+  - `on_demand`：控制面在首个绑定部署启动时创建订阅；无活跃部署/订阅者时（依据 Agent 上报的 subscriberCount/MediaStreamHub 状态或控制面部署状态）调用 Edge API 删除订阅；Agent 的 MediaStreamHub 对“外部托管会话”不自行销毁 framedag 订阅（避免越过控制面改 framedag 状态），空闲时向控制面报告 `idle` 由控制面回收。
   - 首版可先简化为：`on_demand` 流在控制面层面等价“部署启动时 start、全部部署停止后 stop”，保留配置字段与后续细粒度空闲超时的兼容。
 - `probe`：
-  1. 控制面通过 Management API 校验会话/流/轨道与编解码支持；
+  1. 控制面通过 Edge API 校验会话/流/轨道与编解码支持；
   2. 如需首帧 JPEG：创建临时的 `platform-source`（`probe=true` / TTL 约 3s，目标 Agent 已选），等待 Agent 上报首帧或通过现有 `MediaStreamPreview`/snapshot 取图，再调用 DELETE 释放；或后续在 `PlatformAgent` 增加 `ProbeMediaSource` 原子接口。探针会话必须保证异常时也被清理（控制面 finally + reconciler 清理孤儿订阅）。
 
 ---
@@ -311,11 +311,11 @@ PlatformAgentService::StartMediaSession(req)
 
 ### 5.2 `FramedagControlClient`
 
-控制面新增客户端封装 framedag Management API：
+控制面新增客户端封装 framedag Edge API：
 
 - `listMediaSessions`, `getMediaSession`, `listMediaStreams(session)`, `listEndpoints(session)`：Studio 源选择器与 selector 解析。
 - `createPlatformSource(session, request)`、`deletePlatformSource(session, subId)`、`get/listPlatformSources(session)`。
-- 健康检查/版本能力（Management API `/health` 或新增 `/v1/platform/capabilities` 返回 framedag version、是否支持 platform subscription）。
+- 健康检查/版本能力（Edge API `/health` 或新增 `/v1/platform/capabilities` 返回 framedag version、是否支持 platform subscription）。
 - 超时、重试、脱敏日志、幂等键（`platformMediaStreamId + generation`）；失败映射为平台错误码（`framedag_unavailable`、`source_not_found`、`source_not_published`、`agent_unavailable`、`unauthorized` 等）。
 - 认证：服务账号 API Key/JWT（scoped），不在 URI 中带 token；TLS 可配置。
 
@@ -324,12 +324,12 @@ PlatformAgentService::StartMediaSession(req)
 - **流 CRUD**：`POST/PUT /v1/streams` 校验 `source` schema、instance 存在、严格模式协议检查；可选调用 `listMediaStreams` 预校验；`GET /v1/streams/:id` 返回 `source`、`sourceStatus`（订阅 ID、Agent、解析流、轨道、错误）。
 - **源发现/Studio**：`GET /v1/framedag/instances`、`GET /v1/framedag/instances/:id/sessions`、`.../sessions/:session/media-streams`、`.../endpoints` 代理；Studio 新增“FrameDAG 媒体源”选择器，默认 production 类型；本地协议收起到本地模式。
 - **启动流 `startMediaStreamInternal`（framedag 分支）**：
-  1. 解析 selector → 当前 `fromMediaStreamId` + tracks（从 Management API `media-streams`）；
+  1. 解析 selector → 当前 `fromMediaStreamId` + tracks（从 Edge API `media-streams`）；
   2. 选择/校验目标 Agent（`streams.workerId`，若无则从平台 worker 表按能力/负载/GPU/region 选，且需 `sourceProviders` 含 `framedag`、clusterRegistered 为真；并可通过 Cluster Manager `GetWorkerAttr` 校验）；
-  3. 调 Management API `POST /v1/sessions/:session/platform-sources`，传 `platformMediaStreamId`、`media.audio/video.from`、`targetAgentId`、`generation`、options；
+  3. 调 Edge API `POST /v1/sessions/:session/platform-sources`，传 `platformMediaStreamId`、`media.audio/video.from`、`targetAgentId`、`generation`、options；
   4. 保存返回的 subId/agent/解析信息；等待 Agent 流在线（可用 GetMediaSession/Worker 状态/超时回退，超时则失败并清理订阅）；
   5. **不再调用 Worker `StartMediaStream`**（避免与 framedag 会话冲突）；`stream_config` 传给部署时对 framedag 流仅作标记/传递必要参数，Worker 从已注册的 MediaStreamHub 会话读取。
-- **停止/删除流**：调用 Management API DELETE platform-source → MediaHub 停止 Agent 会话；更新状态；若 DELETE 失败，reconciler 后续重试，避免孤儿。
+- **停止/删除流**：调用 Edge API DELETE platform-source → MediaHub 停止 Agent 会话；更新状态；若 DELETE 失败，reconciler 后续重试，避免孤儿。
 - **Probe**：见 4.3。
 - **部署**：沿用现有 `DeployPipeline`；对 `source.managed_stream` 绑定，控制面确保所有绑定流属于同一目标 Agent（否则迁移/报错）；部署请求中给 worker 的 `MediaStreamConfig` 对 framedag 流可仅传最小信息（不触发本地采集）。
 - **Reconciler（关键新增组件）`FramedagSourceReconciler`**：
@@ -356,30 +356,30 @@ PlatformAgentService::StartMediaSession(req)
 
 - `source = { type:"framedag", instanceId, sessionId, selector, tracks, options }`。
 - `selector`：
-  - `{"kind":"stream","streamId":"sid_xxx"}`：固定流（可由 Studio 从 Management API 列表选择）；
+  - `{"kind":"stream","streamId":"sid_xxx"}`：固定流（可由 Studio 从 Edge API 列表选择）；
   - `{"kind":"endpoint","endpointId":"..."}` / `{"kind":"owner","owner":"..."}`：按发布者跟踪 forward 流，重连后由控制面 reconciler 解析到新 `mediaStreamId` 并替换订阅；
   - `{"kind":"mixed"}`：订阅会话混合流（MediaHub `resolveMediaStreamInternalSourceLocked` 已支持 mixed view）。
-- 解析出的具体 `(audioFrom, videoFrom)` 以 Management API `GET media-streams` 的 tracks/type/owner/endpoint 字段为准；解析结果缓存并记录来源时间；解析变化触发 generation+1 替换。
+- 解析出的具体 `(audioFrom, videoFrom)` 以 Edge API `GET media-streams` 的 tracks/type/owner/endpoint 字段为准；解析结果缓存并记录来源时间；解析变化触发 generation+1 替换。
 
 ### 6.2 放置（Placement）规则
 
-- **流与部署共置**：平台控制面是流→Agent 归属的决策者（因为部署必须与流同 Agent 才能本地 MediaStreamHub 连接）。优先使用 `streams.workerId` 指定的 `targetAgentId` 传给 Management API；MediaHub 用 Cluster Manager `GetWorkerAttr` 校验并直连该 Agent，不随机调度。
-- **未指定 Agent**：控制面按 worker 表/Cluster Manager `GetWorkers(purpose="platform")` 选择；选择后持久化到 `streams.workerId`；Management API 返回的 agentId 若与预期不符则告警/校正。
+- **流与部署共置**：平台控制面是流→Agent 归属的决策者（因为部署必须与流同 Agent 才能本地 MediaStreamHub 连接）。优先使用 `streams.workerId` 指定的 `targetAgentId` 传给 Edge API；MediaHub 用 Cluster Manager `GetWorkerAttr` 校验并直连该 Agent，不随机调度。
+- **未指定 Agent**：控制面按 worker 表/Cluster Manager `GetWorkers(purpose="platform")` 选择；选择后持久化到 `streams.workerId`；Edge API 返回的 agentId 若与预期不符则告警/校正。
 - **多输入部署**：部署的多个 `MediaStreamBinding` 中所有 framedag 流的 `workerId` 必须解析为同一 Agent；若当前分布不同，控制面应先迁移（删旧订阅→在新 Agent 创建）再下发部署，避免跨 Agent barrier 失效。
 - **容量与调度**：Agent 向 Cluster Manager 上报 `loadProvider` 与能力（decode codec/GPU/region）；集群策略为 purpose `platform` 配置策略（least-used/round-robin 等，建议 least-used 并按容量权重）；平台控制面仍可按 GPU/模型需求做二次筛选。
-- **资源约束**：每 Agent 可配置最大媒体会话/部署/解码并发；超限时 Management API/Agent 返回 `RESOURCE_EXHAUSTED`，控制面换 Agent 或报错。
+- **资源约束**：每 Agent 可配置最大媒体会话/部署/解码并发；超限时 Edge API/Agent 返回 `RESOURCE_EXHAUSTED`，控制面换 Agent 或报错。
 
 ### 6.3 生命周期状态与故障矩阵
 
 | 故障 | 检测 | 处理 |
 | --- | --- | --- |
-| 会话/流暂未发布 | Management API `media-streams` 无匹配 / MediaHub NOT_FOUND | 流状态 `offline/waiting_source`，reconciler 退避重试，不影响其他流 |
+| 会话/流暂未发布 | Edge API `media-streams` 无匹配 / MediaHub NOT_FOUND | 流状态 `offline/waiting_source`，reconciler 退避重试，不影响其他流 |
 | 编解码不受支持 | 探针/Agent `StartMediaSession` 返回 UNSUPPORTED 或首帧超时 | 终态 `error`，Studio 显示支持列表；不无限重试 |
 | `InternalClient` 断开（发布者/音视频 Agent 重启） | Sink/Listener `onDisconnected`、状态回调 | 同端点短退避重连；若流身份/端点可能变化，上报控制面触发重新解析替换订阅（generation+1） |
 | Agent 进程崩溃/重启 | 平台心跳 + Cluster Manager 心跳过期 | 控制面标记流/部署 offline；reconciler 重新创建订阅并选择 Agent（优先原 Agent，恢复后重建）及重新下发部署 |
-| MediaHub 重启 | Management API/订阅查询失败、Agent 断连 | reconciler 重建全部期望中的 platform-source 订阅 |
+| MediaHub 重启 | Edge API/订阅查询失败、Agent 断连 | reconciler 重建全部期望中的 platform-source 订阅 |
 | 控制面重启 | Agent 心跳/事件投递失败 | Agent 继续运行；控制面启动后从 SQLite 恢复并对账，必要时重建订阅/部署 |
-| Management API 不可用 | 调用超时/5xx | 流保持期望状态 + `reconciling` 状态；退避重试，超时告警；不静默回退本地源（严格模式） |
+| Edge API 不可用 | 调用超时/5xx | 流保持期望状态 + `reconciling` 状态；退避重试，超时告警；不静默回退本地源（严格模式） |
 | 订阅残留/orphan | 周期对账（DB vs platform-sources） | 删除带平台标记的孤儿订阅；DELETE 失败重试 |
 | 解码错误/丢关键帧 | 解码统计/等待关键帧超时 | 请求关键帧（FeedbackMsg）；超阈值重建解码器并标 discontinuity；持续失败上报错误 |
 | 多流重复订阅 | 同一 platformMediaStreamId 多次 Open | Agent 幂等/generation 校验；MediaHub 订阅 ID 唯一；控制面冲突校验 |
@@ -388,7 +388,7 @@ PlatformAgentService::StartMediaSession(req)
 
 ## 7. 安全设计
 
-- **平台控制面 → framedag Management API**：使用服务账号 scoped API Key/JWT（建议新增 `platform:subscribe`、保留 `sessions:read`），TLS 校验；凭据存 `CredentialVault`/Worker 配置，拒绝在 Studio/日志/URI 暴露；审计两端记录。
+- **平台控制面 → framedag Edge API**：使用服务账号 scoped API Key/JWT（建议新增 `platform:subscribe`、保留 `sessions:read`），TLS 校验；凭据存 `CredentialVault`/Worker 配置，拒绝在 Studio/日志/URI 暴露；审计两端记录。
 - **MediaHub → PlatformAgent gRPC**：沿用 agents 内网部署；可复用/扩展 framedag TLS 配置，限制监听内网/防火墙白名单；校验 `platformMediaStreamId`/target 合法性，避免任意调用。若逐步加固所有 agent gRPC，可统一加内部 token/mTLS。
 - **PlatformAgent → MediaHub/音频/视频 Agent InternalClient**：使用现有 `InternalClient` TLS 参数（`useTls`/`tlsCaFile`，如 `InternalSource` 支持则透传；否则 Agent 侧配置默认 CA/证书）和 `TransportSecret` 机制（如部署启用）；不再需要 WHEP session JWT 或向 Portal 签发长期 token。
 - **最小权限**：平台服务账号只能读指定会话/流并创建/删除 platform 类型订阅；不能发布/删除会话/录制/其他订阅；Agent 仅接收 MediaHub 下发的 InternalSource，不直接监听公网；严格模式禁止本地直连采集绕过 framedag。
@@ -402,7 +402,7 @@ PlatformAgentService::StartMediaSession(req)
   - `platform_agent_sessions_active{state}`、`media_frames_video/audio_total`、`decode_errors_total`、`internal_client_disconnects_total`、`video_queue_depth`、`audio_queue_drops_total`、`av_skew_ms`、`keyframe_wait_ms`、`active_deployments`、load；
   - 关联字段：`platformMediaStreamId`、`framedagMediaSessionId`、`fromMediaStreamId`、`subId`、`agentId`、`generation`、`track`、`sessionId`。
 - 平台控制面：订阅创建/删除/重建计数与耗时、reconcile 结果、Agent 选择耗时、源解析延迟、严格模式拒绝计数；Studio 流详情显示“来源：FrameDAG 会话/流、Agent ID、订阅 ID、状态、最近帧、音画偏差、最后错误”。
-- framedag 侧：复用 subscription/agent metrics；Management API 审计日志记录平台订阅操作；MediaHub 日志记录 platform 分支调度/失败。
+- framedag 侧：复用 subscription/agent metrics；Edge API 审计日志记录平台订阅操作；MediaHub 日志记录 platform 分支调度/失败。
 - 日志级别与限流：不要逐帧打印；状态变化与秒级聚合；错误携带 error code 便于排障。
 
 ---
@@ -428,8 +428,8 @@ PlatformAgentService::StartMediaSession(req)
 ### 10.2 端到端
 
 1. framedag 全套（cluster_manager/media_hub/audio/video/webrtc/streaming-in 或 WHIP）启动 + `framedag_platform_agent` + 平台控制面；会话发布视频+音频；平台创建 framedag 流、启动订阅、部署 DAG → 收到帧/事件，音频进入 AudioSubscriber/pre-roll。
-2. 参考 framedag 现有 `framedag_recording_agent` / `framedag_streaming_agent` 的 `AddServerSideMediaSubscription` 机制验证 platform path；`platform` 订阅出现在 Management API 列表；DELETE 后 Agent 列表与 MediaStreamHub 资源清空。
-3. 故障注入：杀 Agent、杀 MediaHub、杀 Management API、杀发布者/音视频 Agent、断内部 TCP、重启控制面，验证 reconcile/重连/无重复订阅/无泄漏/状态正确；多部署共享同一流只开一个订阅。
+2. 参考 framedag 现有 `framedag_recording_agent` / `framedag_streaming_agent` 的 `AddServerSideMediaSubscription` 机制验证 platform path；`platform` 订阅出现在 Edge API 列表；DELETE 后 Agent 列表与 MediaStreamHub 资源清空。
+3. 故障注入：杀 Agent、杀 MediaHub、杀 Edge API、杀发布者/音视频 Agent、断内部 TCP、重启控制面，验证 reconcile/重连/无重复订阅/无泄漏/状态正确；多部署共享同一流只开一个订阅。
 4. 多输入/多视角 VGGT 两路 framedag 流共置同一 Agent，barrier 同步正常。
 5. 严格模式拒绝所有本地协议/直连节点；`local` 模式原测试全绿；Agent 无 cluster 配置时本地模式可用。
 6. 权限/脱敏/审计、OTA/版本兼容（旧 Agent 不识别 platform scope 等）、性能基准（1080p30 视频+48k 音频多路、fanout 零拷贝、端到端延迟/CPU/内存）。
@@ -446,7 +446,7 @@ PlatformAgentService::StartMediaSession(req)
 
 | 阶段 | 内容 | 依赖 |
 | --- | --- | --- |
-| Phase 0 | 抽 `framedag_engine_core`；冻结 `platform_agent.proto`；MediaHub/Management API 增加 `platform` 订阅类型与路由；Agent 骨架注册 Cluster Manager + 现有 WorkerService 双服务 | framedag 小改 + 平台重构 |
+| Phase 0 | 抽 `framedag_engine_core`；冻结 `platform_agent.proto`；MediaHub/Edge API 增加 `platform` 订阅类型与路由；Agent 骨架注册 Cluster Manager + 现有 WorkerService 双服务 | framedag 小改 + 平台重构 |
 | Phase 1 | `FramedagInternalMediaStreamIn` 视频通路（InternalClient + 复用 `FFmpegFrameDecoder`）→ MediaStreamHub；平台控制面 `FramedagControlClient` + source JSON/CRUD/start/stop/probe + Studio FrameDAG 源选择；单流视频推理跑通 | Phase 0 |
 | Phase 2 | 音频通路（`AudioDecoder` + `AudioFrame`/`AudioSubscriber`/pre-roll/FramePacket 可选音频）；故障恢复与 reconciler；placement 共置；多输入；严格模式 | Phase 1 |
 | Phase 3 | 平台管理面可选统一入口（framedag Portal 代理/注册）、音频算子 ABI/Python 扩展、事件桥接（`upstream_framedag_event`）、WatchMediaStreams 事件化 | Phase 2 |
@@ -460,7 +460,7 @@ PlatformAgentService::StartMediaSession(req)
 3. **控制面与 MediaHub 状态一致性**：MediaHub `m_mediaSubscriptions` 是内存态；reconciler 的第一版轮询间隔/清理边界、孤儿判断、多处并发启动的幂等策略需敲定；是否要给 MediaHub 增加订阅持久化/WatchMediaStreams。
 4. **InternalClient 音画时间戳**：当前 `Frame.timeStamp` 为 RTP 时间戳且内部协议无 capture wallclock；若业务需要严格音画同步/跨机精度，需评估在 framedag `Frame`/metadata/内部协议增加接收/采集时间戳（兼容扩展）。
 5. **调度与共置**：Cluster Manager 调度可能将不同流的会话分配到不同 Agent；必须由平台控制面 pin `targetAgentId` 并校验，Cluster Manager 仅作能力/负载参考或兜底；多输入部署共置与故障迁移策略需与产品确认。
-6. **本地组件边界**：严格模式是否允许 `test_pattern` 调试、设备发现是否仅用于向 framedag 导入（streaming-in/SIP）、平台控制面是否进一步嵌入 framedag Management API 统一管理，待确认。
+6. **本地组件边界**：严格模式是否允许 `test_pattern` 调试、设备发现是否仅用于向 framedag 导入（streaming-in/SIP）、平台控制面是否进一步嵌入 framedag Edge API 统一管理，待确认。
 7. **音频产品范围**：Agent 先承载音视频解码与 MediaStreamHub 音频缓存/订阅；音频-only 流与音频算子是否本期纳入 Phase 2/3 需确认。
 
 ---
@@ -474,12 +474,12 @@ PlatformAgentService::StartMediaSession(req)
   - `media_hub.proto` 扩展：`MediaSubscription.PlatformSubInfo`、`ServerMediaSubscriptionRequest.SubscribeInfo.platform_stream_id/agent_id/generation/options_json`。
   - `MediaHubService`：`AddServerSideMediaSubscription("platform")` 解析音视频 InternalSource、通过 Cluster Manager/直连地址定位 PlatformAgent 并下发媒体会话；`DeleteMediaSubscription` 回收；`MediaAgentBridge` 新增 `resolvePlatformAgent/startPlatformMediaSession/stopPlatformMediaSession`；支持 `--platform <addr>`/`[media].platform_address` 直连测试。
   - `ManagementApiServer`：新增 `/v1/sessions/:session/platform-sources`（POST/GET/GET :id/DELETE），透传 `platformMediaStreamId/targetAgentId/generation/options`。
-  - `scripts/start_framedag.sh`（framedag 媒体核心）+ `framedag-edge/scripts/start_edge.sh`（Portal + Management API + Console）：支持 `FRAMEDAG_BOOTSTRAP_API_KEY` 和可选 `FRAMEDAG_PLATFORM_AGENT_BIN` 启动/停止 Agent。
+  - `scripts/start_framedag.sh`（framedag 媒体核心）+ `framedag-edge/scripts/start_edge.sh`（Portal + Edge API + Console）：支持 `FRAMEDAG_BOOTSTRAP_API_KEY` 和可选 `FRAMEDAG_PLATFORM_AGENT_BIN` 启动/停止 Agent。
 - **framedag-platform 侧**
   - `services/platform_agent/framedag_platform_agent`：单进程同时注册 `FrameDAGWorkerService` + `PlatformAgent`，通过 `ClusterWorkerClient(purpose="platform")` 注册集群，复用平台插件/MediaStreamHub/DagExecutor。
   - `FramedagInternalMediaStreamIn`：使用 `framedag_base::InternalClient` 接收音视频压缩帧，复用 `FFmpegFrameDecoder`（I420→BGR8 ImageBuffer）与 `framedag_audio::AudioDecoder`（48k stereo S16 PCM），支持同源共享 InternalClient。
   - `MediaStreamHub`：新增外部 ingest 注册入口 `startMediaStreamWithIngest`、音频回调/计数、状态中的音频信息；原有本地 ingest 路径保持不变。
-  - 平台控制面：新增 `--framedag-management` / `--framedag-api-key` / `--media-input-policy`（环境变量 `FRAMEDAG_MGMT_URL` / `FRAMEDAG_MGMT_API_KEY` / `FRAMEDAG_MEDIA_INPUT_POLICY`）；`/v1/streams` 支持结构化 `source`（持久化于 `extra.framedag` 并回显 `source`）与 `protocol=framedag`；启动时调用 Management API 创建 `platform-sources` 订阅，停止/删除时删除订阅；`framedag_only` 下拒绝本地协议；部署不再对 framedag 流下发离线 `stream_config`，并按绑定流的 `workerId` 选择 Agent。
+  - 平台控制面：新增 `--framedag-management` / `--framedag-api-key` / `--media-input-policy`（环境变量 `FRAMEDAG_MGMT_URL` / `FRAMEDAG_MGMT_API_KEY` / `FRAMEDAG_MEDIA_INPUT_POLICY`）；`/v1/streams` 支持结构化 `source`（持久化于 `extra.framedag` 并回显 `source`）与 `protocol=framedag`；启动时调用 Edge API 创建 `platform-sources` 订阅，停止/删除时删除订阅；`framedag_only` 下拒绝本地协议；部署不再对 framedag 流下发离线 `stream_config`，并按绑定流的 `workerId` 选择 Agent。
   - 使用说明/复现脚本：`scripts/e2e_framedag_agent.sh`。
 
 ### 13.2 构建与实测（本机已验证）
@@ -494,7 +494,7 @@ cmake -S /home/laplaceliu/Source/laplaceliu/framedag-platform \
 cmake --build /home/laplaceliu/Source/laplaceliu/framedag-platform/build --target framedag_platform_agent
 ```
 
-实测端到端脚本结果（实际运行 framedag 11 个服务 + platform agent + platform control plane，经 Management API 创建会话/streaming-in 推送 VP8+Opus 文件，平台启动 framedag 源订阅并部署 `cv.preprocess → cv.threshold_contour`）：
+实测端到端脚本结果（实际运行 framedag 11 个服务 + platform agent + platform control plane，经 Edge API 创建会话/streaming-in 推送 VP8+Opus 文件，平台启动 framedag 源订阅并部署 `cv.preprocess → cv.threshold_contour`）：
 
 ```text
 [5/8] stream online: online 320 x 240

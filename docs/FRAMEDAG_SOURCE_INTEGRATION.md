@@ -89,7 +89,7 @@
 
 | 方案 | 优点 | 缺点 | 结论 |
 | --- | --- | --- | --- |
-| A. 复用 framedag Portal WHEP (`POST /whep/{session}?stream={id}`，会话 JWT) | framedag 无需改动；标准协议；现有 `WhepMediaStreamIn` 可扩展；支持音频 SDP | 平台伪装成 viewer 端点；流选择/拓扑变化需自行轮询 Management API；Portal 的 `WhipWhepResource` 在内存中，进程崩溃可能遗留资源；无服务端事件与断点恢复；现有客户端只支持 H.264/VP8 视频 | **Phase 1 / 兼容回退**：让平台立即能接入当前 framedag；补齐音频与流选择 |
+| A. 复用 framedag Portal WHEP (`POST /whep/{session}?stream={id}`，会话 JWT) | framedag 无需改动；标准协议；现有 `WhepMediaStreamIn` 可扩展；支持音频 SDP | 平台伪装成 viewer 端点；流选择/拓扑变化需自行轮询 Edge API；Portal 的 `WhipWhepResource` 在内存中，进程崩溃可能遗留资源；无服务端事件与断点恢复；现有客户端只支持 H.264/VP8 视频 | **Phase 1 / 兼容回退**：让平台立即能接入当前 framedag；补齐音频与流选择 |
 | B. 经 framedag MediaStreaming Agent 转 RTSP/RTMP/HLS/FLV 再 FFmpeg 拉流 | 平台几乎零改动；音频易带出 | 转封装/可能转码增加延迟与 CPU；需要额外代理会话；无帧级源事件/租约；并非 framedag 原生媒体出口 | **不推荐为主路径**；仅作为外部旧设备/第三方系统兼容手段 |
 | C. framedag 新增 server-side media egress（Source Gateway + 新订阅类型） | 直接复用 framedag 内部 `AddServerSideMediaSubscription` 机制（类似 Recording/MediaStreaming）；音视频原始压缩帧直出、无需转码；可做租约、幂等、事件、恢复、关键帧请求 | 需要改动 framedag：新服务/协议 + MediaHub 新订阅类型 | **目标态生产路径** |
 
@@ -107,7 +107,7 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
     - `{"kind":"endpoint","endpointId":"..."}` 或 `{"kind":"owner","owner":"..."}`：按发布者身份跟踪其 forward 流（重连后自动重新解析到新 streamId）。
     - `{"kind":"mixed"}`：订阅会话混合流。
   - `trackSelection`：`{video:true, audio:true}` 与编解码偏好。
-- `FramedagMediaStreamIn` 通过 `ResolveSource`/`ListSources`（gateway）或 Management API `GET /v1/sessions/:session/media-streams` + `GetMediaStreams`（WHEP 阶段）解析出当前 `streamId`、轨道列表与编解码；缓存解析结果，并在流事件/轮询发现变化时重订。
+- `FramedagMediaStreamIn` 通过 `ResolveSource`/`ListSources`（gateway）或 Edge API `GET /v1/sessions/:session/media-streams` + `GetMediaStreams`（WHEP 阶段）解析出当前 `streamId`、轨道列表与编解码；缓存解析结果，并在流事件/轮询发现变化时重订。
 - 平台持久化 `selector` 与最近一次解析结果（`resolvedMediaStreamId`、轨道摘要、解析时间），解析结果不参与用户期望状态判定，只用于诊断/快速恢复。
 
 ### ADR-04：视频保持现有丢帧语义，音频独立队列不被视频背压阻塞
@@ -139,7 +139,7 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
 | `source_gateway.proto` | `source/protos/` | 控制面 API + 媒体流 API 契约 |
 | MediaHub 扩展 | `source/agent/media_hub/` | `AddServerSideMediaSubscription` 支持新 `serverSubType="platform"`（或 `"egress"`）；沿用 MediaStreaming/Recording 相同的内部订阅机制；`DeleteMediaSubscription` 时释放并通知 gateway |
 | InternalClient 复用 | `source/core` / internal | gateway 作为内部客户端连接 MediaHub 的内部分发端口，接收压缩视频帧与音频帧（含时间戳/格式/附加信息）；不经过 Portal WHEP/端点路径 |
-| 认证/审计 | `frame management_api`/auth 库 | 为 gateway 增加 scoped API Key 校验或内部 mTLS；记录源订阅审计 |
+| 认证/审计 | `frame edge_api`/auth 库 | 为 gateway 增加 scoped API Key 校验或内部 mTLS；记录源订阅审计 |
 
 > 说明：framedag 现有 `MediaStreamingAgentService` / Recording Agent 已展示如何通过 `AddServerSideMediaSubscription` 获得 `InternalSource{ip,port}` 再用 `InternalClient` 接收 `Frame`，gateway 应复用该模式，避免直接解析 MediaHub 私有状态。`Frame` 包含 `format`、`timeStamp`、`additionalInfo.audio` 与压缩/解码格式（H264/H265/VP8/VP9/AV1/Opus/PCMU/PCMA/PCM_48000_2 等），可作为透传基础。
 
@@ -147,7 +147,7 @@ framedag 中 `MediaSession -> MediaStream -> Track` 的 `streamId` 在发布者�
 
 | 模块 | 变更 |
 | --- | --- |
-| `services/control_plane/FramedagSourceClient.{h,cpp}` | 访问 framedag Management API / Source Gateway 的管理客户端：实例健康、会话/流列表、源校验、token 签发（WHEP 过渡期） |
+| `services/control_plane/FramedagSourceClient.{h,cpp}` | 访问 framedag Edge API / Source Gateway 的管理客户端：实例健康、会话/流列表、源校验、token 签发（WHEP 过渡期） |
 | `ControlPlaneConfig` | framedag 实例注册表（可配置文件或新增 SQLite 表）：`id`、`displayName`、`gatewayEndpoint`、`managementEndpoint`、`portalEndpoint`、`region/zone`、`tls`、`authMode`、`capabilities`；密钥只存环境/密钥文件/CredentialVault |
 | `ControlPlaneServer` | 新增 `/v1/framedag/instances`、`/v1/framedag/sources` 发现代理；扩展 `/v1/streams` 校验与 `source` 字段；严格模式拒绝本地协议；probe 传递源描述；删除/停止时释放上游会话（由 Worker 执行） |
 | `MetadataStore` | `streams` 表新增 `source_json`（或 `framedag_source_json`）与 `source_status_json`；迁移兼容旧行；`auth` 仍走 `CredentialVault` 加密；脱敏输出不泄露 token |
@@ -287,13 +287,13 @@ SourceEvent {
   - 固定 stream 选择器包含 `streamId`；`endpoint/owner/mixed` 不包含临时 streamId，因此上游重连后 `sourceKey` 不变。
   - 可用明文 `framedag:<instanceId>:<sessionId>:<selector>` 作为日志键（不含秘密）。
 - **Worker 内去重**：`MediaStreamHub` 增加 `IngestPool`：以 `sourceKey + trackDigest` 为键共享一个上游 `FramedagMediaStreamIn`，多个平台 `Session` 引用计数；停止最后一个引用时才关闭租约。控制面同时对两个平台流绑定同一 `sourceKey` 给出提示/冲突校验（若媒体/轨道配置不同则拒绝或要求显式别名）。
-- 凭据：`auth.bearerToken` 或 mTLS 私钥等只允许存在于 `CredentialVault` 加密的 `auth_json` 或 Worker 本地密钥文件/环境变量；控制面对外响应沿用 `hasAuth` + 脱敏；`extra`/URI/日志禁止携带长期密钥。WHEP 过渡期的短期会话 JWT 由 Worker 用服务凭据向 Management API 交换，或控制面预签发（TTL 默认 600s，Worker 负责续签/重连），不在数据库持久化。
+- 凭据：`auth.bearerToken` 或 mTLS 私钥等只允许存在于 `CredentialVault` 加密的 `auth_json` 或 Worker 本地密钥文件/环境变量；控制面对外响应沿用 `hasAuth` + 脱敏；`extra`/URI/日志禁止携带长期密钥。WHEP 过渡期的短期会话 JWT 由 Worker 用服务凭据向 Edge API 交换，或控制面预签发（TTL 默认 600s，Worker 负责续签/重连），不在数据库持久化。
 
 ### 5.3 平台控制面 API 设计
 
 1. **实例管理/发现（代理）**
    - `GET /v1/framedag/instances`：返回已配置实例及健康摘要（不返回密钥）。
-   - `GET /v1/framedag/instances/:id/health`：调用 gateway/Management API 健康检查，带缓存与超时。
+   - `GET /v1/framedag/instances/:id/health`：调用 gateway/Edge API 健康检查，带缓存与超时。
    - `GET /v1/framedag/instances/:id/sessions` / `GET .../sessions/:session/media-streams`：代理 framedag 会话/流/轨道列表，供 Studio 选择与预校验；返回字段归一化为平台 `SourceDescriptor`，不暴露 framedag 内部管理 token。
    - 权限：`streams:read` 查看；`streams:write` 导入/创建。
 
@@ -439,7 +439,7 @@ MediaStreamHub：
 
 无需 framedag 改动即可先落地：
 
-1. 控制面 `FramedagSourceClient` 调 Management API：
+1. 控制面 `FramedagSourceClient` 调 Edge API：
    - 会话/流发现：`GET /v1/sessions/:session/media-streams`（或 MediaHub `GetMediaStreams` 代理），获取 `streamId`、tracks、codec/分辨率等。
    - 会话 JWT：`POST /v1/sessions/:session/tokens`，使用平台上服务账号（需要 `tokens:create` scope）；在 framedag 会话中为平台创建 `subscribe-only` 角色（publish 禁用、subscribe 音视频允许），降低权限。
    - WHEP URL：`{portal}/whep/{session}?stream={resolvedMediaStreamId}`；`Authorization: Bearer <sessionJwt>`；DELETE `/whep/resource/{id}` 释放（`WhepMediaStreamIn` 已有 DELETE 逻辑）。
@@ -593,7 +593,7 @@ IDLE
 | 阶段 | 内容 | 依赖 | 交付价值 |
 | --- | --- | --- | --- |
 | Phase 0 | 冻结契约与配置模型：`source_json`、`FramedagSourceConfig`、Proto 扩展、Worker 能力上报、`framedag_only` 策略骨架、Studio 只读源模型 | 仅平台 | 类型/接口稳定，后续可并行 |
-| Phase 1 | 平台侧 WHEP 通道：`FramedagSourceClient`（Management API 发现+token）、`WhepMediaStreamIn` 音频/流选择扩展、`FramedagMediaStreamIn(WhepTransport)`、音频解码/MediaStreamHub 音频订阅/pre-roll、probe/UI | 现有 framedag Portal/Management API（可加 Portal WHEP TTL 兜底） | 立即以 framedag 为唯一源跑通视频+音频；无 framedag 大改 |
+| Phase 1 | 平台侧 WHEP 通道：`FramedagSourceClient`（Edge API 发现+token）、`WhepMediaStreamIn` 音频/流选择扩展、`FramedagMediaStreamIn(WhepTransport)`、音频解码/MediaStreamHub 音频订阅/pre-roll、probe/UI | 现有 framedag Portal/Edge API（可加 Portal WHEP TTL 兜底） | 立即以 framedag 为唯一源跑通视频+音频；无 framedag 大改 |
 | Phase 2 | framedag `Source Gateway`：新增服务/协议与 MediaHub `platform` 订阅类型、租约/幂等/事件/关键帧请求、平台 `GatewayTransport`、`IngestPool` 去重、指标与故障恢复 | framedag + 平台 | 目标生产路径：高可靠、低开销、可观测、音视频直出 |
 | Phase 3 | 音频算子 ABI/Python SDK、音视频事件/pre-roll 片段、平台设备发现一键上架 framedag（`streaming-ins`）、`upstream_framedag_event` 事件桥接 | 平台 + framedag | 完整音视频智能分析闭环 |
 

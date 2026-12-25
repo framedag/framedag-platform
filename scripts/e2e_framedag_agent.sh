@@ -24,7 +24,7 @@ export FRAMEDAG_BUILD_DIR="${FRAMEDAG_BUILD}"
 export FRAMEDAG_IP="127.0.0.1"
 export FRAMEDAG_PID_DIR="$(mktemp -d /tmp/framedag-agent-e2e-pid.XXXXXX)"
 export FRAMEDAG_LOG_DIR="${FRAMEDAG_PID_DIR}/logs"
-export FRAMEDAG_DB_PATH="${FRAMEDAG_PID_DIR}/framedag_management.db"
+export FRAMEDAG_DB_PATH="${FRAMEDAG_PID_DIR}/framedag_edge.db"
 export FRAMEDAG_RECORDING_DIR="${FRAMEDAG_PID_DIR}/recordings"
 E2E_BASE="${FRAMEDAG_E2E_PORT_BASE:-$((30000 + ($$ % 20000)))}"
 export FRAMEDAG_CLUSTER_PORT=$((E2E_BASE + 0))
@@ -36,7 +36,7 @@ export FRAMEDAG_RECORDING_PORT=$((E2E_BASE + 5))
 export FRAMEDAG_STREAMING_PORT=$((E2E_BASE + 6))
 export FRAMEDAG_SIP_GRPC_PORT=$((E2E_BASE + 8))
 export FRAMEDAG_SIP_UDP_PORT=$((E2E_BASE + 9))
-export FRAMEDAG_MGMT_PORT=$((E2E_BASE + 10))
+export FRAMEDAG_EDGE_API_PORT=$((E2E_BASE + 10))
 export FRAMEDAG_PORTAL_PORT=$((E2E_BASE + 11))
 export FRAMEDAG_PLATFORM_AGENT_PORT=$((E2E_BASE + 12))
 export FRAMEDAG_BOOTSTRAP_API_KEY="framedag_sk_e2e.0123456789abcdef0123456789abcdef"
@@ -76,7 +76,7 @@ echo "[2/8] Starting framedag media core + framedag-edge + framedag_platform_age
 bash "${FRAMEDAG_ROOT}/scripts/start_framedag.sh" start >/dev/null
 FRAMEDAG_EDGE_BUILD_DIR="${FRAMEDAG_EDGE_BUILD}" bash "${FRAMEDAG_EDGE_ROOT}/scripts/start_edge.sh" start >/dev/null
 for i in $(seq 1 40); do
-  if curl -fsS -m 1 "http://127.0.0.1:${FRAMEDAG_MGMT_PORT}/health" >/dev/null 2>&1; then break; fi
+  if curl -fsS -m 1 "http://127.0.0.1:${FRAMEDAG_EDGE_API_PORT}/health" >/dev/null 2>&1; then break; fi
   sleep 0.25
 done
 sleep 1
@@ -89,7 +89,7 @@ echo "[3/8] Starting platform control plane (framedag_only)"
 "${CP_BIN}" --host 127.0.0.1 --port "${CP_PORT}" \
   --grpc-host 127.0.0.1 --grpc-port "${CP_GRPC_PORT}" \
   --data-dir "${CP_DATA_DIR}" --admin-user admin --admin-password e2e-pass \
-  --framedag-management "http://127.0.0.1:${FRAMEDAG_MGMT_PORT}" \
+  --framedag-management "http://127.0.0.1:${FRAMEDAG_EDGE_API_PORT}" \
   --framedag-api-key "${FRAMEDAG_BOOTSTRAP_API_KEY}" \
   --media-input-policy framedag_only \
   >"${FRAMEDAG_PID_DIR}/platform_cp.log" 2>&1 &
@@ -101,7 +101,7 @@ done
 sleep 1
 
 KEY="${FRAMEDAG_BOOTSTRAP_API_KEY}"
-MGMT="http://127.0.0.1:${FRAMEDAG_MGMT_PORT}"
+MGMT="http://127.0.0.1:${FRAMEDAG_EDGE_API_PORT}"
 CP="http://127.0.0.1:${CP_PORT}"
 SESSION_JSON="$(curl -fsS -m 10 -H "Authorization: Bearer ${KEY}" -H 'Content-Type: application/json' \
   -d '{"name":"e2e-session"}' "${MGMT}/v1/sessions")"
