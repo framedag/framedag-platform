@@ -1,3 +1,6 @@
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """Example user-defined Python image algorithm node for FrameDAG.
 
 Drop .py files like this into a directory and configure a `python.custom_op`

@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,

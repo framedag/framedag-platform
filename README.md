@@ -72,12 +72,12 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
-如需训练工作流和 `torch.*` LibTorch 推理节点（默认自动探测 `/home/laplaceliu/Source/libtorch`）：
+如需训练工作流和 `torch.*` LibTorch 推理节点（默认自动探测 `/path/to/libtorch`）：
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DFRAMEDAG_ENABLE_LIBTORCH=ON \
-  -DFRAMEDAG_LIBTORCH_DIR=/home/laplaceliu/Source/libtorch
+  -DFRAMEDAG_LIBTORCH_DIR=/path/to/libtorch
 cmake --build build -j$(nproc)
 ```
 
@@ -266,3 +266,12 @@ FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱自定义算子�
 | `FRAMEDAG_OIDC_CLIENT_ID` | 可选 OIDC Client ID | — |
 
 GB/T 28181 SIP 服务默认关闭，需显式 `--gb28181-enable` 并配置 `--gb28181-password`（或 `FRAMEDAG_GB28181_PASSWORD`）。相关 CLI：`--gb28181-enable`、`--gb28181-disable`、`--gb28181-host`、`--gb28181-port`、`--gb28181-sip-id`、`--gb28181-realm`、`--gb28181-password`、`--gb28181-auto-adopt`。
+
+## 许可证
+
+Apache-2.0（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)）。
+
+- 第三方组件与依赖许可证汇总：见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **基础模型与演示数据不适用 Apache-2.0**：VGGT-1B checkpoint 为 CC-BY-NC-4.0（仅非商业用途，不随仓库分发），SlimSAM/SAM 权重遵循各自模型卡/上游许可，MV4DBench 演示片段为 CC-BY-4.0，D-NeRF 演示片段遵循 ModelScope 数据集许可（Apache-2.0）；详见 [`examples/foundation_models/NOTICE.md`](examples/foundation_models/NOTICE.md)。
+- **FFmpeg / libnice / GLib**：本仓库动态链接系统库；二进制分发请使用 LGPL-only FFmpeg（`--disable-gpl`，不含 libx264/libx265），并随分发附带 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 及 LGPL 许可文本。
+- **可选专有依赖**：TensorRT / CUDA 为 NVIDIA 专有许可，须由用户自行安装，不得随 FrameDAG 分发；OpenVINO 为 Apache-2.0，LibTorch 为 BSD-3-Clause，ONNX Runtime 为 MIT。

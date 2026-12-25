@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 export function BrandMark({ className = 'h-7 w-7' }: { className?: string }) {
   return (
     <svg viewBox="0 0 64 64" className={className} role="img" aria-label="FrameDAG">

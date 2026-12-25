@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """Run the external 4DGS example configs end-to-end and copy demo outputs.
 
 Usage (from the repository root):

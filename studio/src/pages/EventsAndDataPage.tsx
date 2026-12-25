@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Check, Cuboid, Download, Flag, Gauge, Play, PlusCircle, RefreshCw, Send, Trash2, Webhook, X } from 'lucide-react'
 import { toast } from 'sonner'

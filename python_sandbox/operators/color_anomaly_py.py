@@ -1,3 +1,6 @@
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """Color anomaly detector implemented purely in NumPy (zero-copy SHM)."""
 from __future__ import annotations
 

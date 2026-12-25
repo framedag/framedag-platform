@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 export interface AuthUser {
   id: string
   username: string

@@ -1,3 +1,6 @@
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """VGGT multi-view 3D reconstruction operator.
 
 Buffers ``num_frames`` frames from the DAG stream, runs the VGGT-1B vision

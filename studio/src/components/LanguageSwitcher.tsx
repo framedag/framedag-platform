@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 import { Languages } from 'lucide-react'
 
 import { useI18n, type Locale } from '@/i18n/I18nContext'

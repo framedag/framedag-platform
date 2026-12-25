@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """Prepare frame clips and camera files for the FrameDAG 4DGS demos.
 
 Sources (both are public benchmark datasets used by dynamic 3DGS / 4DGS papers):

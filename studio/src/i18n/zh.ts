@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 // Simplified Chinese translations keyed by the English source copy.
 // Keys must exactly match the strings passed to t(...) in components.
 export const zh: Record<string, string> = {

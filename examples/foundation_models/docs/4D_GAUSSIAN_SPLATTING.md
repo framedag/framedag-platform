@@ -297,4 +297,4 @@ uv pip install --python /opt/framedag-python/bin/python \
 3. **相机依赖**：真实数据需要相机位姿；`pose_mode="vggt"` 虽已接入但动态场景下 VGGT 位姿/尺度仍可能不稳，
    生产建议使用标定文件或 COLMAP / 数据集自带 poses。
 4. **资源**：`gsplat` 需要 CUDA；更高分辨率/更多高斯会显著增加显存与时间；测试无 GPU 时自动跳过。
-5. **数据许可**：MV4DBench 为 CC-BY-4.0；D-NeRF 数据集请遵循其原始发布许可；仅提交了演示所需的小片段。
+5. **数据许可**：MV4DBench 为 CC-BY-4.0（需署名 MV4DBench / SnoopyFan）；D-NeRF `bouncingballs` 片段来自 ModelScope `Damo_XR_Lab/D_NeRF_Dataset`（数据集元数据声明 Apache-2.0），仓库仅提交演示所需小片段；派生输出同受原始数据许可约束。完整来源、署名与许可说明见 [`../NOTICE.md`](../NOTICE.md)。

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """End-to-end training workflow test: dataset -> LibTorch trainer -> model -> torch.classifier."""
 
 import base64

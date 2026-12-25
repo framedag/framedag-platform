@@ -1,3 +1,6 @@
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """SAM (Segment Anything) prompt-based segmentation operator.
 
 This operator runs exported SAM ONNX models through ONNX Runtime:

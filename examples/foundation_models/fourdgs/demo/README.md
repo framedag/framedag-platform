@@ -6,9 +6,11 @@ dependencies. The demo configs target `python.custom_op`; the operator source
 lives in `examples/foundation_models/operators/fourdgs_reconstruct_py.py`.
 
 - `inputs/single_view_bouncingballs.mp4` + `..._cameras.json`: 16-frame monocular clip generated from the
-  D-NeRF `bouncingballs` benchmark (ModelScope `Damo_XR_Lab/D_NeRF_Dataset`).
+  D-NeRF `bouncingballs` benchmark (ModelScope `Damo_XR_Lab/D_NeRF_Dataset`, dataset metadata declares Apache-2.0;
+  original work by the D-NeRF authors).
 - `inputs/multi_view_rabbit_az{000,090,180,270}.mp4` + `..._meta.json`: 4 synchronized views copied from
-  MV4DBench `rabbit_rigged` (`SnoopyFan/MV4DBench`, CC-BY-4.0).
+  MV4DBench `rabbit_rigged` (`SnoopyFan/MV4DBench`, CC-BY-4.0; attribution: MV4DBench / SnoopyFan).
+- Dataset attribution, licenses and derived-output constraints: see [`../../NOTICE.md`](../../NOTICE.md).
 - `configs/`: `python.custom_op` configs (`operator = fourdgs_reconstruct_py`, algorithm settings under `params`).
 - `outputs/`: committed demo outputs (PLY/GLB, `framedag.4dgs.v1` JSON, cameras, preview MP4, contact sheet,
   event JSON) produced by the demo runner script.

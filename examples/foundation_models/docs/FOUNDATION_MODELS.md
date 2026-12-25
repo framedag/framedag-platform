@@ -123,6 +123,14 @@ ModelScope as `facebook/VGGT-1B`. The original checkpoint license is
 CC-BY-NC-4.0 (non-commercial); see the upstream VGGT README for commercial-use
 checkpoint options.
 
+> **License warning:** VGGT-1B weights are non-commercial (CC-BY-NC-4.0) and
+> are not bundled in this repository. Do not redistribute them with commercial
+> products. The `facebookresearch/vggt` reference repository updated its license
+> in July 2025 to permit commercial use (excluding military applications); pin
+> and review the exact commit's LICENSE before use. See
+> [`../NOTICE.md`](../NOTICE.md) for the full provenance and licensing summary
+> of SAM/SlimSAM, VGGT and the 4DGS demo datasets.
+
 ## Runtime environment installation
 
 The default system Python only has NumPy. Install a dedicated Python

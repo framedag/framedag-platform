@@ -1,3 +1,7 @@
+// Copyright (C) <2026> FrameDAG Platform
+//
+// SPDX-License-Identifier: Apache-2.0
+
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Hls from 'hls.js'
 import { CheckCircle2, Film, Play, Plus, RefreshCw, Scissors, Square, Trash2 } from 'lucide-react'

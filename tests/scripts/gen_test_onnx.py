@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 """Generate valid minimal ONNX (IR v8, opset 17) test models without external pip deps.
 
 Produces:

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) <2026> FrameDAG Platform
+# SPDX-License-Identifier: Apache-2.0
+
 # End-to-end integration test:
 #   framedag platform-source subscription -> framedag_platform_agent -> MediaStreamHub -> DAG -> events
 # Uses dedicated loopback ports and temporary data/pid dirs.

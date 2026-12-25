@@ -2,5 +2,6 @@
 name = "framedag-sandbox"
 version = "0.1.0"
 description = "Isolated Python operator sandbox for FrameDAG (UDS + POSIX SHM zero-copy)"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
