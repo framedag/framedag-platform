@@ -49,6 +49,10 @@ export function ModelsPage() {
         await uploadModel({
           name: file.name,
           task: 'detect',
+          framework: 'onnx',
+          runtime: 'onnxruntime',
+          device: 'cpu',
+          precision: 'fp32',
           contentBase64: b64,
         })
         toast.success(t('Model uploaded: {name}', { name: file.name }))
