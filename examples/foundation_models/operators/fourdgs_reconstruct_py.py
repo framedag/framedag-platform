@@ -1210,17 +1210,28 @@ def _write_video(path: str, frames_rgb: List[np.ndarray], fps: int) -> bool:
     try:
         import imageio.v2 as imageio
 
-        with imageio.get_writer(
-            path,
-            fps=int(fps),
-            codec="libx264",
-            quality=8,
-            macro_block_size=1,
-            pixelformat="yuv420p",
-        ) as writer:
-            for fr in frames_rgb:
-                writer.append_data(np.ascontiguousarray(fr))
-        return True
+        # Prefer LGPL/permissive encoders. libx264 is GPL and only used when
+        # explicitly opted in via FRAMEDAG_ALLOW_GPL_ENCODERS=1.
+        codecs = []
+        gpl = os.environ.get("FRAMEDAG_ALLOW_GPL_ENCODERS", "").lower()
+        if gpl in ("1", "true", "yes", "on"):
+            codecs.append("libx264")
+        codecs.extend(["libopenh264", "mpeg4"])
+        for codec in codecs:
+            try:
+                with imageio.get_writer(
+                    path,
+                    fps=int(fps),
+                    codec=codec,
+                    quality=8,
+                    macro_block_size=1,
+                    pixelformat="yuv420p",
+                ) as writer:
+                    for fr in frames_rgb:
+                        writer.append_data(np.ascontiguousarray(fr))
+                return True
+            except Exception:
+                continue
     except Exception:
         pass
     try:

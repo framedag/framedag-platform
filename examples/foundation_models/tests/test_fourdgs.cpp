@@ -35,6 +35,14 @@ bool gpuAvailable() {
     return std::filesystem::exists("/dev/nvidia0");
 }
 
+bool envFlag(const char* key) {
+    const char* v = std::getenv(key);
+    if (!v || !*v) return false;
+    const std::string s(v);
+    return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "YES" ||
+           s == "on" || s == "ON";
+}
+
 std::string absPath(const std::string& rel) {
     std::filesystem::path p(rel);
     if (p.is_absolute()) return p.string();
@@ -208,6 +216,10 @@ void verifyCommonArtifacts(const nlohmann::json& ann, const std::string& mode, i
 } // namespace
 
 TEST(FourDGSTest, SingleViewBouncingBallsRealInference) {
+    if (!envFlag("FRAMEDAG_ENABLE_RESEARCH_MODELS")) {
+        GTEST_SKIP() << "External 4DGS example tests are gated; set "
+                        "FRAMEDAG_ENABLE_RESEARCH_MODELS=1 to run them";
+    }
     if (!gpuAvailable() || !std::filesystem::exists(demoRoot() / "configs" /
                                                     "single_view_dnerf_bouncingballs.json")) {
         GTEST_SKIP() << "4DGS demo inputs or CUDA GPU unavailable";
@@ -223,6 +235,10 @@ TEST(FourDGSTest, SingleViewBouncingBallsRealInference) {
 }
 
 TEST(FourDGSTest, MultiViewRabbitRealInference) {
+    if (!envFlag("FRAMEDAG_ENABLE_RESEARCH_MODELS")) {
+        GTEST_SKIP() << "External 4DGS example tests are gated; set "
+                        "FRAMEDAG_ENABLE_RESEARCH_MODELS=1 to run them";
+    }
     if (!gpuAvailable() || !std::filesystem::exists(demoRoot() / "configs" /
                                                     "multi_view_mv4d_rabbit.json")) {
         GTEST_SKIP() << "4DGS demo inputs or CUDA GPU unavailable";

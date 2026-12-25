@@ -130,6 +130,11 @@ checkpoint options.
 > and review the exact commit's LICENSE before use. See
 > [`../NOTICE.md`](../NOTICE.md) for the full provenance and licensing summary
 > of SAM/SlimSAM, VGGT and the 4DGS demo datasets.
+>
+> Optional example tests are OFF by default (`-DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON`);
+> they are additionally gated at runtime by `FRAMEDAG_ENABLE_RESEARCH_MODELS=1`, and
+> the VGGT test requires `FRAMEDAG_ACCEPT_NONCOMMERCIAL_MODELS=1`. Commercial
+> builds must not enable these gates.
 
 ## Runtime environment installation
 

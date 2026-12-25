@@ -56,8 +56,21 @@ runtime, node schema, core Python package or default CTest suite.
    ```bash
    cmake -S . -B build -G Ninja -DFRAMEDAG_ENABLE_FOUNDATION_EXAMPLES_TESTS=ON
    cmake --build build -j$(nproc)
-   ctest --test-dir build -L examples --output-on-failure
+   # External model tests are additionally gated at runtime:
+   FRAMEDAG_ENABLE_RESEARCH_MODELS=1 \
+     ctest --test-dir build -L examples --output-on-failure
    ```
 
+   VGGT-1B weights are CC-BY-NC-4.0 (non-commercial). Enabling the VGGT test
+   additionally requires `FRAMEDAG_ACCEPT_NONCOMMERCIAL_MODELS=1`, confirming
+   non-commercial/research use only. Commercial builds/CI must leave both
+   variables unset and exclude this directory from the release.
+
 Model weights/datasets are not included here; download instructions and data
-licenses are in the per-example docs.
+licenses are in the per-example docs, [`NOTICE.md`](NOTICE.md) and the
+repository-level `LICENSES/` directory. Demo inputs can be regenerated or
+verified with:
+```bash
+python examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py --download
+python examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py --verify-only
+```

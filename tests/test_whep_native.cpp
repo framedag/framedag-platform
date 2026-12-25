@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iomanip>
 #include <memory>
@@ -39,6 +40,26 @@ namespace {
 
 using namespace framedag_test;
 using namespace std::chrono_literals;
+
+bool gplEncodersAllowed() {
+    const char* v = std::getenv("FRAMEDAG_ALLOW_GPL_ENCODERS");
+    if (!v || !*v) return false;
+    const std::string s(v);
+    return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "YES" ||
+           s == "on" || s == "ON";
+}
+
+const AVCodec* findH264Encoder() {
+    if (const AVCodec* enc = avcodec_find_encoder_by_name("libopenh264")) {
+        return enc;
+    }
+    if (gplEncodersAllowed()) {
+        if (const AVCodec* enc = avcodec_find_encoder_by_name("libx264")) {
+            return enc;
+        }
+    }
+    return nullptr;
+}
 
 struct AvCodecContextDeleter {
     void operator()(AVCodecContext* p) const noexcept {
@@ -142,7 +163,7 @@ std::vector<std::string> parseCandidates(const std::string& sdp) {
 }
 
 std::vector<uint8_t> encodeOneH264Idr(int w, int h) {
-    const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_H264);
+    const AVCodec* enc = findH264Encoder();
     if (!enc) return {};
     AVCodecContext* rawCtx = avcodec_alloc_context3(enc);
     if (!rawCtx) return {};
@@ -240,7 +261,8 @@ TEST(WhepNativeTest, LoopbackWhepIceDtlsSrtpH264EndToEnd) {
     auto h264Frame = encodeOneH264Idr(160, 120);
     auto nalus = splitAnnexBNalus(h264Frame);
     if (nalus.empty()) {
-        GTEST_SKIP() << "libx264 encoder unavailable in FFmpeg build";
+        GTEST_SKIP() << "No H.264 encoder available (install libopenh264 or set "
+                        "FRAMEDAG_ALLOW_GPL_ENCODERS=1 to permit libx264 in tests)";
     }
 
     ASSERT_EQ(srtp_init(), srtp_err_status_ok);

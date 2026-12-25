@@ -41,6 +41,10 @@ jobs:
           cmake --build build -j"$(nproc)"
 
       - name: Run CTest suite
+        env:
+          # Test-only: synthetic H.264 fixtures may use libx264 from Ubuntu FFmpeg.
+          # Production/distributed binaries must use an LGPL-only FFmpeg build.
+          FRAMEDAG_ALLOW_GPL_ENCODERS: "1"
         run: ctest --test-dir build --output-on-failure --timeout 120
 
   sanitizers:
@@ -85,4 +89,39 @@ jobs:
         env:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          FRAMEDAG_ALLOW_GPL_ENCODERS: "1"
         run: ctest --test-dir build-asan --output-on-failure --timeout 150
+
+  license-and-sbom:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install REUSE
+        run: python -m pip install reuse
+
+      - name: REUSE lint
+        run: reuse lint
+
+      - name: Verify license notice bundle
+        run: ./scripts/package-notices.sh --check
+
+      - name: Verify demo input checksums
+        run: python3 examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py --verify-only
+
+      - name: Generate SBOM (Syft)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom-root.cdx.json
+          artifact-name: framedag-platform-sbom
+
+      - name: License policy check
+        run: python3 scripts/license_policy.py sbom-root.cdx.json

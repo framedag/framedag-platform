@@ -27,6 +27,16 @@ std::string envOr(const char* key, const std::string& fallback) {
     return (v && *v) ? std::string(v) : fallback;
 }
 
+bool envFlag(const char* key) {
+    const char* v = std::getenv(key);
+    if (!v || !*v) return false;
+    const std::string s(v);
+    return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "YES" ||
+           s == "on" || s == "ON";
+}
+
+bool researchModelsEnabled() { return envFlag("FRAMEDAG_ENABLE_RESEARCH_MODELS"); }
+
 std::string operatorDir() {
     return (std::filesystem::path(FRAMEDAG_SOURCE_DIR) / "examples" / "foundation_models" /
             "operators")
@@ -36,6 +46,10 @@ std::string operatorDir() {
 } // namespace
 
 TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
+    if (!researchModelsEnabled()) {
+        GTEST_SKIP() << "External foundation-model example tests are gated; set "
+                        "FRAMEDAG_ENABLE_RESEARCH_MODELS=1 to run them";
+    }
     const std::string modelDir = envOr("FRAMEDAG_SAM_MODEL_DIR", "/opt/framedag-models/slimsam");
     if (!std::filesystem::exists(modelDir + "/vision_encoder.onnx") ||
         !std::filesystem::exists(modelDir + "/prompt_encoder_mask_decoder.onnx")) {
@@ -119,6 +133,15 @@ TEST(FoundationModelsTest, SamSegmentPromptBoxRealInference) {
 }
 
 TEST(FoundationModelsTest, VggtTwoViewReconstructionRealInference) {
+    if (!researchModelsEnabled()) {
+        GTEST_SKIP() << "External foundation-model example tests are gated; set "
+                        "FRAMEDAG_ENABLE_RESEARCH_MODELS=1 to run them";
+    }
+    if (!envFlag("FRAMEDAG_ACCEPT_NONCOMMERCIAL_MODELS")) {
+        GTEST_SKIP() << "VGGT-1B weights are CC-BY-NC-4.0 (non-commercial); set "
+                        "FRAMEDAG_ACCEPT_NONCOMMERCIAL_MODELS=1 only for "
+                        "non-commercial/research use";
+    }
     const std::string modelPath = envOr(
         "FRAMEDAG_VGGT_MODEL_PATH", "/opt/framedag-models/vggt-1b/model.safetensors");
     const std::string codeDir = envOr(

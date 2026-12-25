@@ -77,6 +77,8 @@ Apache-2.0 (Apache-2.0 is compatible with GPLv3 but not GPLv2-only).
 - Use an **LGPL-only** FFmpeg build (`--disable-gpl --disable-nonfree`, without
   libx264/libx265) for Apache-2.0 binary redistribution, or isolate GPL
   components in a separately distributed optional package/process.
+  `scripts/build_ffmpeg_lgpl.sh` builds a pinned FFmpeg 6.1.2 LGPL-only prefix
+  and verifies that no `--enable-gpl` / libx264 / libx265 is present.
 - Include the applicable FFmpeg license text (LGPL-2.1+ or GPL) with any
   distribution.
 

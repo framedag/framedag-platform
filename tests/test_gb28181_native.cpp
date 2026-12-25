@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <netinet/in.h>
 #include <poll.h>
@@ -36,6 +37,26 @@ namespace {
 
 using namespace framedag_test;
 using namespace std::chrono_literals;
+
+bool gplEncodersAllowed() {
+    const char* v = std::getenv("FRAMEDAG_ALLOW_GPL_ENCODERS");
+    if (!v || !*v) return false;
+    const std::string s(v);
+    return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "YES" ||
+           s == "on" || s == "ON";
+}
+
+const AVCodec* findH264Encoder() {
+    if (const AVCodec* enc = avcodec_find_encoder_by_name("libopenh264")) {
+        return enc;
+    }
+    if (gplEncodersAllowed()) {
+        if (const AVCodec* enc = avcodec_find_encoder_by_name("libx264")) {
+            return enc;
+        }
+    }
+    return nullptr;
+}
 
 struct AvCodecContextDeleter {
     void operator()(AVCodecContext* p) const noexcept {
@@ -83,7 +104,7 @@ struct DynamicIoGuard {
 };
 
 std::vector<uint8_t> muxSyntheticMpegPsH264(int w, int h, int frames) {
-    const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_H264);
+    const AVCodec* enc = findH264Encoder();
     if (!enc) return {};
 
     uint8_t* dynBuf = nullptr;
@@ -311,8 +332,10 @@ TEST(Gb28181NativeTest, SipRegisterDigestCatalogInviteRtpPsPtzAndBye) {
 
     // Mux real H.264 MPEG-PS and stream over RTP/UDP to Gb28181StreamIn
     const auto psData = muxSyntheticMpegPsH264(160, 120, 20);
-    ASSERT_FALSE(psData.empty())
-        << "libx264 encoder unavailable in FFmpeg build; cannot verify GB28181 PS decode";
+    if (psData.empty()) {
+        GTEST_SKIP() << "No H.264 encoder available (install libopenh264 or set "
+                        "FRAMEDAG_ALLOW_GPL_ENCODERS=1 to permit libx264 in tests)";
+    }
     auto sub = hub.subscribeVideo("gb-test-stream", {15, 4, true});
     ASSERT_NE(sub, nullptr);
     ScopeExit subGuard([&] { hub.unsubscribeVideo(sub); });

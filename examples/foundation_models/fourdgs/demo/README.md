@@ -10,16 +10,22 @@ lives in `examples/foundation_models/operators/fourdgs_reconstruct_py.py`.
   original work by the D-NeRF authors).
 - `inputs/multi_view_rabbit_az{000,090,180,270}.mp4` + `..._meta.json`: 4 synchronized views copied from
   MV4DBench `rabbit_rigged` (`SnoopyFan/MV4DBench`, CC-BY-4.0; attribution: MV4DBench / SnoopyFan).
-- Dataset attribution, licenses and derived-output constraints: see [`../../NOTICE.md`](../../NOTICE.md).
+- Dataset attribution, licenses and derived-output constraints: see [`../../NOTICE.md`](../../NOTICE.md);
+  license texts are in the repository-level `LICENSES/` directory (`CC-BY-4.0.txt`, `Apache-2.0.txt`).
+- `inputs/SHA256SUMS`: checksums of the committed demo inputs (verify with `--verify-only`).
 - `configs/`: `python.custom_op` configs (`operator = fourdgs_reconstruct_py`, algorithm settings under `params`).
 - `outputs/`: committed demo outputs (PLY/GLB, `framedag.4dgs.v1` JSON, cameras, preview MP4, contact sheet,
-  event JSON) produced by the demo runner script.
+  event JSON) produced by the demo runner script. Derived outputs remain subject to the corresponding
+  dataset licenses (see `../../NOTICE.md`).
 
-Regenerate inputs/configs (from the repository root; requires the datasets under
-`/opt/framedag-models/datasets/`):
+Regenerate inputs/configs (from the repository root). Use `--download` to fetch the
+datasets automatically when not present under `/opt/framedag-models/datasets/`
+(D-NeRF via ModelScope; MV4DBench via `huggingface_hub`):
 
 ```bash
-/opt/framedag-python/bin/python examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py
+/opt/framedag-python/bin/python examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py --download
+# Verify committed inputs (does not require cv2/CUDA):
+python3 examples/foundation_models/fourdgs/scripts/prepare_fourdgs_demo.py --verify-only
 ```
 
 Regenerate outputs / run the demo:

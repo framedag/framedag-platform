@@ -72,6 +72,10 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure --verbose --timeout 60
 ```
 
+> 测试中的 H.264 回环（`whep_native_client` / `gb28181_native_sip_and_ps`）优先使用
+> `libopenh264`。若本机 FFmpeg 为 GPL 构建且仅提供 `libx264`，运行测试时可临时设置
+> `FRAMEDAG_ALLOW_GPL_ENCODERS=1`；生产构建/分发请使用 LGPL-only FFmpeg（见 `scripts/build_ffmpeg_lgpl.sh`）。
+
 如需训练工作流和 `torch.*` LibTorch 推理节点（默认自动探测 `/path/to/libtorch`）：
 
 ```bash
@@ -90,7 +94,7 @@ cmake --build build -j$(nproc)
 - `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、旧插件混排与 per-port 调试输出
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
 - `media_stream_hub_and_ffmpeg`：FFmpeg 探测、`MediaStreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
-- `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
+- `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libopenh264` 或显式 `FRAMEDAG_ALLOW_GPL_ENCODERS=1` 下的 `libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
 - `policy_engine_and_triggers`：跨零点时间窗 / 时区 / 排除日期 / 外部事件锁存与冷却 / 上游级联 / `MotionDetector` 静态与运动检测
 - `device_discovery_and_vault`：`CredentialVault` AES-256-GCM 静态加解密与篡改拒绝 / 回环多协议扫描（SADP / ONVIF WS-Discovery / DHIP / CIDR）与指纹去重
 - `onvif_and_isapi_clients`：Mock 海康 ISAPI HTTP MD5 Digest 与 ONVIF SOAP `WS-UsernameToken` SHA-1 Digest（含探测、通道/Profile、PTZ 与校时/重启）
@@ -273,5 +277,5 @@ Apache-2.0（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)）。
 
 - 第三方组件与依赖许可证汇总：见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 - **基础模型与演示数据不适用 Apache-2.0**：VGGT-1B checkpoint 为 CC-BY-NC-4.0（仅非商业用途，不随仓库分发），SlimSAM/SAM 权重遵循各自模型卡/上游许可，MV4DBench 演示片段为 CC-BY-4.0，D-NeRF 演示片段遵循 ModelScope 数据集许可（Apache-2.0）；详见 [`examples/foundation_models/NOTICE.md`](examples/foundation_models/NOTICE.md)。
-- **FFmpeg / libnice / GLib**：本仓库动态链接系统库；二进制分发请使用 LGPL-only FFmpeg（`--disable-gpl`，不含 libx264/libx265），并随分发附带 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 及 LGPL 许可文本。
+- **FFmpeg / libnice / GLib**：本仓库动态链接系统库；二进制分发请使用 LGPL-only FFmpeg（`--disable-gpl`，不含 libx264/libx265），可使用 `scripts/build_ffmpeg_lgpl.sh` 构建并校验，并随分发附带 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`LICENSES/` 及 LGPL 许可文本。
 - **可选专有依赖**：TensorRT / CUDA 为 NVIDIA 专有许可，须由用户自行安装，不得随 FrameDAG 分发；OpenVINO 为 Apache-2.0，LibTorch 为 BSD-3-Clause，ONNX Runtime 为 MIT。
