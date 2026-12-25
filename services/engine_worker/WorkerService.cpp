@@ -8,16 +8,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <numeric>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <onnxruntime_cxx_api.h>
-
-#include "OrtBackend.h"
 
 #include "TypedGraph.h"
 #include "device/DeviceScannerHub.h"
@@ -29,16 +25,6 @@ namespace framedag_engine {
 namespace {
 
 using json = nlohmann::json;
-
-double percentile(std::vector<double>& sorted, double p)
-{
-    if (sorted.empty()) return 0.0;
-    const double idx = p * static_cast<double>(sorted.size() - 1);
-    const size_t lo = static_cast<size_t>(idx);
-    const size_t hi = std::min(lo + 1, sorted.size() - 1);
-    const double frac = idx - static_cast<double>(lo);
-    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
-}
 
 json parseJsonObjectOrEmpty(const std::string& text)
 {
@@ -122,7 +108,9 @@ WorkerService::~WorkerService()
 
 bool WorkerService::init(std::vector<std::string>& pluginErrorsOut)
 {
-    if (!m_config.pluginDir.empty()) {
+    if (!m_config.pluginDirs.empty()) {
+        m_plugins.loadPluginsFromDirs(m_config.pluginDirs, pluginErrorsOut);
+    } else if (!m_config.pluginDir.empty()) {
         m_plugins.loadPluginsFromDir(m_config.pluginDir, pluginErrorsOut);
     }
     if (!m_config.controlPlaneAddress.empty()) {
@@ -257,25 +245,19 @@ void WorkerService::heartbeatLoop(std::stop_token st)
                     else if (id.starts_with("torch.")) hasTorch = true;
                 }
                 if (hasCv) addBackend("opencv");
-                if (hasOrt) {
-                    addBackend("ort_cpu");
-                    for (const auto& provider : framedag_ort::availableProviders()) {
-                        if (provider == "CUDAExecutionProvider") addBackend("ort_cuda");
-                        else if (provider == "TensorrtExecutionProvider") addBackend("ort_tensorrt");
-                        else if (provider == "OpenVINOExecutionProvider") addBackend("ort_openvino");
-                        else if (provider == "DmlExecutionProvider") addBackend("ort_directml");
-                        else if (provider == "ROCMExecutionProvider") addBackend("ort_rocm");
-                        else if (provider == "CoreMLExecutionProvider") addBackend("ort_coreml");
-                    }
-                }
+                if (hasOrt) addBackend("ort_cpu");
                 if (hasTrt) addBackend("tensorrt");
                 if (hasOv) addBackend("openvino");
                 if (hasPython) addBackend("python_shm");
-                if (hasTorch) {
-                    addBackend("libtorch_cpu");
-#ifdef FRAMEDAG_LIBTORCH_CUDA
-                    addBackend("libtorch_cuda");
-#endif
+                if (hasTorch) addBackend("libtorch_cpu");
+                for (const auto& capsJson : m_plugins.listCapabilitiesJson()) {
+                    auto caps = json::parse(capsJson, nullptr, false);
+                    if (caps.is_discarded() || !caps.is_object()) continue;
+                    if (caps.contains("backends") && caps["backends"].is_array()) {
+                        for (const auto& b : caps["backends"]) {
+                            if (b.is_string()) addBackend(b.get<std::string>());
+                        }
+                    }
                 }
             }
             fillOperators(info.mutable_operators());
@@ -599,143 +581,60 @@ grpc::Status WorkerService::DebugSingleFrame(grpc::ServerContext*,
     return grpc::Status::OK;
 }
 
-grpc::Status WorkerService::BenchmarkModel(grpc::ServerContext*,
-                                           const framedag::worker::BenchmarkModelRequest* request,
-                                           framedag::worker::BenchmarkModelReply* response)
+grpc::Status WorkerService::BenchmarkModel(
+    grpc::ServerContext*,
+    const framedag::worker::BenchmarkModelRequest* request,
+    framedag::worker::BenchmarkModelReply* response)
 {
     try {
-        nlohmann::json cfg = json::object();
-        cfg["backend"] = request->backend().empty() ? "cpu" : request->backend();
+        nlohmann::json options = json::object();
         if (!request->backend_options_json().empty()) {
-            auto opts = json::parse(request->backend_options_json(), nullptr, false);
-            if (opts.is_discarded() || !opts.is_object()) {
+            auto parsed = json::parse(request->backend_options_json(), nullptr, false);
+            if (parsed.is_discarded() || !parsed.is_object()) {
                 response->set_ok(false);
                 response->set_error("invalid backend_options_json (expected JSON object)");
                 return grpc::Status::OK;
             }
-            cfg["backend_options"] = opts;
+            options = std::move(parsed);
         }
-        const std::string requested = framedag_ort::canonicalBackendFromConfig(cfg);
-
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "FrameDAGBenchmark");
-        std::string resolvedBackend = "cpu";
-        std::string warning;
-        std::string backendErr;
-        (void)warning;
-        Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(2);
-        if (!framedag_ort::configureSessionOptions(
-                opts, cfg, resolvedBackend, warning, backendErr)) {
+        nlohmann::json benchReq = {
+            {"model_id", request->model_id()},
+            {"model_path", request->model_path()},
+            {"backend", request->backend().empty() ? std::string("cpu") : request->backend()},
+            {"backend_options", options},
+            {"input_width", request->input_width()},
+            {"input_height", request->input_height()},
+            {"warmup_runs", request->warmup_runs()},
+            {"benchmark_runs", request->benchmark_runs()},
+        };
+        std::string responseJson;
+        std::string benchErr;
+        if (!m_plugins.callBenchmark(benchReq.dump(), responseJson, benchErr)) {
             response->set_ok(false);
-            response->set_error(backendErr);
+            response->set_error(benchErr);
             return grpc::Status::OK;
         }
-        std::unique_ptr<Ort::Session> session;
-        try {
-            session = std::make_unique<Ort::Session>(env, request->model_path().c_str(), opts);
-        } catch (const std::exception& ex) {
-            if (resolvedBackend != "cpu") {
-                resolvedBackend = "cpu";
-                Ort::SessionOptions fallback;
-                fallback.SetIntraOpNumThreads(2);
-                session = std::make_unique<Ort::Session>(
-                    env, request->model_path().c_str(), fallback);
-            } else {
-                throw;
-            }
+        auto result = json::parse(responseJson, nullptr, false);
+        if (result.is_discarded() || !result.is_object()) {
+            response->set_ok(false);
+            response->set_error("benchmark plugin returned invalid JSON");
+            return grpc::Status::OK;
         }
-
-        Ort::AllocatorWithDefaultOptions alloc;
-        json inNames = json::array();
-        json inShapes = json::array();
-        const size_t inputCount = session->GetInputCount();
-        std::vector<std::string> inNameStrs;
-        inNameStrs.reserve(inputCount);
-        std::vector<std::vector<int64_t>> resolvedInShapes;
-        resolvedInShapes.reserve(inputCount);
-
-        for (size_t i = 0; i < inputCount; ++i) {
-            auto name = session->GetInputNameAllocated(i, alloc);
-            inNameStrs.emplace_back(name.get());
-            inNames.push_back(name.get());
-            auto shape = session->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
-            inShapes.push_back(shape);
-            for (size_t d = 0; d < shape.size(); ++d) {
-                if (shape[d] <= 0) {
-                    if (d == 0) shape[d] = 1;
-                    else if (d == 2) shape[d] = request->input_height() > 0 ? request->input_height() : 640;
-                    else if (d == 3) shape[d] = request->input_width() > 0 ? request->input_width() : 640;
-                    else shape[d] = 3;
-                }
-            }
-            resolvedInShapes.push_back(std::move(shape));
-        }
-
-        json outNames = json::array();
-        json outShapes = json::array();
-        const size_t outputCount = session->GetOutputCount();
-        std::vector<std::string> outNameStrs;
-        outNameStrs.reserve(outputCount);
-        for (size_t i = 0; i < outputCount; ++i) {
-            auto name = session->GetOutputNameAllocated(i, alloc);
-            outNameStrs.emplace_back(name.get());
-            outNames.push_back(name.get());
-            outShapes.push_back(session->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
-        }
-
-        std::vector<const char*> inPtrs;
-        inPtrs.reserve(inNameStrs.size());
-        std::vector<std::vector<float>> buffers;
-        buffers.reserve(inNameStrs.size());
-        std::vector<Ort::Value> tensors;
-        tensors.reserve(inNameStrs.size());
-        Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        for (size_t i = 0; i < inNameStrs.size(); ++i) {
-            inPtrs.push_back(inNameStrs[i].c_str());
-            size_t total = 1;
-            for (auto d : resolvedInShapes[i]) total *= static_cast<size_t>(std::max<int64_t>(1, d));
-            buffers.emplace_back(total, 0.5f);
-            tensors.push_back(Ort::Value::CreateTensor<float>(
-                memInfo, buffers.back().data(), buffers.back().size(),
-                resolvedInShapes[i].data(), resolvedInShapes[i].size()));
-        }
-        std::vector<const char*> outPtrs;
-        outPtrs.reserve(outNameStrs.size());
-        for (const auto& s : outNameStrs) outPtrs.push_back(s.c_str());
-
-        const int warmup = std::clamp(request->warmup_runs(), 0, 20);
-        const int runs = std::clamp(request->benchmark_runs() > 0 ? request->benchmark_runs() : 10, 1, 100);
-        for (int i = 0; i < warmup; ++i) {
-            session->Run(Ort::RunOptions{nullptr}, inPtrs.data(), tensors.data(), tensors.size(),
-                         outPtrs.data(), outPtrs.size());
-        }
-
-        std::vector<double> latenciesMs;
-        latenciesMs.reserve(static_cast<size_t>(runs));
-        for (int i = 0; i < runs; ++i) {
-            const auto t0 = std::chrono::steady_clock::now();
-            session->Run(Ort::RunOptions{nullptr}, inPtrs.data(), tensors.data(), tensors.size(),
-                         outPtrs.data(), outPtrs.size());
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0)
-                                  .count();
-            latenciesMs.push_back(ms);
-        }
-        std::sort(latenciesMs.begin(), latenciesMs.end());
-        const double meanMs =
-            std::accumulate(latenciesMs.begin(), latenciesMs.end(), 0.0) / latenciesMs.size();
-
         response->set_ok(true);
-        response->set_backend(requested.empty() ? "cpu" : requested);
-        response->set_resolved_backend(resolvedBackend);
-        response->set_fps(meanMs > 1e-6 ? 1000.0 / meanMs : 0.0);
-        response->set_p50_ms(percentile(latenciesMs, 0.50));
-        response->set_p95_ms(percentile(latenciesMs, 0.95));
-        response->set_p99_ms(percentile(latenciesMs, 0.99));
-        response->set_input_names_json(inNames.dump());
-        response->set_output_names_json(outNames.dump());
-        response->set_input_shapes_json(inShapes.dump());
-        response->set_output_shapes_json(outShapes.dump());
+        response->set_backend(result.value("backend", request->backend().empty() ? std::string("cpu") : request->backend()));
+        response->set_resolved_backend(result.value("resolvedBackend", "cpu"));
+        response->set_fps(result.value("fps", 0.0));
+        response->set_p50_ms(result.value("p50Ms", 0.0));
+        response->set_p95_ms(result.value("p95Ms", 0.0));
+        response->set_p99_ms(result.value("p99Ms", 0.0));
+        response->set_input_names_json(
+            result.value("inputNames", nlohmann::json::array()).dump());
+        response->set_output_names_json(
+            result.value("outputNames", nlohmann::json::array()).dump());
+        response->set_input_shapes_json(
+            result.value("inputShapes", nlohmann::json::array()).dump());
+        response->set_output_shapes_json(
+            result.value("outputShapes", nlohmann::json::array()).dump());
     } catch (const std::exception& ex) {
         response->set_ok(false);
         response->set_error(ex.what());

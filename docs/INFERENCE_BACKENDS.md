@@ -2,20 +2,38 @@
 
 FrameDAG supports multiple inference runtimes as peer operator plugins. The DAG
 executor is runtime-agnostic: operator plugins expose the stable C ABI from
-`libs/framedag_sdk/framedag_operator.h`, while shared pre/post-processing
-lives in `libs/framedag_infer`.
+`libs/framedag_sdk/framedag_operator.h` (optional exports:
+`framedag_plugin_capabilities` and `framedag_benchmark_model`). ONNX Runtime
+and LibTorch implementations live in the external `framedag-example-packs`
+repository and are built as native plugins from pack source.
 
 ## Components
 
 | Component | Purpose |
 | --- | --- |
-| `libs/framedag_infer` | Letterbox NCHW preprocess, YOLO decode + NMS, top-1 classification, backend option helpers |
-| `libs/framedag_ort` | ONNX Runtime SessionOptions builder for Execution Provider selection + CPU fallback |
-| `plugins/builtin_ort` | `ort.yolo_detect`, `ort.classifier` (ONNX Runtime, CPU/CUDA/TensorRT/OpenVINO/DirectML/ROCm/CoreML EP selection) |
+| `libs/framedag_sdk` | Stable typed C ABI headers (`framedag_operator.h`, `framedag_operator_cpp.h`) |
+| `libs/framedag_infer` | Shared pre/post helpers used by the packed OpenVINO/TensorRT plugins |
 | `plugins/builtin_openvino` | `ov.yolo_detect`, `ov.classifier` (native Intel OpenVINO CPU/GPU/NPU) |
 | `plugins/builtin_tensorrt` | `trt.yolo_detect`, `trt.classifier` (native NVIDIA TensorRT + CUDA runtime) |
+| `packs/onnx-inference/native` (external) | `ort.yolo_detect`, `ort.classifier` self-contained ONNX Runtime plugin source, CMake build, benchmark/capabilities ABI |
+| `packs/libtorch-training/native` (external) | `torch.classifier` plugin + `framedag_trainer` source, CMake build |
 
-## ONNX Runtime Execution Providers
+The platform worker loads plugins from one or more `--plugin-dir` directories
+(or `FRAMEDAG_PLUGIN_DIRS` colon-separated). The pack tool builds native pack
+artifacts automatically before `e2e`:
+
+```bash
+python3 tools/framedag_pack.py build example.onnx-inference \
+  --platform-root ../framedag-platform --build-dir ../framedag-platform/build
+```
+
+## ONNX Runtime Execution Providers (pack: `example.onnx-inference`)
+
+The `ort.*` plugin is compiled from
+`framedag-example-packs/packs/onnx-inference/native/src` against the ONNX
+Runtime SDK (`FRAMEDAG_ORT_DIR` or `scripts/setup_ort_sdk.sh`). The plugin
+exports `framedag_plugin_capabilities` (available EP-derived worker backends)
+and `framedag_benchmark_model`; platform core has no ONNX Runtime dependency.
 
 `ort.*` operators accept `backend`, `precision`, `backend_options` and `cache_dir`:
 

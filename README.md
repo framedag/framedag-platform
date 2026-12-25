@@ -6,7 +6,7 @@
 
 **Frame-level Visual DAG Platform** · [framedag.com](https://framedag.com)
 
-FrameDAG 是一个独立部署的帧级机器视觉 / 计算机视觉算法编排与推理平台，采用 **纯 C++20 核心执行引擎（OpenCV + ONNX Runtime）**、**独立 Python 共享内存算子沙箱（POSIX `/dev/shm` + UDS 零拷贝）**、**现代认证控制面（Ed25519 JWT / `HttpOnly` Refresh 轮换 / 前缀化 Scoped API Key / OIDC JWKS）** 与 **React Flow Web Studio（FrameDAG Studio）**。
+FrameDAG 是一个独立部署的帧级机器视觉 / 计算机视觉算法编排与推理平台，采用 **纯 C++20 核心执行引擎（OpenCV + 插件化 C ABI 算子）**、**独立 Python 共享内存算子沙箱（POSIX `/dev/shm` + UDS 零拷贝）**、**现代认证控制面（Ed25519 JWT / `HttpOnly` Refresh 轮换 / 前缀化 Scoped API Key / OIDC JWKS）** 与 **React Flow Web Studio（FrameDAG Studio）**。
 
 > 可选集成：FrameDAG 支持独立运行（内置 `source.test_pattern`、`source.video_or_rtsp` 与 WebSocket 叠加预览），也可通过标准 WHIP/WHEP/REST 与 `framedag`（FrameDAG WebRTC 媒体服务器）对接。品牌标识与技术命名规范见 [`BRAND.md`](BRAND.md)。
 
@@ -18,14 +18,12 @@ framedag-platform/
 ├── brand/framedag-mark.svg     # 品牌图形标识
 ├── proto/                      # gRPC / Protobuf 契约 (FrameDAGWorkerService / FrameDAGControlService)
 ├── libs/
-│   ├── framedag_sdk/           # 类型化 C ABI 算子插件接口 (framedag_register_operators)
-│   ├── framedag_infer/         # 公共推理预处理/后处理（Letterbox、YOLO/NMS、分类、后端选项）
-│   ├── framedag_ort/           # ONNX Runtime Execution Provider 配置与 CPU 回退
+│   ├── framedag_sdk/           # 类型化 C ABI 算子插件接口 (framedag_register_operators / capabilities / benchmark)
+│   ├── framedag_infer/         # 公共推理预处理/后处理（供 OpenVINO / TensorRT 插件使用）
 │   ├── framedag_auth/          # Ed25519 JWT, scrypt, framedag_sk_ API Key, OIDC/JWKS, CredentialVault (AES-256-GCM)
 │   └── framedag_core/          # ImageBuffer, FramePacket, Event v1, DagSpec (Kahn 拓扑排序), PluginLoader, ZipWriter
 ├── plugins/
 │   ├── builtin_cv/             # cv.preprocess, cv.threshold_contour, cv.geometry_measure
-│   ├── builtin_ort/            # ort.yolo_detect, ort.classifier (ONNX Runtime + EP 选择/回退)
 │   ├── builtin_openvino/       # ov.yolo_detect, ov.classifier (Intel OpenVINO CPU/GPU/NPU，可选构建)
 │   ├── builtin_tensorrt/       # trt.yolo_detect, trt.classifier (NVIDIA TensorRT + CUDA，可选构建)
 │   ├── builtin_tracking/       # track.bytetrack, rule.polygon_zone, sink.hard_example
@@ -35,7 +33,7 @@ framedag-platform/
 │   ├── engine_worker/          # C++20 DAG 执行引擎 + device/ (SADP/ISAPI/ONVIF/DHIP/mDNS/V4L2) + stream/ (MediaStreamHub/LiveStreamIn/WhepStreamIn/Gb28181StreamIn/MotionDetector)
 │   └── control_plane/          # Boost.Beast HTTP/WS + SQLite WAL + gRPC + Gb28181SipServer + PolicyEngine 控制面
 ├── studio/                     # FrameDAG Studio: Vite + React 19 + TypeScript + Tailwind v4 + shadcn/ui + React Flow + Three.js 3D Viewer
-├── tests/                      # GTest/CTest 单元、ORT、Python 沙箱、MediaStreamHub、WHEP、策略引擎、设备发现/ONVIF/ISAPI/GB28181 与集成测试
+├── tests/                      # GTest/CTest 单元、Python 沙箱、MediaStreamHub、WHEP、策略引擎、设备发现/ONVIF/ISAPI/GB28181 与集成测试
 └── scripts/                    # setup_deps.sh, start_framedag.sh
 ```
 
@@ -59,7 +57,7 @@ g++ --version   # 应显示 14.x
 ### 1. 准备依赖
 
 ```bash
-# 安装系统依赖（Ubuntu/Debian）与 ONNX Runtime C++ SDK
+# 安装系统依赖（Ubuntu/Debian）；ONNX Runtime / LibTorch 插件由独立示例 pack 构建
 ./scripts/setup_deps.sh
 ```
 
@@ -75,17 +73,10 @@ ctest --test-dir build --output-on-failure --verbose --timeout 60
 > `libopenh264`。若本机 FFmpeg 为 GPL 构建且仅提供 `libx264`，运行测试时可临时设置
 > `FRAMEDAG_ALLOW_GPL_ENCODERS=1`；生产构建/分发请使用 LGPL-only FFmpeg（见 `scripts/build_ffmpeg_lgpl.sh`）。
 
-如需训练工作流和 `torch.*` LibTorch 推理节点（默认自动探测 `/path/to/libtorch`）：
-
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DFRAMEDAG_ENABLE_LIBTORCH=ON \
-  -DFRAMEDAG_LIBTORCH_DIR=/path/to/libtorch
-cmake --build build -j$(nproc)
-```
-
-未找到 LibTorch 时会跳过 `framedag_torch` / `framedag_trainer` / `framedag_plugin_torch`，
-其余推理功能保持可用。
+平台核心不直接链接 ONNX Runtime 或 LibTorch：`ort.*` 推理节点、`torch.classifier`
+推理节点和 LibTorch 训练器由独立示例 pack 使用公共 C ABI（`libs/framedag_sdk`）从零实现并构建。
+Worker 支持多个 `--plugin-dir`（或 `FRAMEDAG_PLUGIN_DIRS`）加载外部插件，控制面通过
+`FRAMEDAG_TRAINER_BIN` 调用 pack 提供的训练器。
 
 包含 11 个核心测试套件（覆盖核心认证/图执行、Worker gRPC 与设备能力、Python 沙箱/自定义算子、类型化图像节点图及控制面集成；ONNX Runtime 与 LibTorch 的端到端测试案例位于独立示例 pack 仓库）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
@@ -100,12 +91,13 @@ cmake --build build -j$(nproc)
 - `gb28181_native_sip_and_ps`：内置 `Gb28181SipServer` 全链路（`REGISTER` 401 MD5 Digest / `Catalog` / `DeviceControl` PTZ / `INVITE` / `Gb28181StreamIn` RTP MPEG-PS H.264 解复用与解码 / `BYE`）
 - `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 热更新 / 统一事件检索统计与 NDJSON 导出 / WebSocket 事件流 / HMAC Webhook 投递 / YOLO & COCO ZIP 导出
 
-已在 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 中提取为完整示例 pack 的端到端测试用例：
-- `packs/onnx-inference`：ONNX Runtime 模型上传/压测/元数据注入、`ort.yolo_detect` / `ort.classifier` 完整推理 DAG、Event v1 与可选 OpenVINO/TensorRT 后端检查
-- `packs/libtorch-training`：数据集上传 → LibTorch GPU 训练任务 → 模型自动注册 → `torch.classifier` 推理部署 → 分类事件；含原生 C++ workflow 测试与 Playwright UI 实测记录
+[`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 中包含从零实现并构建的完整示例 pack（插件源码、构建脚本、训练器、测试用例与证据）：
+- `packs/onnx-inference`：C++ ONNX Runtime 插件源码（`ort.yolo_detect` / `ort.classifier` + benchmark/capabilities 扩展 ABI）、模型上传/压测/元数据注入、完整推理 DAG、Event v1 与可选 OpenVINO/TensorRT 后端检查
+- `packs/libtorch-training`：C++ LibTorch 插件与独立训练器源码（`torch.classifier` / `framedag_trainer`）、数据集上传 → GPU 训练任务 → 模型自动注册 → 推理部署 → 分类事件；含原生 C++ workflow 测试与 Playwright UI 实测记录
 
-通过 pack 工具运行：
+pack 工具会先在 `packs/<pack>/build` 构建 native 插件/训练器，再由平台 Worker/Control Plane 加载执行 e2e：
 ```bash
+python3 tools/framedag_pack.py build example.onnx-inference --platform-root ../framedag-platform --build-dir ../framedag-platform/build
 python3 tools/framedag_pack.py e2e example.onnx-inference --platform-root ../framedag-platform --build-dir ../framedag-platform/build
 python3 tools/framedag_pack.py e2e example.libtorch-training --platform-root ../framedag-platform --build-dir ../framedag-platform/build
 ```
@@ -124,12 +116,18 @@ Studio 与算子目录元数据支持 **English / 简体中文** 双语：默认
 
 ## 扩展示例 Pack 仓库（非核心内置）
 
-平台核心只提供通用 Python 沙箱、`python.custom_op` / `python.sandbox_op`、`operator_dir` 加载、控制面自定义算子注册表以及 `params` 参数透传。**SAM / VGGT / 4DGS 不属于平台内置算子**，它们作为验证平台扩展能力的示例 pack 独立维护在
+平台核心只提供通用 C ABI 原生插件加载（`framedag_register_operators`、可选
+`framedag_plugin_capabilities` / `framedag_benchmark_model`）、Python 沙箱、`python.custom_op` /
+`python.sandbox_op`、`operator_dir` 加载、控制面自定义算子注册表以及 `params` 参数透传。
+**SAM / VGGT / 4DGS 属于 Python 扩展示例，ONNX Runtime 与 LibTorch 属于 native 扩展示例**，
+它们均不内置在平台核心，独立维护在
 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 仓库中：
 
 - `packs/sam`：SlimSAM/SAM ONNX 分割示例（`sam_segment_py`）。
 - `packs/vggt`：VGGT-1B 多帧/多视图三维重建示例（`vggt_reconstruct_py`）。
 - `packs/fourdgs`：4D 高斯泼溅单视图/多视图动态重建示例（`fourdgs_reconstruct_py`）。
+- `packs/onnx-inference`：从零实现的 ONNX Runtime native 插件源码、构建脚本与推理 e2e。
+- `packs/libtorch-training`：从零实现的 LibTorch native 插件与 `framedag_trainer` 源码、训练/推理 e2e。
 - 包格式：`framedag.pack.v1` manifest（`framedag-pack.json`）；通过 `tools/framedag_pack.py validate/register` 校验与注册，或 Studio 自定义算子 / `python.custom_op` 的 `operator_dir` + `params` 加载。
 - 示例文档、依赖、演示与许可证均在外部仓库：
   - [`framedag-example-packs/README.md`](https://github.com/framedag/framedag-example-packs/blob/main/README.md)
@@ -149,10 +147,10 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
   坐标；可选的 Mask 输入会随同一变换重采样，空间不一致时明确报错。
 - **按需求值**：以 sink 为根拉取上游，扇出共享不可变输出，未连接分支不执行；支持字面值
   热更新和单帧 per-port 预览调试。
-- **自定义算法节点**：`python.custom_op` 从 `operator_dir` 动态加载用户 `@operator` Python
-  文件，支持用 `with_image` 输出 BGR8/RGB8/GRAY8 图像并通过 annotations 返回结构化结果；
-  示例见 `python_sandbox/custom_operators/custom_example_py.py`。现有 C++ 推理/CV 插件无需修改
-  即可与图像节点混排。
+- **自定义算法节点**：Python 侧 `python.custom_op` 从 `operator_dir` 动态加载用户 `@operator`
+  文件；C++ 侧可通过 `libs/framedag_sdk/framedag_operator.h` 实现独立 `.so` 插件并由 Worker
+  `--plugin-dir` 加载（完整从零示例见 `framedag-example-packs` 的 ONNX 与 LibTorch pack）。
+  现有 C++ 推理/CV 插件无需修改即可与图像节点混排。
 - **Studio 节点编辑器**：多端口类型化节点、按类型着色/形状的句柄、节点内联参数控件、类型
   连线校验、分类搜索节点库、节点位置持久化以及调试端口切换。
 - 详细格式、节点清单与示例见 [`docs/IMAGE_NODE_GRAPH.md`](docs/IMAGE_NODE_GRAPH.md)。
@@ -161,18 +159,19 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 
 平台同时支持推理工作流和训练工作流，二者共享类型化节点模型、模型注册表与 Studio：
 
-- **训练工作流**：数据集 → 训练/评估 → 模型注册。当前内置 LibTorch C++ 分类训练器
-  （`small_cnn_classifier`），由独立 `framedag_trainer` 进程执行，支持 `auto/cuda/cpu`
-  设备选择、进度、指标、日志、取消和模型自动注册；有可用 GPU 时默认优先使用 CUDA。
+- **训练工作流**：数据集 → 训练/评估 → 模型注册。平台核心提供训练任务 API、作业目录、
+  状态/进度/指标/日志、取消与模型自动注册；训练器进程由外部 pack 提供，通过
+  `FRAMEDAG_TRAINER_BIN` 指定（LibTorch 参考实现见 `packs/libtorch-training/native/trainer`），
+  支持 `auto/cuda/cpu` 设备选择。
 - **数据集 API**：`GET/POST /v1/datasets`、`GET/DELETE /v1/datasets/:id`；当前支持图像分类
   数据集上传（图像 + 标签）。
 - **训练任务 API**：`POST/GET /v1/training-jobs`、`GET /v1/training-jobs/:id`、
   `POST /v1/training-jobs/:id/cancel`；详情包含进度、指标、日志、模型 ID 和输出目录。
-- **LibTorch 推理节点**：`torch.classifier` 加载训练产出的原生 LibTorch 分类模型
-  （也可加载 TorchScript 分类模型），支持 `auto/cuda/cpu` 推理设备，在推理工作流中输出分类
-  annotations 和统一事件；模型路径、标签、架构、输入尺寸、设备会由控制面根据模型注册表自动注入。
+- **推理节点**：`torch.classifier` 由 `packs/libtorch-training` 构建的 native 插件提供，
+  加载训练产出的原生 LibTorch/TorchScript 分类模型，输出分类 annotations 和统一事件；
+  模型路径、标签、架构、输入尺寸、设备由控制面根据模型注册表自动注入。
 - **Studio「训练工作流」页面**：创建/浏览数据集、提交训练任务、实时查看进度和指标、取消任务，
-  训练完成后模型自动出现在模型库并可用于 `torch.classifier` 节点。
+  训练完成后模型自动出现在模型库并可用于 `torch.classifier` 节点（需加载 libtorch-training pack 插件）。
 - 详细设计与实现状态见 [`docs/TRAINING_WORKFLOWS.md`](docs/TRAINING_WORKFLOWS.md)。
 
 ## 多流与多输入编排
@@ -184,14 +183,15 @@ DAG 编排现已支持类型化图像节点图：节点之间通过 `Frame` / `M
 
 ## 推理运行时与加速
 
-FrameDAG 将推理后端作为与 ONNX Runtime 同级的插件式组件接入，公共预处理/后处理与后端选项逻辑位于 `libs/framedag_infer`：
+FrameDAG 将推理后端作为插件式组件接入，平台核心仅保留通用 C ABI、插件加载器与模型/训练编排 API：
 
-- **`ort.*`（ONNX Runtime）**：支持 `cpu`、`cuda`、`tensorrt`、`openvino`、`directml`、`rocm`、`coreml` 等 Execution Provider；EP 不可用或初始化失败时自动回退 CPU。
-- **`ov.*`（Intel OpenVINO）**：原生读取 ONNX，支持 `cpu` / `gpu` / `npu` / `auto`、FP16、模型缓存。
-- **`trt.*`（NVIDIA TensorRT）**：ONNX → TensorRT Engine，支持 FP16/FP32、workspace、Engine Plan 缓存与 CUDA Runtime 推理。
-- 模型 API 支持 `runtime` / `device` / `precision` / `backendOptions` 元数据与确定性 `cacheKey`；`BenchmarkModel` 可按后端对比性能。
-- 原生插件按 SDK 可用性自动探测构建：
-  `-DFRAMEDAG_ENABLE_OPENVINO=ON -DFRAMEDAG_ENABLE_TENSORRT=ON`（未安装 SDK 时自动跳过对应插件）。
+- **`ort.*`（ONNX Runtime）**：完整源码在 [`framedag-example-packs/packs/onnx-inference/native`](https://github.com/framedag/framedag-example-packs/tree/main/packs/onnx-inference/native)，由 pack 构建脚本编译为独立 `.so`，不链接进平台核心；支持 `cpu`、`cuda`、`tensorrt`、`openvino`、`directml`、`rocm`、`coreml` 等 Execution Provider 与 CPU 回退，并通过可选插件 ABI 提供 capabilities 与 `BenchmarkModel` 实现。
+- **`ov.*`（Intel OpenVINO）**：平台可选插件，原生读取 ONNX，支持 `cpu` / `gpu` / `npu` / `auto`、FP16、模型缓存。
+- **`trt.*`（NVIDIA TensorRT）**：平台可选插件，ONNX → TensorRT Engine，支持 FP16/FP32、workspace、Engine Plan 缓存与 CUDA Runtime 推理。
+- 模型 API 支持 `runtime` / `device` / `precision` / `backendOptions` 元数据与确定性 `cacheKey`；`BenchmarkModel` 由加载插件实现的 `framedag_benchmark_model` ABI 提供。
+- 平台核心插件按 SDK 可用性自动探测构建：
+  `-DFRAMEDAG_ENABLE_OPENVINO=ON -DFRAMEDAG_ENABLE_TENSORRT=ON`（未安装 SDK 时自动跳过对应插件）；ONNX Runtime/LibTorch 插件由对应 pack 的 `scripts/build_native.sh` 构建。
+- Worker 支持重复 `--plugin-dir`（或 `FRAMEDAG_PLUGIN_DIRS` 冒号分隔）同时加载平台插件目录与 pack 构建插件目录。
 
 详细配置、算子配置示例、构建选项与缓存策略见 [`docs/INFERENCE_BACKENDS.md`](docs/INFERENCE_BACKENDS.md)。
 
@@ -222,7 +222,7 @@ Studio 内置「三维重建」页面，可直接在浏览器查看 **PLY 点云
 
 ## 统一事件模型 (Event v1)
 
-FrameDAG 将 ONNX Runtime / OpenVINO / TensorRT / Python 沙箱自定义算子等推理输出，
+FrameDAG 将外部 native 插件（如 ONNX Runtime）与内置 OpenVINO / TensorRT / Python 沙箱自定义算子等推理输出，
 以及 OpenCV/规则等检测算法输出统一为 **Event v1** 事件：
 
 - **结构化 Envelope**：`schemaVersion / eventType / category / severity / source{runtime,backend,precision,operatorType,nodeId,modelId} / frameId / groupKey / tags / artifacts / payload / notify`。
@@ -281,4 +281,4 @@ Apache-2.0（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)）。
 - 第三方组件与依赖许可证汇总：见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 - **扩展示例模型与演示数据不适用 Apache-2.0**：SAM / VGGT / 4DGS 示例 pack 及其模型/演示数据独立维护在 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs)，各自遵循上游许可证（例如 VGGT-1B 为 CC-BY-NC-4.0，MV4DBench 为 CC-BY-4.0）；不随本平台仓库分发，详见外部仓库 `NOTICE.md` 与 `THIRD_PARTY_NOTICES.md`。
 - **FFmpeg / libnice / GLib**：本仓库动态链接系统库；二进制分发请使用 LGPL-only FFmpeg（`--disable-gpl`，不含 libx264/libx265），可使用 `scripts/build_ffmpeg_lgpl.sh` 构建并校验，并随分发附带 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`、`LICENSES/` 及 LGPL 许可文本。
-- **可选专有依赖**：TensorRT / CUDA 为 NVIDIA 专有许可，须由用户自行安装，不得随 FrameDAG 分发；OpenVINO 为 Apache-2.0，LibTorch 为 BSD-3-Clause，ONNX Runtime 为 MIT。
+- **可选专有依赖**：TensorRT / CUDA 为 NVIDIA 专有许可，须由用户自行安装，不得随 FrameDAG 分发；OpenVINO 为 Apache-2.0。LibTorch（BSD-3-Clause）与 ONNX Runtime（MIT）由外部示例 pack 使用，不在平台核心分发。

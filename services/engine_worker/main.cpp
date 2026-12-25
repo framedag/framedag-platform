@@ -154,12 +154,22 @@ int main(int argc, char** argv) {
             } else if (arg == "--control" && i + 1 < argc) {
                 cfg.controlPlaneAddress = argv[++i];
             } else if (arg == "--plugin-dir" && i + 1 < argc) {
-                cfg.pluginDir = argv[++i];
+                cfg.pluginDirs.push_back(argv[++i]);
             } else if (arg == "--help") {
                 std::cout << "Usage: " << argv[0]
                           << " [--worker-id id] [--ip 127.0.0.1] [--port 50080]"
-                          << " [--control ip:port] [--plugin-dir dir]\n";
+                          << " [--control ip:port] [--plugin-dir dir]...\n";
                 return 0;
+            }
+        }
+        if (const char* envDirs = std::getenv("FRAMEDAG_PLUGIN_DIRS"); envDirs && *envDirs) {
+            std::string_view text(envDirs);
+            while (!text.empty()) {
+                const size_t sep = text.find(':');
+                const std::string_view part = text.substr(0, sep);
+                if (!part.empty()) cfg.pluginDirs.emplace_back(part);
+                if (sep == std::string_view::npos) break;
+                text.remove_prefix(sep + 1);
             }
         }
 

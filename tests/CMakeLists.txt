@@ -13,8 +13,8 @@ pkg_check_modules(NICE REQUIRED IMPORTED_TARGET nice)
 pkg_check_modules(SRTP2 REQUIRED IMPORTED_TARGET libsrtp2)
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 
-# Shared helper for test executables: wires shared test headers/dependencies,
-# ORT BUILD_RPATH and CTest timeout/labels in one place.
+# Shared helper for test executables: wires shared test headers/dependencies
+# and CTest timeout/labels in one place.
 function(framedag_add_test target source test_name)
   cmake_parse_arguments(ARG "" "TIMEOUT;LABELS" "LIBRARIES;DEFINITIONS" ${ARGN})
   if(NOT ARG_TIMEOUT)
@@ -25,10 +25,8 @@ function(framedag_add_test target source test_name)
   target_include_directories(${target} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/libs/framedag_sdk"
-    "${FRAMEDAG_ORT_DIR}/include"
     ${OpenCV_INCLUDE_DIRS}
   )
-  target_link_directories(${target} PRIVATE "${FRAMEDAG_ORT_DIR}/lib")
   target_link_libraries(${target} PRIVATE
     ${ARG_LIBRARIES}
     ${OpenCV_LIBS}
@@ -39,9 +37,6 @@ function(framedag_add_test target source test_name)
   if(ARG_DEFINITIONS)
     target_compile_definitions(${target} PRIVATE ${ARG_DEFINITIONS})
   endif()
-  set_target_properties(${target} PROPERTIES
-    BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib"
-  )
   add_test(NAME ${test_name} COMMAND ${target})
   set_tests_properties(${test_name} PROPERTIES
     TIMEOUT ${ARG_TIMEOUT}

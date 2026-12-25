@@ -994,7 +994,7 @@ bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
                                               std::string& errorOut) {
     const std::string trainer = trainerBinaryPath();
     if (trainer.empty() || !std::filesystem::exists(trainer)) {
-        errorOut = "framedag_trainer binary not found (configure with LibTorch)";
+        errorOut = "trainer binary not found (set FRAMEDAG_TRAINER_BIN or install a training pack)";
         return false;
     }
     const std::filesystem::path dir = job.value("outputDir", "");
@@ -1083,23 +1083,27 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                         bytes.assign(std::istreambuf_iterator<char>(ifs),
                                      std::istreambuf_iterator<char>());
                     }
+                    const std::string runtime = model.value("runtime", "libtorch");
+                    const std::string framework = model.value("framework", runtime);
+                    const std::string precision = model.value("precision", "fp32");
+                    const std::string sha = framedag_auth::sha256Hex(bytes);
                     nlohmann::json modelDoc = {
                         {"id", modelId},
                         {"name", model.value("name", job.value("name", "trained-model"))},
                         {"version", "trained"},
                         {"task", model.value("task", "classification")},
-                        {"framework", "libtorch"},
+                        {"framework", framework},
                         {"filePath", modelPath},
-                        {"sha256", framedag_auth::sha256Hex(bytes)},
+                        {"sha256", sha},
                         {"sizeBytes", bytes.size()},
                         {"inputShapes", nlohmann::json::array({nlohmann::json::array(
                              {1, 3, model.value("inputSize", 32), model.value("inputSize", 32)})})},
                         {"outputShapes", nlohmann::json::array({nlohmann::json::array(
                              {1, model.value("numClasses", 2)})})},
                         {"labels", model.value("labels", nlohmann::json::array())},
-                        {"runtime", "libtorch"},
+                        {"runtime", runtime},
                         {"device", model.value("device", "cpu")},
-                        {"precision", model.value("precision", "fp32")},
+                        {"precision", precision},
                         {"backendOptions", {
                             {"architecture", model.value("architecture", "small_cnn_classifier")},
                             {"inputSize", model.value("inputSize", 32)},
@@ -1108,7 +1112,7 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                             {"trainingJobId", jobId},
                             {"datasetId", job.value("datasetId", "")},
                         }},
-                        {"cacheKey", "libtorch:" + framedag_auth::sha256Hex(bytes).substr(0, 16)},
+                        {"cacheKey", runtime + ":" + sha.substr(0, 16)},
                         {"createdAt", finishedAt},
                     };
                     if (!m_store.insertModel(modelDoc)) {

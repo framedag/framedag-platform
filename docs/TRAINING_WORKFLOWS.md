@@ -1,6 +1,7 @@
-# 推理工作流与训练工作流（LibTorch 后端）设计
+# 推理工作流与训练工作流（LibTorch 示例 pack）设计
 
-本文档描述 FrameDAG 的训练/推理工作流设计，以及使用 LibTorch 做训练和推理验证的实现方案。
+本文档描述 FrameDAG 的训练/推理工作流设计，以及由外部示例 pack 提供的 LibTorch
+训练器和 `torch.classifier` 推理插件实现方案。
 服务仍处于开发阶段，只保留最新设计，不引入 DAG/插件格式的版本兼容层。
 
 ## 1. 目标
@@ -8,7 +9,8 @@
 - 推理工作流：帧驱动 DAG，支持实时视频流部署和数据集批量推理/评估。
 - 训练工作流：离线长任务 DAG，完成数据集、模型、损失、优化器、训练、评估、导出、注册。
 - 两种工作流共享类型化节点模型、节点组、插件机制、模型注册表和 Studio。
-- 使用本机 LibTorch（`/home/laplaceliu/Source/libtorch`）做真实训练和推理验证。
+- 平台核心提供通用训练任务编排与模型注册；LibTorch 参考实现位于
+  `framedag-example-packs/packs/libtorch-training/native`，由 pack 构建并在 e2e 中加载验证。
 
 ## 2. 工作流模型
 
@@ -82,27 +84,34 @@ queued → running → succeeded
   `framedag_trainer` 进程执行；后续扩展远程 Trainer Worker 调度。
 - 支持进度上报、日志/指标查询、取消；检查点和暂停/恢复作为后续增量。
 
-## 5. LibTorch 构建与验证
+## 5. LibTorch 示例 Pack 构建与验证
 
-- CMake 选项：
+平台核心不再直接编译 LibTorch 库、训练器或推理插件；它们作为完整 native 示例位于独立仓库
+[`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 的
+`packs/libtorch-training`：
 
-```bash
-cmake -S . -B build -G Ninja \
-  -DFRAMEDAG_ENABLE_LIBTORCH=ON \
-  -DFRAMEDAG_LIBTORCH_DIR=/home/laplaceliu/Source/libtorch
-```
-
-- 独立库 `framedag_torch` 封装 LibTorch，仅在内部头文件使用 Torch/ATen 类型，
-  不暴露到公共插件 C ABI。
-- 训练器可执行程序 `framedag_trainer` 链接 `framedag_torch`。
-- CUDA 路径需要可加载的 CUDA/cuDNN 运行库；本机已将 cuDNN 组件目录加入
-  `/etc/ld.so.conf.d/framedag-sdk.conf` 并执行 `ldconfig`。
-- 插件 `framedag_plugin_torch` 提供 `torch.classifier` 推理节点。
-- LibTorch 缺失时跳过相关目标，Worker 不广告 `libtorch_cpu` / `libtorch_cuda` 能力。
-- LibTorch 端到端测试案例已提取到独立示例仓库 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 的 `packs/libtorch-training`：
-  - 原生 C++ 测试 `tests/native/test_libtorch_workflow.cpp`：合成分类数据集训练、loss/准确率断言、保存/加载权重与推理一致性；
+- `native/plugin/TorchModels.{h,cpp}`：LibTorch 原生分类模型训练、保存/加载、推理与
+  TorchScript 入口，使用公共 C++ 接口，不暴露到插件 C ABI。
+- `native/plugin/TorchPlugin.cpp`：通过 `framedag_operator.h` / `framedag_operator_cpp.h`
+  注册 `torch.classifier` 类型化描述符，并导出可选 `framedag_plugin_capabilities`（声明
+  `libtorch_cpu` / `libtorch_cuda` 能力）。
+- `native/trainer/main.cpp`：独立训练器，读取作业目录 `job.json`，输出
+  `progress.json` / `metrics.json` / `model.pt` / `model-manifest.json` / `result.json`。
+- `native/CMakeLists.txt` + `scripts/build_native.sh`：基于平台 `FRAMEDAG_LIBTORCH_DIR`
+  （或平台构建缓存 / `$HOME/Source/libtorch`）构建 `libframedag_plugin_torch.so`、
+  `framedag_trainer` 与原生 GTest 测试。
+- 平台集成：Worker 通过多个 `--plugin-dir` 同时加载平台插件目录与 pack 的
+  `build/torch/plugins`；控制面通过 `FRAMEDAG_TRAINER_BIN=<pack>/build/torch/bin/framedag_trainer`
+  启动训练；训练结果中的 `runtime/framework/model` 元数据由控制面按插件约定自动注册。
+- 端到端验证：
+  - 原生 C++ 测试 `tests/native/test_libtorch_workflow.cpp`：合成分类数据集训练、loss/准确率断言、保存/加载权重与推理一致性（CPU/CUDA）；
   - 平台级 e2e `tests/test_libtorch_e2e.py`：通过控制面/训练器/Worker 完成“数据集 → 训练任务 → 模型注册 → 推理部署 → 事件”；
   - Playwright UI 实测脚本 `tests/playwright/training_gpu_e2e.js` 与截图/报告证据位于该 pack 的 `docs/e2e/training-gpu/`。
+- 通过 pack 工具构建并运行 e2e：
+  ```bash
+  python3 tools/framedag_pack.py e2e example.libtorch-training \
+    --platform-root ../framedag-platform --build-dir ../framedag-platform/build
+  ```
 
 ## 6. API 与 Studio
 
@@ -117,13 +126,13 @@ cmake -S . -B build -G Ninja \
 
 已实现并真实跑通：
 
-- LibTorch 构建接入（`FRAMEDAG_ENABLE_LIBTORCH`、`FRAMEDAG_LIBTORCH_DIR`），
-  `framedag_torch` 封装原生 `small_cnn_classifier` 训练、保存/加载、推理与 TorchScript 推理入口。
-- 独立 `framedag_trainer` 进程：读取作业目录 `job.json`，调用 LibTorch 训练，
-  写入 `progress.json` / `metrics.json` / `model.pt` / `model-manifest.json` / `result.json`。
+- 训练任务编排与模型注册：控制面启动外部训练器进程（默认查找 `FRAMEDAG_TRAINER_BIN`），
+  汇总通用训练结果中的模型元数据（runtime/framework/labels/device）并注册。
+- LibTorch 参考实现（`small_cnn_classifier` 训练/加载/推理 + `torch.classifier` 插件 +
+  独立 `framedag_trainer`）位于 `framedag-example-packs/packs/libtorch-training/native`。
 - 数据集 API（分类图像 + 标签，上传 base64 图像落盘到数据目录）；
 - 训练任务 API：创建、查询、日志、取消，控制面按单任务进程调度并在成功后自动注册模型；
-- `torch.classifier` 推理节点（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
+- `torch.classifier` 推理节点在 libtorch-training pack 中实现（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
 - 控制面模型元数据自动注入 `torch.*` 节点（模型路径、架构、输入尺寸、标签、类别数、设备）；
 - Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务，支持训练设备 `auto/cuda/cpu` 选择；
 - 端到端测试已移至 `framedag-example-packs` 的 `packs/libtorch-training`（`tests/test_libtorch_e2e.py` 等），在有 GPU 的环境下自动覆盖 CUDA 训练与 CUDA 推理路径；无 GPU 时自动回退 CPU。
@@ -133,9 +142,9 @@ cmake -S . -B build -G Ninja \
 
 ## 8. 分期
 
-1. LibTorch 构建接入、`framedag_torch`、分类训练/推理库、单元与集成验证。
-2. 数据集/训练任务存储与 API、`framedag_trainer` 训练进程、模型自动注册。
-3. `torch.classifier` 推理插件、控制面模型元数据注入、部署链路。
+1. 数据集/训练任务存储与 API、外部训练器进程协议与模型自动注册。
+2. 控制面模型元数据注入、通用 worker 插件加载/benchmark ABI 与部署链路。
+3. 参考实现（LibTorch 训练器与 `torch.classifier` 插件）作为示例 pack 从零实现与 e2e 验证。
 4. Studio 训练页面与端到端验证。
 5. 后续：检测/分割训练、数据增强、事件/难例数据集导入、远程 Trainer 调度、
    检查点暂停恢复、TorchScript/ONNX 导出。

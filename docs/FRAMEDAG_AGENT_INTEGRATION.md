@@ -104,7 +104,7 @@
   1. `framedag_worker`：现有独立 Worker，不依赖 framedag 库，用于本地/兼容部署；
   2. `framedag_platform_agent`：链接 `framedag_engine_core` + framedag 的 `framedag_base`、`framedag_protos`、`framedag_cluster_client`（以及 `framedag_audio_agent_lib` 的音频解码器；如音频解码放平台侧则链接平台解码器），同时注册两个 gRPC 服务。未提供 `--cluster` 时也可作为独立 worker 运行。
 
-> 构建依赖建议：Agent 主体代码留在 `framedag-platform` 仓库，framedag 提供可被外部消费的 CMake 目标/头文件/proto 生成产物，或采用 framedag 可选 `FRAMEDAG_ENABLE_PLATFORM_AGENT` 把平台作为子项目引入。避免把平台大量依赖（OpenCV/ORT/LibTorch/Python）塞进 framedag 默认构建；Agent 目标默认关闭/单独构建。
+> 构建依赖建议：Agent 主体代码留在 `framedag-platform` 仓库，framedag 提供可被外部消费的 CMake 目标/头文件/proto 生成产物，或采用 framedag 可选 `FRAMEDAG_ENABLE_PLATFORM_AGENT` 把平台作为子项目引入。避免把平台大量依赖（OpenCV/OpenVINO/TensorRT/Python，以及由外部 pack 提供的 ONNX Runtime/LibTorch）塞进 framedag 默认构建；Agent 目标默认关闭/单独构建。
 
 ### 3.2 Agent 启动配置与注册
 

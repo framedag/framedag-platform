@@ -59,6 +59,6 @@ target_link_libraries(framedag_platform_agent PRIVATE
 )
 
 set_target_properties(framedag_platform_agent PROPERTIES
-  BUILD_RPATH "${FRAMEDAG_ORT_DIR}/lib;${FD_BUILD}/source/core/rtc_adapter"
-  INSTALL_RPATH "${FRAMEDAG_ORT_DIR}/lib"
+  BUILD_RPATH "${FD_BUILD}/source/core/rtc_adapter"
+  INSTALL_RPATH ""
 )

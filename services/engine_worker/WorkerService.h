@@ -30,6 +30,7 @@ struct WorkerConfig {
     uint16_t grpcPort = 50080;
     std::string controlPlaneAddress;
     std::string pluginDir;
+    std::vector<std::string> pluginDirs;
 };
 
 class WorkerService final : public framedag::worker::FrameDAGWorkerService::Service {

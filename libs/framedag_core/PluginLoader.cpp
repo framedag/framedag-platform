@@ -12,6 +12,23 @@
 
 namespace framedag_core {
 
+namespace {
+
+template <typename Fn>
+Fn loadOptionalSymbol(void* handle, const char* name)
+{
+    ::dlerror();
+    void* sym = ::dlsym(handle, name);
+    const char* err = ::dlerror();
+    if (!sym || err) return nullptr;
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(sym));
+    std::memcpy(&fn, &sym, sizeof(fn));
+    return fn;
+}
+
+} // namespace
+
 void DlHandleDeleter::operator()(void* handle) const noexcept
 {
     if (handle) {
@@ -62,8 +79,18 @@ bool PluginLoader::loadPluginFile(const std::string& soPath, std::string& errorO
         return false;
     }
 
+    const auto capabilitiesFn = loadOptionalSymbol<FrameDAGPluginCapabilitiesFn>(
+        handle.get(), "framedag_plugin_capabilities");
+    const auto benchmarkFn = loadOptionalSymbol<FrameDAGBenchmarkModelFn>(
+        handle.get(), "framedag_benchmark_model");
+
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_handles.push_back(std::move(handle));
+    PluginRecord record;
+    record.handle = std::move(handle);
+    record.path = soPath;
+    record.capabilities = capabilitiesFn;
+    record.benchmark = benchmarkFn;
+    m_plugins.push_back(std::move(record));
     for (auto& [typeId, op] : entries) {
         m_operators[typeId] = std::move(op);
     }
@@ -101,6 +128,17 @@ int PluginLoader::loadPluginsFromDir(const std::string& dirPath,
     return loaded;
 }
 
+int PluginLoader::loadPluginsFromDirs(const std::vector<std::string>& dirPaths,
+                                      std::vector<std::string>& errorsOut)
+{
+    int loaded = 0;
+    for (const auto& dir : dirPaths) {
+        if (dir.empty()) continue;
+        loaded += loadPluginsFromDir(dir, errorsOut);
+    }
+    return loaded;
+}
+
 const FrameDAGNodeDescriptor* PluginLoader::findOperator(std::string_view typeId) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -117,6 +155,61 @@ std::vector<LoadedOperator> PluginLoader::listOperators() const
         out.push_back(op);
     }
     return out;
+}
+
+std::vector<std::string> PluginLoader::listCapabilitiesJson() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<std::string> out;
+    for (const auto& plugin : m_plugins) {
+        if (!plugin.capabilities) continue;
+        const char* raw = plugin.capabilities();
+        if (raw && *raw) out.emplace_back(raw);
+    }
+    return out;
+}
+
+bool PluginLoader::hasBenchmarkProvider() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& plugin : m_plugins) {
+        if (plugin.benchmark) return true;
+    }
+    return false;
+}
+
+bool PluginLoader::callBenchmark(const std::string& requestJson,
+                                 std::string& responseJson,
+                                 std::string& errorOut) const
+{
+    FrameDAGBenchmarkModelFn fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& plugin : m_plugins) {
+            if (plugin.benchmark) {
+                fn = plugin.benchmark;
+                break;
+            }
+        }
+    }
+    if (!fn) {
+        errorOut = "no loaded plugin provides framedag_benchmark_model";
+        return false;
+    }
+    std::vector<char> response(64 * 1024, '\0');
+    std::vector<char> err(1024, '\0');
+    const int rc = fn(requestJson.c_str(), response.data(), response.size(),
+                      err.data(), err.size());
+    if (rc != 0) {
+        errorOut = err[0] ? std::string(err.data()) : "benchmark failed";
+        return false;
+    }
+    if (response[0] == '\0') {
+        errorOut = "benchmark plugin returned empty response";
+        return false;
+    }
+    responseJson.assign(response.data());
+    return true;
 }
 
 } // namespace framedag_core

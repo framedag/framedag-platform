@@ -366,7 +366,7 @@ TEST(EngineAndWorkerTest, WorkerGrpcStreamPreviewAndScanBranches) {
 TEST(EngineAndWorkerTest, EventPolicyControlsDerivedOutputEvents) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
-    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4)
+    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 3)
         << (errors.empty() ? "" : errors.front());
     auto jpeg = makeSyntheticJpeg();
 
@@ -434,7 +434,7 @@ TEST(EngineAndWorkerTest, EventPolicyControlsDerivedOutputEvents) {
 TEST(EngineAndWorkerTest, MultiStreamSyncMultiInputDagExecutor) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> loadErrors;
-    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 4)
+    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 3)
         << (loadErrors.empty() ? "" : loadErrors.front());
 
     framedag_engine::MediaStreamHub hub;

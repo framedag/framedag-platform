@@ -174,6 +174,19 @@ struct FrameDAGNodeDescriptor {
 
 typedef const FrameDAGNodeDescriptor* (*FrameDAGRegisterOperatorsFn)(size_t* out_count);
 
+// Optional ABI extensions exported by a plugin shared library.
+// framedag_plugin_capabilities(): returns a static JSON string describing the
+// plugin runtime capabilities, e.g. {"backends":["ort_cpu","ort_cuda"]}.
+// framedag_benchmark_model(): runs a model benchmark; requestJson carries the
+// model path/backend/input shape and responseJson receives a JSON object with
+// fps, p50Ms/p95Ms/p99Ms, resolvedBackend and tensor names/shapes.
+typedef const char* (*FrameDAGPluginCapabilitiesFn)(void);
+typedef int (*FrameDAGBenchmarkModelFn)(const char* request_json,
+                                        char* response_json,
+                                        size_t response_json_size,
+                                        char* err_buf,
+                                        size_t err_buf_len);
+
 #if defined(_WIN32)
 #define FRAMEDAG_PLUGIN_EXPORT __declspec(dllexport)
 #elif defined(__GNUC__) || defined(__clang__)

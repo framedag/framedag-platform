@@ -139,8 +139,9 @@ def my_threshold_py(frame: FrameView, config):
 
 ### 6.2 C++ 类型化插件
 
-所有内置 C++ 插件（ORT / OpenVINO / TensorRT / CV / Tracking / Python Proxy）都使用同一份
-类型化 C ABI（`libs/framedag_sdk/framedag_operator.h`）：
+所有 C++ 插件（平台内置的 OpenVINO / TensorRT / CV / Tracking / Python Proxy，以及外部
+示例 pack 构建的 ONNX Runtime / LibTorch 插件）都使用同一份类型化 C ABI
+（`libs/framedag_sdk/framedag_operator.h`）：
 
 - 描述符声明类型化输入/输出端口（含默认值、值约束、UI 元数据、可变端口标记）。
 - `process(instance, inputs, input_count, outputs, output_count, ...)` 按端口顺序接收
