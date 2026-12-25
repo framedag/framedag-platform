@@ -1243,6 +1243,16 @@ export const zh: Record<string, string> = {
   "Media Library": "媒体库",
   "Watch live overlay frames, activation policy state and per-node latency": "实时查看叠加帧、生效策略状态与逐节点延迟",
   "Compose typed operator nodes and debug single frames": "编排类型化算子节点并调试单帧",
+  "Delete Node": "删除节点",
+  "Delete Connection": "删除连线",
+  "Delete Selected ({count})": "删除所选 ({count})",
+  "Deleted {count} item(s)": "已删除 {count} 个元素",
+  "Connection": "连线",
+  "Connection deleted": "连线已删除",
+  "Delete selected nodes / edges (Delete)": "删除选中的节点 / 连线（Delete）",
+  "Select a node or connection on the canvas to inspect or delete it": "在画布中选择节点或连线以查看或删除",
+  "Click the × on the connection or press Delete to remove it.": "点击连线上的 × 或按 Delete 键删除连线。",
+  "{nodes} nodes · {edges} edges": "节点 {nodes} · 连线 {edges}",
 }
 
 export default zh

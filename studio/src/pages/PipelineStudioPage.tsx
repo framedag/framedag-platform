@@ -5,22 +5,26 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Background,
+  BaseEdge,
   Controls,
+  EdgeLabelRenderer,
   Handle,
   Position,
   ReactFlow,
   addEdge,
+  getBezierPath,
   useEdgesState,
   useNodeConnections,
   useNodesState,
   useReactFlow,
   type Connection,
   type Edge,
+  type EdgeProps,
   type Node,
   type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { Bug, Play, Plus, Save, Trash2, Upload } from 'lucide-react'
+import { ArrowRight, Bug, Play, Plus, Save, Trash2, Upload, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/PageHeader'
 import { Badge } from '@/components/ui/badge'
@@ -424,6 +428,64 @@ function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
 
 const nodeTypes = { operator: OperatorNode }
 
+function DeletableEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style,
+  selected,
+}: EdgeProps) {
+  const { t } = useI18n()
+  const rf = useReactFlow()
+  const [edgePath, labelX, labelY] = getBezierPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+  })
+  return (
+    <>
+      <BaseEdge id={id} path={edgePath} style={style} interactionWidth={24} />
+      <EdgeLabelRenderer>
+        <div
+          className="nodrag nopan"
+          style={{
+            position: 'absolute',
+            transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+            pointerEvents: 'all',
+          }}
+        >
+          <button
+            type="button"
+            aria-label={t('Delete Connection')}
+            title={t('Delete Connection')}
+            data-testid="edge-delete"
+            onClick={(event) => {
+              event.stopPropagation()
+              event.preventDefault()
+              rf.setEdges((current) => current.filter((edge) => edge.id !== id))
+              toast.success(t('Connection deleted'))
+            }}
+            className={`flex size-4 items-center justify-center rounded-full bg-surface text-ink-3 opacity-80 shadow-btn ring-1 ring-line transition-[opacity,color,background-color] duration-150 hover:bg-red-tint hover:text-red hover:opacity-100 ${
+              selected ? 'text-ink opacity-100 ring-brand/50' : ''
+            }`}
+          >
+            <X className="size-2.5" />
+          </button>
+        </div>
+      </EdgeLabelRenderer>
+    </>
+  )
+}
+
+const edgeTypes = { deletable: DeletableEdge }
+
 function splitEndpoint(value: string): { node: string; port?: string } {
   const idx = value.indexOf(':')
   if (idx < 0) return { node: value }
@@ -540,6 +602,7 @@ function dagToFlow(
       target: dst.node,
       sourceHandle,
       targetHandle,
+      type: 'deletable',
       animated: true,
       style: { stroke: portStyle(srcPort?.type ?? 'Frame').color },
     }
@@ -564,6 +627,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const [selectedPipeId, setSelectedPipeId] = useState<string>('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([])
+  const [selectedEdgeIds, setSelectedEdgeIds] = useState<string[]>([])
   const [groups, setGroups] = useState<Record<string, NodeGroupDef>>({})
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<FlowNodeData>>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
@@ -605,10 +669,19 @@ export function PipelineStudioPage({ onDeployed }: Props) {
       setGroups(pipeGroups)
       const map = dagOpsMap(baseOps, pipeGroups)
       const f = dagToFlow(pipe.dag, map)
-      setNodes(f.nodes)
+      const initialNodeId = f.nodes[0]?.id ?? null
+      setNodes(
+        initialNodeId
+          ? f.nodes.map((node) => ({ ...node, selected: node.id === initialNodeId }))
+          : f.nodes,
+      )
       setEdges(f.edges)
-      setSelectedNodeId(f.nodes[0]?.id ?? null)
-      setSelectedNodeIds((prev) => (prev.length === 0 ? prev : []))
+      setSelectedNodeId(initialNodeId)
+      setSelectedNodeIds((prev) => {
+        const next = initialNodeId ? [initialNodeId] : []
+        return prev.length === next.length && prev.every((id, i) => id === next[i]) ? prev : next
+      })
+      setSelectedEdgeIds((prev) => (prev.length === 0 ? prev : []))
       setDebugRes(null)
       setActiveDebugNode(null)
       setActiveDebugPort(null)
@@ -647,22 +720,121 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     () => nodes.find((n) => n.id === selectedNodeId) ?? null,
     [nodes, selectedNodeId],
   )
+  const selectedEdge = useMemo(
+    () => edges.find((e) => selectedEdgeIds.includes(e.id)) ?? null,
+    [edges, selectedEdgeIds],
+  )
+  const effectiveSelectedNodeIds = useMemo(() => {
+    if (selectedNodeIds.length > 0) return selectedNodeIds
+    return selectedNodeId ? [selectedNodeId] : []
+  }, [selectedNodeId, selectedNodeIds])
+  const selectedCount = effectiveSelectedNodeIds.length + selectedEdgeIds.length
+  const deleteActionLabel =
+    selectedCount > 1
+      ? t('Delete Selected ({count})', { count: selectedCount })
+      : selectedEdge && !selectedNode
+        ? t('Delete Connection')
+        : t('Delete Node')
+
+  // Keep selection state honest when nodes/edges are removed (for example via
+  // the inline × button on a connection).
+  useEffect(() => {
+    setSelectedNodeIds((prev) => {
+      const next = prev.filter((id) => nodes.some((n) => n.id === id))
+      return next.length === prev.length ? prev : next
+    })
+    setSelectedNodeId((prev) => (prev && nodes.some((n) => n.id === prev) ? prev : null))
+  }, [nodes])
+
+  useEffect(() => {
+    setSelectedEdgeIds((prev) => {
+      const next = prev.filter((id) => edges.some((e) => e.id === id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [edges])
 
   // React Flow calls onSelectionChange on every render with a fresh array.
   // Compare IDs and keep the previous state reference when nothing changed,
   // otherwise React 19 throws "Maximum update depth exceeded".
   const handleSelectionChange = useCallback(
-    ({ nodes: selected }: { nodes: Array<{ id: string }> }) => {
-      const nextIds = selected.map((n) => n.id)
+    ({
+      nodes: selectedNodes,
+      edges: selectedEdges,
+    }: {
+      nodes: Array<{ id: string }>
+      edges?: Array<{ id: string }>
+    }) => {
+      const nextNodeIds = selectedNodes.map((n) => n.id)
+      const nextEdgeIds = (selectedEdges ?? []).map((e) => e.id)
       setSelectedNodeIds((prev) => {
-        if (prev.length === nextIds.length && prev.every((id, index) => id === nextIds[index])) {
+        if (
+          prev.length === nextNodeIds.length &&
+          prev.every((id, index) => id === nextNodeIds[index])
+        ) {
           return prev
         }
-        return nextIds
+        return nextNodeIds
+      })
+      setSelectedEdgeIds((prev) => {
+        if (
+          prev.length === nextEdgeIds.length &&
+          prev.every((id, index) => id === nextEdgeIds[index])
+        ) {
+          return prev
+        }
+        return nextEdgeIds
+      })
+      setSelectedNodeId((prev) => {
+        if (prev && nextNodeIds.includes(prev)) return prev
+        if (nextNodeIds.length > 0) return nextNodeIds[nextNodeIds.length - 1]
+        return prev
       })
     },
     [],
   )
+
+  const deleteSelection = useCallback(() => {
+    const nodeIds = new Set(effectiveSelectedNodeIds)
+    if (selectedNodeId) nodeIds.add(selectedNodeId)
+    const edgeIds = new Set(selectedEdgeIds)
+    if (nodeIds.size === 0 && edgeIds.size === 0) return
+    setNodes((ns) => ns.filter((n) => !nodeIds.has(n.id)))
+    setEdges((es) =>
+      es.filter(
+        (e) => !edgeIds.has(e.id) && !nodeIds.has(e.source) && !nodeIds.has(e.target),
+      ),
+    )
+    setSelectedNodeId(null)
+    setSelectedNodeIds([])
+    setSelectedEdgeIds([])
+    const count = nodeIds.size + edgeIds.size
+    toast.success(t('Deleted {count} item(s)', { count }))
+  }, [
+    effectiveSelectedNodeIds,
+    selectedEdgeIds,
+    selectedNodeId,
+    setEdges,
+    setNodes,
+    t,
+  ])
+
+  // Delete/Backspace removes the current selection while typing in inputs is
+  // still safe. React Flow's built-in key handler is disabled below so both
+  // nodes and connections follow the same deletion path.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Delete' && event.key !== 'Backspace') return
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      if (customOpen || groupOpen || deployOpen) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
+      if (selectedCount === 0) return
+      event.preventDefault()
+      deleteSelection()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [customOpen, deleteSelection, deployOpen, groupOpen, selectedCount])
 
   useEffect(() => {
     if (selectedNode) {
@@ -753,6 +925,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         addEdge(
           {
             ...conn,
+            type: 'deletable',
             animated: true,
             style: { stroke: portStyle(sourcePort.type).color },
           },
@@ -789,9 +962,13 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         inputs: defaultInputs,
       },
     }
-    setNodes((ns) => [...ns, newNode])
+    setNodes((ns) => [
+      ...ns.map((node) => (node.selected ? { ...node, selected: false } : node)),
+      { ...newNode, selected: true },
+    ])
     setSelectedNodeId(id)
     setSelectedNodeIds([id])
+    setSelectedEdgeIds([])
     setJsonDraft(JSON.stringify(defaultInputs, null, 2))
   }
 
@@ -822,14 +999,6 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     } catch {
       toast.error(t('Invalid JSON'))
     }
-  }
-
-  const deleteSelectedNode = () => {
-    if (!selectedNodeId) return
-    setNodes((ns) => ns.filter((n) => n.id !== selectedNodeId))
-    setEdges((es) => es.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId))
-    setSelectedNodeId(null)
-    setSelectedNodeIds([])
   }
 
   const openGroupDialog = () => {
@@ -975,6 +1144,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           sourceHandle: e.sourceHandle,
           target: groupNodeId,
           targetHandle: inName,
+          type: 'deletable',
           animated: true,
           style: e.style,
         })
@@ -988,6 +1158,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           sourceHandle: outName,
           target: e.target,
           targetHandle: e.targetHandle,
+          type: 'deletable',
           animated: true,
           style: { stroke: portStyle(outPort?.type ?? 'Frame').color },
         })
@@ -1057,6 +1228,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         sourceHandle: src.port,
         target,
         targetHandle: dst.port,
+        type: 'deletable',
         animated: true,
         style: styleForPort(source, src.port, 'output'),
       })
@@ -1075,6 +1247,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           sourceHandle: e.sourceHandle,
           target,
           targetHandle: tgt.port,
+          type: 'deletable',
           animated: true,
           style: e.style,
         })
@@ -1090,6 +1263,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           sourceHandle: src.port,
           target: e.target,
           targetHandle: e.targetHandle,
+          type: 'deletable',
           animated: true,
           style: styleForPort(source, src.port, 'output'),
         })
@@ -1475,17 +1649,50 @@ export function PipelineStudioPage({ onDeployed }: Props) {
 
         {/* React Flow Canvas */}
         <Card className="min-h-0 gap-0 overflow-hidden py-0 lg:col-span-6">
-          <div className="surface-grid h-full w-full">
+          <div className="surface-grid relative h-full w-full">
+            <div className="absolute top-3 right-3 z-10 flex items-center gap-1.5">
+              <span className="rounded-full bg-surface/90 px-2.5 py-1 text-[10.5px] font-medium text-ink-3 shadow-hairline backdrop-blur">
+                {t('{nodes} nodes · {edges} edges', { nodes: nodes.length, edges: edges.length })}
+              </span>
+              {selectedCount > 0 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 rounded-full border-red/30 bg-red-tint px-2.5 text-[11px] text-red shadow-none hover:bg-red-tint/70 hover:text-red"
+                  onClick={deleteSelection}
+                  title={t('Delete selected nodes / edges (Delete)')}
+                >
+                  <Trash2 className="size-3" />
+                  {deleteActionLabel}
+                </Button>
+              )}
+            </div>
             <ReactFlow
               nodes={nodes}
               edges={edges}
               nodeTypes={nodeTypes}
+              edgeTypes={edgeTypes}
+              deleteKeyCode={null}
+              defaultEdgeOptions={{ type: 'deletable' }}
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onConnect={onConnect}
               isValidConnection={isValidConnection}
               onSelectionChange={handleSelectionChange}
-              onNodeClick={(_, n) => setSelectedNodeId(n.id)}
+              onNodeClick={(_, n) => {
+                setSelectedNodeId(n.id)
+                setSelectedEdgeIds([])
+              }}
+              onEdgeClick={(_, edge) => {
+                setSelectedNodeId(null)
+                setSelectedNodeIds([])
+                setSelectedEdgeIds([edge.id])
+              }}
+              onPaneClick={() => {
+                setSelectedNodeId(null)
+                setSelectedNodeIds([])
+                setSelectedEdgeIds([])
+              }}
               fitView
             >
               <Background gap={18} size={1} color="var(--line-strong)" />
@@ -1497,7 +1704,9 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         {/* Schema Inspector */}
         <Card className="min-h-0 lg:col-span-3">
           <CardHeader className="shrink-0 flex flex-row items-center justify-between space-y-0 px-4 pt-1 pb-0">
-            <CardTitle className="text-sm">{t('Node Properties')}</CardTitle>
+            <CardTitle className="text-sm">
+              {selectedNode ? t('Node Properties') : selectedEdge ? t('Connection') : t('Node Properties')}
+            </CardTitle>
             {selectedNode && (
               <div className="flex items-center gap-1">
                 {selectedNode.data.typeId.startsWith('group.') && (
@@ -1505,16 +1714,71 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                     {t('Expand Node Group')}
                   </Button>
                 )}
-                <Button variant="ghost" size="icon-sm" className="size-7 text-destructive" onClick={deleteSelectedNode}>
-                  <Trash2 className="h-3.5 w-3.5" />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 border-red/25 px-2 text-[11px] text-red shadow-none hover:bg-red-tint hover:text-red"
+                  onClick={deleteSelection}
+                  title={t('Delete selected nodes / edges (Delete)')}
+                >
+                  <Trash2 className="size-3" />
+                  {deleteActionLabel}
                 </Button>
               </div>
             )}
           </CardHeader>
           <CardContent className="min-h-0 flex-1 px-4 pt-1 pb-1">
             <ScrollArea className="h-full pr-2">
-              {!selectedNode ? (
-                <p className="py-6 text-xs text-ink-3">{t('Click an operator node on the canvas to edit parameters')}</p>
+              {!selectedNode && selectedEdge ? (
+                <div className="space-y-4 py-2">
+                  <div className="space-y-2 rounded-control bg-inset p-3 shadow-hairline">
+                    <div className="text-[10px] font-semibold tracking-[0.08em] text-ink-3 uppercase">
+                      {t('Connection')}
+                    </div>
+                    <div className="flex items-center gap-2 text-xs font-medium text-ink">
+                      <span
+                        className="min-w-0 flex-1 truncate"
+                        title={
+                          nodes.find((n) => n.id === selectedEdge.source)?.data.label ??
+                          selectedEdge.source
+                        }
+                      >
+                        {nodes.find((n) => n.id === selectedEdge.source)?.data.label ??
+                          selectedEdge.source}
+                      </span>
+                      <ArrowRight className="size-3.5 shrink-0 text-ink-3" />
+                      <span
+                        className="min-w-0 flex-1 truncate"
+                        title={
+                          nodes.find((n) => n.id === selectedEdge.target)?.data.label ??
+                          selectedEdge.target
+                        }
+                      >
+                        {nodes.find((n) => n.id === selectedEdge.target)?.data.label ??
+                          selectedEdge.target}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[10.5px] text-ink-3">
+                      {selectedEdge.sourceHandle ?? 'frame'} → {selectedEdge.targetHandle ?? 'frame'}
+                    </div>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-ink-3">
+                    {t('Click the × on the connection or press Delete to remove it.')}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="w-full border-red/25 text-red shadow-none hover:bg-red-tint hover:text-red"
+                    onClick={deleteSelection}
+                  >
+                    <Trash2 className="size-3.5" />
+                    {t('Delete Connection')}
+                  </Button>
+                </div>
+              ) : !selectedNode ? (
+                <p className="py-6 text-xs text-ink-3">
+                  {t('Select a node or connection on the canvas to inspect or delete it')}
+                </p>
               ) : (
                 <div className="space-y-6">
                   <div className="rounded-md bg-muted/60 p-2.5">
