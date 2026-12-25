@@ -120,5 +120,9 @@ jobs:
           output-file: sbom-root.cdx.json
           artifact-name: framedag-platform-sbom
 
+      - name: Generate frontend SBOM (npm)
+        working-directory: studio
+        run: npm sbom --sbom-format=cyclonedx --sbom-type=application > ../sbom-studio.cdx.json
+
       - name: License policy check
-        run: python3 scripts/license_policy.py sbom-root.cdx.json
+        run: python3 scripts/license_policy.py sbom-root.cdx.json sbom-studio.cdx.json
