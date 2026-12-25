@@ -547,6 +547,59 @@ candidate ──评估通过/人工确认──> validated ──设为生产─
 - 回放执行与线上部署共享算子插件、模型绑定注入和沙箱环境，保证“离线评估逻辑 = 线上推理逻辑”。
 - 输出标准化预测（分类标签/分数、检测框、掩码、事件），与数据集 Ground Truth 对比；逐样本结果可供 UI 查看失败样例。
 
+### 7.4 远程 Trainer Worker 与外部执行环境边界
+
+#### 7.4.1 远程 Trainer Worker 的定义
+
+“远程 Trainer Worker”是**由平台统一管理、可受审计的训练执行节点**，不是对任意外部 notebook 环境的封装。它负责运行 pack 提供的 `framedag_trainer`，与当前控制面本机启动 `trainer` 进程保持相同作业目录协议和产物格式。
+
+可部署形态（核心设计范围）：
+
+- 独立 Linux GPU 服务器或虚拟机；
+- Kubernetes Job/Pod（按任务或常驻池调度）；
+- Slurm 等批处理调度系统包装的任务进程；
+- 企业内网/私有集群中的受控训练节点。
+
+不要求控制面能主动访问 Worker 的内网地址：Worker 通过出站 HTTPS/WSS 主动注册、心跳和拉取任务，控制面只向已授权 Worker 下发租约。Worker 需上报运行时能力（runtime/framework、支持的任务与架构、设备、CPU/GPU/磁盘、trainer 版本），控制面按能力匹配队列中的训练任务。
+
+一次远程训练的基本流程：
+
+1. Worker 使用一次性加入令牌或受限平台 token 注册，获得带 TTL 的节点身份与心跳租约；
+2. 控制面按 `taskType + trainerRuntime + architecture + device` 匹配并租出 queued 训练任务；
+3. Worker 拉取 `job.json` 与数据集版本 manifest，按 manifest 拉取数据集（平台 API/对象存储）；
+4. Worker 运行 `framedag_trainer` 或兼容 trainer，周期上报 progress、日志分片和心跳；
+5. 训练结束上传 model/checkpoint/result，附带 sha256 校验；控制面确认后注册模型版本并完成任务；
+6. 心跳超时、租约失效或 Worker 取消/断开时，任务进入失败/重新排队策略（可配置重试次数与幂等保护）。
+
+安全约束：
+
+- Worker 必须鉴权并携带最小权限 scope（`training:run` + 指定任务/产物路径），支持吊销；
+- 数据路径和产物路径限制在任务目录，禁止跨任务读取；
+- 远程产物必须校验 hash 后才能注册为模型版本；
+- 所有注册、租约、取消、产物登记写入审计日志；
+- 数据集/模型传输可走现有控制面 API，后续可接入 S3 兼容对象存储做分片断点传输。
+
+#### 7.4.2 Google Colab 的定位
+
+**核心设计不涉及 Google Colab，也不将 Colab 作为生产级远程 Trainer Worker。** Colab 是交互式 notebook 环境，不满足稳定常驻调度的前提：
+
+- 实例会因空闲、超时或配额限制被回收，无法保证任务期间在线；
+- 没有稳定公网入站地址，只能做纯出站连接或额外隧道；
+- `/content` 等本地存储是临时的，不适合数据与模型产物的可靠持久化；
+- GPU/CPU 配额与自动化、非交互式计算受服务方条款限制；
+- notebook 中的凭据难以像专用 Worker 一样安全隔离；长时间训练存在断线丢失风险。
+
+如果后续确实希望利用 Colab 的临时 GPU，**只能作为可选的实验性“外部笔记本算力接入（bring-your-own-compute connector）”**，并且需满足：
+
+- 仅在 notebook 内手动启动一个轻量 connector，不作为常驻服务；
+- 仅使用短期、最小权限、可随时吊销的受限 token，禁止写入长期管理员密钥；
+- 仅支持出站连接，注册为 TTL 很短的临时 Worker，一次只租用一个小任务；
+- 数据与产物全部通过平台/对象存储按需下载上传，不依赖本地磁盘长期保存；
+- 任务中断后由控制面标记失败或重新排队，支持从已上传 checkpoint 恢复（若 trainer 支持）；
+- 仅用于演示、实验或小规模研究任务，不纳入核心 Phase 1/2/3 交付与生产 SLA，不影响平台核心对 pack/trainer 协议的解耦。
+
+建议优先级：先完成受控远程 Trainer Worker（独立主机/K8s/Slurm），再评估是否需要 Colab connector；Colab 接入不应反向影响平台调度与安全模型的设计。
+
 ---
 
 ## 8. 权限、审计与复现
@@ -597,7 +650,7 @@ candidate ──评估通过/人工确认──> validated ──设为生产─
 
 ### Phase 3：规模化与智能化
 
-- 远程 Trainer Worker 调度与多 GPU；评估/训练资源配额。
+- 远程 Trainer Worker 调度与多 GPU（受控节点：独立主机/K8s/Slurm；Colab 等外部 notebook 环境下文仅作为可选实验性 connector，不属于本阶段核心交付）；评估/训练资源配额。
 - 主动学习/难例自动采样策略；模型漂移监控与自动回流建议。
 - 流水线/模型 A/B 评估、灰度/影子部署；更完整的实验管理与报表。
 
@@ -613,4 +666,5 @@ candidate ──评估通过/人工确认──> validated ──设为生产─
 | 现有模型兼容 | 现有 `models` 行直接升级为版本记录，自动补默认 family 与 `production`/`legacy` 标记，旧 API 保持可读。 |
 | 旧数据兼容 | 现有数据集视为 `v1` 冻结版本；训练任务补默认 `datasetVersionId` 与 `experimentId`。 |
 | 评估口径一致性 | 离线回放必须复用 Worker 推理 DAG 和模型绑定注入，避免训练/部署预处理不一致导致指标失真。 |
+| 远程训练节点与 Colab | 远程 Trainer Worker 由平台鉴权、租约和审计管理；Colab 仅限可选实验性笔记本 connector，不作为生产调度节点，也不影响核心协议设计。 |
 | 越权/误部署 | 模型晋升和部署需要独立 scope + 审计；pipeline 绑定 candidate 模型在部署前强提示/可配置禁止。 |
