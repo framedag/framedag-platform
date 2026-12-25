@@ -13,16 +13,6 @@ pkg_check_modules(NICE REQUIRED IMPORTED_TARGET nice)
 pkg_check_modules(SRTP2 REQUIRED IMPORTED_TARGET libsrtp2)
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 
-# Generate deterministic ONNX test models at configure time
-set(FRAMEDAG_TEST_MODELS_DIR "${CMAKE_CURRENT_BINARY_DIR}/models")
-execute_process(
-  COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_test_onnx.py" "${FRAMEDAG_TEST_MODELS_DIR}"
-  RESULT_VARIABLE _gen_res
-)
-if(NOT _gen_res EQUAL 0)
-  message(FATAL_ERROR "Failed to generate ONNX test models")
-endif()
-
 # Shared helper for test executables: wires shared test headers/dependencies,
 # ORT BUILD_RPATH and CTest timeout/labels in one place.
 function(framedag_add_test target source test_name)
@@ -70,17 +60,14 @@ framedag_add_test(test_framedag_core test_framedag_core.cpp framedag_core_and_au
     Boost::system
 )
 
-framedag_add_test(test_engine_and_ort test_engine_and_ort.cpp engine_and_ort
+framedag_add_test(test_engine_and_worker test_engine_and_worker.cpp engine_and_worker
   TIMEOUT 300
   LABELS integration
   LIBRARIES
     framedag_engine_lib
-    framedag_ort
-    onnxruntime
     PkgConfig::GRPC
   DEFINITIONS
     FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-    FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
     FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
 
@@ -92,7 +79,6 @@ framedag_add_test(test_image_graph test_image_graph.cpp image_graph
     PkgConfig::GRPC
   DEFINITIONS
     FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-    FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
     FRAMEDAG_SANDBOX_DIR="${CMAKE_SOURCE_DIR}/python_sandbox"
 )
 
@@ -160,32 +146,6 @@ framedag_add_test(test_gb28181_native test_gb28181_native.cpp gb28181_native_sip
     PkgConfig::FFMPEG
 )
 
-if(TARGET framedag_torch)
-  framedag_add_test(test_libtorch_workflow test_libtorch_workflow.cpp libtorch_workflow
-    TIMEOUT 300
-    LABELS integration
-    LIBRARIES
-      framedag_torch
-  )
-  if(FRAMEDAG_LIBTORCH_DIR)
-    set_target_properties(test_libtorch_workflow PROPERTIES
-      BUILD_RPATH "${FRAMEDAG_LIBTORCH_DIR}/lib"
-    )
-  endif()
-endif()
-
-if(FRAMEDAG_LIBTORCH_FOUND)
-  add_test(
-    NAME training_workflow_e2e
-    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/training_e2e.py" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
-  )
-  set_tests_properties(training_workflow_e2e PROPERTIES
-    TIMEOUT 300
-    LABELS integration
-    ENVIRONMENT "FRAMEDAG_TRAINER_BIN=${CMAKE_BINARY_DIR}/services/trainer/framedag_trainer"
-  )
-endif()
-
 framedag_add_test(test_control_plane test_control_plane.cpp control_plane_integration
   TIMEOUT 300
   LABELS integration
@@ -199,5 +159,4 @@ framedag_add_test(test_control_plane test_control_plane.cpp control_plane_integr
     OpenSSL::Crypto
   DEFINITIONS
     FRAMEDAG_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
-    FRAMEDAG_TEST_MODELS_DIR="${FRAMEDAG_TEST_MODELS_DIR}"
 )

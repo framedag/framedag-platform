@@ -16,10 +16,6 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <onnxruntime_cxx_api.h>
-
-#include "OrtBackend.h"
-
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -32,19 +28,16 @@
 using namespace framedag_test;
 using namespace std::chrono_literals;
 
-TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
+TEST(EngineAndWorkerTest, FullDagDebugFrameWithTrackingAndHardExample) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
     const int loaded = loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
-    EXPECT_GE(loaded, 4) << "Expected at least 4 plugin libraries (CV + ORT + Tracking + Python)";
-    EXPECT_GE(loader.listOperators().size(), 6u) << "Expected >= 6 operators registered";
+    EXPECT_GE(loaded, 3) << "Expected at least CV + Tracking + Python plugins";
+    EXPECT_GE(loader.listOperators().size(), 5u) << "Expected >= 5 built-in operators";
     EXPECT_TRUE(errors.empty()) << (errors.empty() ? "" : errors[0]);
 
-    const std::string yoloPath = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx";
-    const std::string clsPath = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_cls.onnx";
-
     nlohmann::json dag = {
-        {"id", "ort-test"},
+        {"id", "engine-worker-test"},
         {"execution_mode", "strict_deterministic"},
         {"nodes",
          nlohmann::json::array({
@@ -53,19 +46,6 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
              {{"id", "contour"},
               {"type", "cv.threshold_contour"},
               {"inputs", {{"threshold", 150}, {"min_area", 400}, {"label", "block"}}}},
-             {{"id", "yolo"},
-              {"type", "ort.yolo_detect"},
-              {"inputs",
-               {{"model_path", yoloPath},
-                {"input_width", 64},
-                {"input_height", 64},
-                {"conf", 0.25},
-                {"labels", nlohmann::json::array({"ok_part", "defect"})}}}},
-             {{"id", "cls"},
-              {"type", "ort.classifier"},
-              {"inputs",
-               {{"model_path", clsPath},
-                {"labels", nlohmann::json::array({"normal", "scratch", "stain"})}}}},
              {{"id", "track"},
               {"type", "track.bytetrack"},
               {"inputs", {{"track_thresh", 0.4}, {"match_iou", 0.25}, {"max_lost", 10}}}},
@@ -80,18 +60,16 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
                         nlohmann::json::array({{0, 0}, {640, 0}, {640, 360}, {0, 360}})}}})}}}},
              {{"id", "measure"},
               {"type", "cv.geometry_measure"},
-              {"inputs", {{"mm_per_pixel", 0.25}, {"min_width_mm", 5.0}, {"max_width_mm", 80.0}}}},
+              {"inputs", {{"mm_per_pixel", 0.25}, {"min_width_mm", 5.0}, {"max_width_mm", 400.0}}}},
              {{"id", "hard"},
               {"type", "sink.hard_example"},
-              {"inputs", {{"min_conf", 0.25}, {"max_conf", 0.65}, {"max_per_min", 60}}}},
+              {"inputs", {{"min_conf", 0.80}, {"max_conf", 0.95}, {"max_per_min", 60}}}},
          })},
         {"edges",
          nlohmann::json::array({
              {{"from", "src"}, {"to", "prep"}},
              {{"from", "prep"}, {"to", "contour"}},
-             {{"from", "contour"}, {"to", "yolo"}},
-             {{"from", "yolo"}, {"to", "cls"}},
-             {{"from", "cls"}, {"to", "track"}},
+             {{"from", "contour"}, {"to", "track"}},
              {{"from", "track"}, {"to", "zone"}},
              {{"from", "zone"}, {"to", "measure"}},
              {{"from", "measure"}, {"to", "hard"}},
@@ -104,29 +82,25 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
         dag.dump(), jpeg.data(), jpeg.size(), {}, &loader, reply);
     ASSERT_TRUE(ok) << reply.error();
     EXPECT_TRUE(reply.ok()) << reply.error();
-    EXPECT_GE(reply.nodes_size(), 8);
+    EXPECT_GE(reply.nodes_size(), 7);
 
     auto finalAnn = nlohmann::json::parse(reply.final_annotations_json(), nullptr, false);
     ASSERT_FALSE(finalAnn.is_discarded());
-    EXPECT_GE(finalAnn["detections"].size(), 2u);
+    EXPECT_GE(finalAnn["detections"].size(), 1u);
     EXPECT_GE(finalAnn["measurements"].size(), 1u);
     EXPECT_GE(finalAnn["events"].size(), 1u);
 
-    // Check ByteTrack assigned track_id >= 1
     bool hasTrackId = false;
     for (const auto& d : finalAnn["detections"]) {
         if (d.value("track_id", -1LL) > 0) hasTrackId = true;
     }
     EXPECT_TRUE(hasTrackId);
-
-    // Check hard_example triggered on mid-confidence 0.48 detection from test_yolo.onnx
     EXPECT_TRUE(finalAnn.value("hard_example", false))
-        << "Expected hard_example=true for 0.48 detection: " << finalAnn.dump();
+        << "Expected hard_example=true: " << finalAnn.dump();
 
-    // Canonical Event v1 derived from inference/algorithm outputs and explicit rules.
     ASSERT_GT(reply.events_size(), 0);
-    bool sawInferenceDetection = false;
-    bool sawAlgorithmMeasurement = false;
+    bool sawDetection = false;
+    bool sawMeasurement = false;
     bool sawZoneIntrusion = false;
     bool sawNgJudgement = false;
     for (int i = 0; i < reply.events_size(); ++i) {
@@ -134,28 +108,18 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
         EXPECT_EQ(ev.schema_version(), "1.0");
         EXPECT_FALSE(ev.event_type().empty());
         EXPECT_FALSE(ev.category().empty());
-        if (ev.event_type() == "inference.detection") {
-            sawInferenceDetection = true;
-            EXPECT_EQ(ev.node_id(), "yolo");
-            EXPECT_EQ(ev.operator_type(), "ort.yolo_detect");
-            EXPECT_EQ(ev.source_runtime(), "onnxruntime");
-            EXPECT_FALSE(ev.source_backend().empty());
-            EXPECT_EQ(ev.category(), "inference");
-            EXPECT_GE(ev.object_count(), 2);
-            EXPECT_GT(ev.confidence(), 0.0);
-            EXPECT_NE(ev.group_key().find("yolo:"), std::string::npos);
+        if (ev.event_type() == "algorithm.detection") {
+            sawDetection = true;
+            EXPECT_EQ(ev.node_id(), "contour");
+            EXPECT_EQ(ev.operator_type(), "cv.threshold_contour");
+            EXPECT_EQ(ev.source_runtime(), "opencv");
+            EXPECT_EQ(ev.category(), "algorithm");
+            EXPECT_GE(ev.object_count(), 1);
             auto payload = nlohmann::json::parse(ev.payload_json(), nullptr, false);
             ASSERT_FALSE(payload.is_discarded());
             EXPECT_TRUE(payload.contains("detections"));
-            EXPECT_TRUE(payload.contains("labels"));
-            EXPECT_NE(ev.tags_json().find("detection"), std::string::npos);
-        } else if (ev.event_type() == "inference.classification") {
-            EXPECT_EQ(ev.node_id(), "cls");
-            EXPECT_EQ(ev.operator_type(), "ort.classifier");
-            EXPECT_EQ(ev.source_runtime(), "onnxruntime");
-            EXPECT_EQ(ev.category(), "inference");
         } else if (ev.event_type() == "algorithm.measurement") {
-            sawAlgorithmMeasurement = true;
+            sawMeasurement = true;
             EXPECT_TRUE(ev.node_id() == "contour" || ev.node_id() == "measure")
                 << ev.node_id();
             EXPECT_TRUE(ev.operator_type() == "cv.threshold_contour" ||
@@ -177,38 +141,15 @@ TEST(EngineAndOrtTest, FullDagDebugFrameWithOrtAndTrackingAndHardExample) {
         } else if (ev.event_type() == "quality.judgement") {
             sawNgJudgement = true;
             EXPECT_EQ(ev.category(), "quality");
-            EXPECT_EQ(ev.severity(), "critical");
         }
     }
-    EXPECT_TRUE(sawInferenceDetection);
-    EXPECT_TRUE(sawAlgorithmMeasurement);
+    EXPECT_TRUE(sawDetection);
+    EXPECT_TRUE(sawMeasurement);
     EXPECT_TRUE(sawZoneIntrusion);
     EXPECT_TRUE(sawNgJudgement);
-
-    // BenchmarkModel RPC directly against WorkerService
-    framedag_engine::WorkerConfig wcfg;
-    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
-    framedag_engine::WorkerService svc(wcfg);
-    std::vector<std::string> werr;
-    ASSERT_TRUE(svc.init(werr));
-
-    framedag::worker::BenchmarkModelRequest breq;
-    breq.set_model_id("test_yolo");
-    breq.set_model_path(yoloPath);
-    breq.set_backend("cpu");
-    breq.set_input_width(64);
-    breq.set_input_height(64);
-    breq.set_warmup_runs(2);
-    breq.set_benchmark_runs(5);
-    framedag::worker::BenchmarkModelReply brep;
-    auto st = svc.BenchmarkModel(nullptr, &breq, &brep);
-    ASSERT_TRUE(st.ok());
-    ASSERT_TRUE(brep.ok()) << brep.error();
-    EXPECT_GT(brep.fps(), 0.0);
-    EXPECT_GE(brep.p99_ms(), brep.p50_ms());
 }
 
-TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
+TEST(EngineAndWorkerTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
     framedag_engine::WorkerConfig wcfg;
     wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
     framedag_engine::WorkerService svc(wcfg);
@@ -319,7 +260,7 @@ TEST(EngineAndOrtTest, WorkerDeviceProbesMaintenanceAndErrorBranches) {
     }
 }
 
-TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
+TEST(EngineAndWorkerTest, WorkerGrpcStreamPreviewAndScanBranches) {
     framedag_engine::WorkerConfig wcfg;
     wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
     framedag_engine::WorkerService svc(wcfg);
@@ -422,174 +363,7 @@ TEST(EngineAndOrtTest, WorkerGrpcStreamPreviewAndScanBranches) {
     }
 }
 
-
-TEST(InferenceBackendConfigTest, OrtBackendMappingsAndFallback) {
-    std::string canonical;
-    std::string provider;
-    std::string err;
-    ASSERT_TRUE(framedag_ort::normalizeBackend("onnxruntime_cuda", canonical, provider, err));
-    EXPECT_EQ(canonical, "cuda");
-    EXPECT_EQ(provider, "CUDAExecutionProvider");
-    ASSERT_TRUE(framedag_ort::normalizeBackend("onnxruntime_tensorrt_fp16", canonical, provider, err));
-    EXPECT_EQ(canonical, "tensorrt");
-    EXPECT_EQ(provider, "TensorrtExecutionProvider");
-    ASSERT_TRUE(framedag_ort::normalizeBackend("OpenVINO", canonical, provider, err));
-    EXPECT_EQ(canonical, "openvino");
-    EXPECT_EQ(provider, "OpenVINOExecutionProvider");
-    EXPECT_FALSE(framedag_ort::normalizeBackend("bogus", canonical, provider, err));
-    EXPECT_NE(err.find("Unsupported inference backend"), std::string::npos);
-
-    const auto providers = framedag_ort::availableProviders();
-    EXPECT_NE(std::find(providers.begin(), providers.end(), "CPUExecutionProvider"), providers.end());
-
-    Ort::SessionOptions opts;
-    std::string resolved;
-    std::string warning;
-    nlohmann::json cfg = {{"backend", "cuda"}, {"precision", "fp16"}};
-    ASSERT_TRUE(framedag_ort::configureSessionOptions(opts, cfg, resolved, warning, err));
-    const bool hasCuda = std::find(providers.begin(), providers.end(), "CUDAExecutionProvider") !=
-                         providers.end();
-    if (hasCuda) {
-        EXPECT_EQ(resolved, "cuda");
-    } else {
-        EXPECT_EQ(resolved, "cpu");
-        EXPECT_FALSE(warning.empty());
-    }
-
-    Ort::SessionOptions opts2;
-    EXPECT_FALSE(framedag_ort::configureSessionOptions(
-        opts2, nlohmann::json({{"backend", "not_a_backend"}}), resolved, warning, err));
-    EXPECT_NE(err.find("Unsupported inference backend"), std::string::npos);
-}
-
-TEST(InferenceBackendConfigTest, PluginInvalidBackendAndOptionalBackends) {
-    framedag_core::PluginLoader loader;
-    std::vector<std::string> errors;
-    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4);
-
-    const auto* yolo = loader.findOperator("ort.yolo_detect");
-    ASSERT_NE(yolo, nullptr);
-    bool sawBackendOptions = false;
-    for (size_t i = 0; i < yolo->input_count; ++i) {
-        if (yolo->inputs[i].name && std::string(yolo->inputs[i].name) == "backend_options") {
-            sawBackendOptions = true;
-            EXPECT_EQ(std::string(yolo->inputs[i].type ? yolo->inputs[i].type : ""), "Json");
-        }
-    }
-    EXPECT_TRUE(sawBackendOptions);
-    PluginHandle handle = PluginHandle::create(yolo);
-    ASSERT_NE(handle.get(), nullptr);
-    std::array<char, 512> errBuf{};
-    const std::string badCfg =
-        nlohmann::json({{"model_path", std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx"},
-                        {"backend", "bogus_backend"}})
-            .dump();
-    EXPECT_NE(handle.configure(badCfg.c_str(), errBuf.data(), errBuf.size()), 0);
-    EXPECT_NE(std::string(errBuf.data()).find("Unsupported inference backend"),
-              std::string::npos);
-
-    const std::filesystem::path pluginDir = FRAMEDAG_PLUGINS_DIR;
-    if (std::filesystem::exists(pluginDir / "libframedag_plugin_openvino.so")) {
-        EXPECT_NE(loader.findOperator("ov.yolo_detect"), nullptr);
-        EXPECT_NE(loader.findOperator("ov.classifier"), nullptr);
-    }
-    if (std::filesystem::exists(pluginDir / "libframedag_plugin_tensorrt.so")) {
-        EXPECT_NE(loader.findOperator("trt.yolo_detect"), nullptr);
-        EXPECT_NE(loader.findOperator("trt.classifier"), nullptr);
-    }
-}
-
-namespace {
-void runNativeBackendInference(const char* prefix,
-                               const char* pluginFile,
-                               const nlohmann::json& runtimeConfig,
-                               const std::string& cacheDir)
-{
-    const std::filesystem::path pluginDir = FRAMEDAG_PLUGINS_DIR;
-    if (!std::filesystem::exists(pluginDir / pluginFile)) {
-        GTEST_SKIP() << "Optional backend plugin not built: " << pluginFile;
-    }
-    framedag_core::PluginLoader loader;
-    std::vector<std::string> errors;
-    ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4)
-        << (errors.empty() ? "" : errors.front());
-    const std::string yoloType = std::string(prefix) + ".yolo_detect";
-    const std::string clsType = std::string(prefix) + ".classifier";
-    const auto* yolo = loader.findOperator(yoloType);
-    const auto* cls = loader.findOperator(clsType);
-    ASSERT_NE(yolo, nullptr) << yoloType;
-    ASSERT_NE(cls, nullptr) << clsType;
-
-    cv::Mat img(360, 640, CV_8UC3, cv::Scalar(30, 40, 50));
-    cv::rectangle(img, cv::Rect(160, 80, 220, 140), cv::Scalar(220, 220, 220), -1);
-    const FrameDAGImageView imageView = makeImageView(img);
-
-    {
-        PluginHandle handle = PluginHandle::create(yolo);
-        ASSERT_NE(handle.get(), nullptr);
-        nlohmann::json cfg = runtimeConfig;
-        cfg["model_path"] = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx";
-        cfg["conf"] = 0.25;
-        cfg["iou"] = 0.5;
-        cfg["labels"] = nlohmann::json::array({"ok_part", "defect"});
-        if (!cacheDir.empty()) cfg["cache_dir"] = cacheDir;
-        const std::string cfgStr = cfg.dump();
-        std::array<char, 512> err{};
-        ASSERT_EQ(handle.configure(cfgStr.c_str(), err.data(), err.size()), 0)
-            << err.data();
-        FrameDAGFrameContext ctx =
-            makeFrameContext(imageView, 7, 123456789, "native-test", "{}");
-        ApiOutputGuard outGuard(ctx);
-        ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
-        ASSERT_NE(ctx.out_annotations_json, nullptr);
-        auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
-        ASSERT_FALSE(ann.is_discarded());
-        EXPECT_GE(ann["detections"].size(), 2u);
-        bool sawDefect = false;
-        for (const auto& d : ann["detections"]) {
-            if (d.value("label", "") == "defect") sawDefect = true;
-        }
-        EXPECT_TRUE(sawDefect);
-    }
-    {
-        PluginHandle handle = PluginHandle::create(cls);
-        ASSERT_NE(handle.get(), nullptr);
-        nlohmann::json cfg = runtimeConfig;
-        cfg["model_path"] = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_cls.onnx";
-        cfg["labels"] = nlohmann::json::array({"normal", "scratch", "stain"});
-        if (!cacheDir.empty()) cfg["cache_dir"] = cacheDir;
-        const std::string cfgStr = cfg.dump();
-        std::array<char, 512> err{};
-        ASSERT_EQ(handle.configure(cfgStr.c_str(), err.data(), err.size()), 0)
-            << err.data();
-        FrameDAGFrameContext ctx =
-            makeFrameContext(imageView, 7, 123456789, "native-test", "{}");
-        ApiOutputGuard outGuard(ctx);
-        ASSERT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
-        ASSERT_NE(ctx.out_annotations_json, nullptr);
-        auto ann = nlohmann::json::parse(ctx.out_annotations_json, nullptr, false);
-        ASSERT_FALSE(ann.is_discarded());
-        ASSERT_EQ(ann["classifications"].size(), 1u);
-        EXPECT_GT(ann["classifications"][0].value("score", 0.0f), 0.0f);
-    }
-}
-} // namespace
-
-TEST(InferenceBackendConfigTest, OpenVinoPluginRealInference) {
-    runNativeBackendInference("ov", "libframedag_plugin_openvino.so",
-                              nlohmann::json({{"device", "cpu"}, {"precision", "fp32"}}), "");
-}
-
-TEST(InferenceBackendConfigTest, TensorRtPluginRealInference) {
-    TempDir cacheDir("framedag_trt_test_cache");
-    ASSERT_TRUE(cacheDir.valid());
-    runNativeBackendInference("trt", "libframedag_plugin_tensorrt.so",
-                              nlohmann::json({{"precision", "fp32"}, {"workspace_mb", 256},
-                                              {"device_id", 0}}),
-                              cacheDir.string());
-}
-
-TEST(EngineAndOrtTest, EventPolicyControlsDerivedOutputEvents) {
+TEST(EngineAndWorkerTest, EventPolicyControlsDerivedOutputEvents) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
     ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 4)
@@ -657,7 +431,7 @@ TEST(EngineAndOrtTest, EventPolicyControlsDerivedOutputEvents) {
     }
 }
 
-TEST(EngineAndOrtTest, MultiStreamSyncMultiInputDagExecutor) {
+TEST(EngineAndWorkerTest, MultiStreamSyncMultiInputDagExecutor) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> loadErrors;
     ASSERT_GE(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, loadErrors), 4)

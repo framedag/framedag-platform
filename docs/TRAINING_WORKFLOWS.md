@@ -99,11 +99,10 @@ cmake -S . -B build -G Ninja \
   `/etc/ld.so.conf.d/framedag-sdk.conf` 并执行 `ldconfig`。
 - 插件 `framedag_plugin_torch` 提供 `torch.classifier` 推理节点。
 - LibTorch 缺失时跳过相关目标，Worker 不广告 `libtorch_cpu` / `libtorch_cuda` 能力。
-- 测试 `libtorch_workflow`：
-  - 在合成图像分类数据集上使用 LibTorch 训练若干 epoch，断言 loss 下降、验证准确率达标；
-  - 保存/加载模型权重，验证推理输出一致；
-  - 运行 `torch.classifier` 推理路径并校验分类结果；
-  - 通过控制面/训练器/Worker 完成“数据集 → 训练任务 → 模型注册 → 推理部署 → 事件”的端到端验证。
+- LibTorch 端到端测试案例已提取到独立示例仓库 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 的 `packs/libtorch-training`：
+  - 原生 C++ 测试 `tests/native/test_libtorch_workflow.cpp`：合成分类数据集训练、loss/准确率断言、保存/加载权重与推理一致性；
+  - 平台级 e2e `tests/test_libtorch_e2e.py`：通过控制面/训练器/Worker 完成“数据集 → 训练任务 → 模型注册 → 推理部署 → 事件”；
+  - Playwright UI 实测脚本 `tests/playwright/training_gpu_e2e.js` 与截图/报告证据位于该 pack 的 `docs/e2e/training-gpu/`。
 
 ## 6. API 与 Studio
 
@@ -127,8 +126,7 @@ cmake -S . -B build -G Ninja \
 - `torch.classifier` 推理节点（C++ 类型化插件，支持原生 LibTorch 分类模型和 TorchScript 加载入口）；
 - 控制面模型元数据自动注入 `torch.*` 节点（模型路径、架构、输入尺寸、标签、类别数、设备）；
 - Studio「训练工作流」页面：数据集创建与列表、训练任务提交/进度/指标查看、取消任务，支持训练设备 `auto/cuda/cpu` 选择；
-- `libtorch_workflow` 单元/集成测试和 `training_workflow_e2e` 端到端测试
-  （数据集 → 训练 → 模型注册 → torch.classifier 推理 → 分类事件），在有 GPU 的环境下自动覆盖 CUDA 训练与 CUDA 推理路径；无 GPU 时自动回退 CPU。
+- 端到端测试已移至 `framedag-example-packs` 的 `packs/libtorch-training`（`tests/test_libtorch_e2e.py` 等），在有 GPU 的环境下自动覆盖 CUDA 训练与 CUDA 推理路径；无 GPU 时自动回退 CPU。
 
 后续增量（规划中）：完整训练节点编辑模式、检测/分割训练、事件/难例自动构建数据集、
 数据增强节点、检查点暂停/恢复、远程 Trainer Worker 调度、ONNX 导出与多 GPU 训练。

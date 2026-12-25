@@ -246,7 +246,7 @@ VGGT 是外部扩展示例（源码见 [`framedag-example-packs/packs/vggt/src/v
   验证两个不同尺寸/内容的输入经 SHM 槽位送达 Python 沙箱、`name / stream_id /
   frame_id / timestamp_ns` 正确、`algorithm.multi_input` 事件生成，以及超过
   `max_inputs` 返回错误。
-- `engine_and_ort`：`EngineAndOrtTest.MultiStreamSyncMultiInputDagExecutor`
+- `engine_and_worker`：`EngineAndWorkerTest.MultiStreamSyncMultiInputDagExecutor`
   启动两个真实 `test_pattern` MediaStreamHub 流（160×120 与 200×140），通过
   `DagExecutor::bindStreams()` 同步为一个多输入包送入 `multi_input_probe_py`，校验
   双流尺寸、名称、stream id、快照标注和事件 payload，并验证 `stop()` 正确退订所有流。

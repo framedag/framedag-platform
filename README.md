@@ -87,10 +87,10 @@ cmake --build build -j$(nproc)
 未找到 LibTorch 时会跳过 `framedag_torch` / `framedag_trainer` / `framedag_plugin_torch`，
 其余推理功能保持可用。
 
-包含 13 个核心测试套件（覆盖 ONNX Runtime EP 配置、原生后端可选插件、模型元数据、Python 沙箱/自定义算子、类型化图像节点图与 LibTorch 训练/推理工作流）：
+包含 11 个核心测试套件（覆盖核心认证/图执行、Worker gRPC 与设备能力、Python 沙箱/自定义算子、类型化图像节点图及控制面集成；ONNX Runtime 与 LibTorch 的端到端测试案例位于独立示例 pack 仓库）：
 - `framedag_core_and_auth`：scrypt / `framedag_sk_` API Key / Ed25519 & HS256 JWT / `ImageBuffer` / `DagSpec` 拓扑与环检测 / `ZipWriter`
-- `engine_and_ort`：完整 DAG（OpenCV → ORT YOLO → 分类 → ByteTrack → ROI 区域规则 → 几何测量 → 难例收集）、Event v1 派生/来源归因/`event_policy` 开关与 `BenchmarkModel`
-- `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、旧插件混排与 per-port 调试输出
+- `engine_and_worker`：完整 DAG（OpenCV 轮廓/测量 → ByteTrack → ROI 区域规则 → 难点收集）、Event v1 派生/来源归因/`event_policy` 开关、Worker 设备探测与 gRPC 预览/多流同步
+- `image_graph`：类型化图像节点图（曝光/灰度/通道提取/缩放/旋转/遮罩/参数 socket/自定义 Python 图像算子）、标签坐标同步变换、检测插件混排与 per-port 调试输出
 - `python_shm_sandbox`：1080p BGR8 POSIX `/dev/shm` 零拷贝 IPC、`SIGKILL` 后自动拉起恢复与动态算子切换
 - `media_stream_hub_and_ffmpeg`：FFmpeg 探测、`MediaStreamHub` 1-to-N 零拷贝扇出、`pre_roll_sec` 预录环形缓冲与 `on_demand` 空闲释放
 - `whep_native_client`：RFC 6184 H.264 解包与完整回环端到端测试（`libopenh264` 或显式 `FRAMEDAG_ALLOW_GPL_ENCODERS=1` 下的 `libx264` → SRTP → `libnice` ICE → OpenSSL DTLS → FFmpeg 解码 + `HTTP DELETE` 释放）
@@ -98,10 +98,17 @@ cmake --build build -j$(nproc)
 - `device_discovery_and_vault`：`CredentialVault` AES-256-GCM 静态加解密与篡改拒绝 / 回环多协议扫描（SADP / ONVIF WS-Discovery / DHIP / CIDR）与指纹去重
 - `onvif_and_isapi_clients`：Mock 海康 ISAPI HTTP MD5 Digest 与 ONVIF SOAP `WS-UsernameToken` SHA-1 Digest（含探测、通道/Profile、PTZ 与校时/重启）
 - `gb28181_native_sip_and_ps`：内置 `Gb28181SipServer` 全链路（`REGISTER` 401 MD5 Digest / `Catalog` / `DeviceControl` PTZ / `INVITE` / `Gb28181StreamIn` RTP MPEG-PS H.264 解复用与解码 / `BYE`）
-- `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 模型压测 / 热更新 / 统一事件检索统计与 NDJSON 导出 / WebSocket 事件流 / HMAC Webhook 投递 / YOLO & COCO ZIP 导出
-- `libtorch_workflow`：真实 LibTorch 分类模型 CPU/GPU 训练、指标收敛、模型保存/加载、推理一致性
-- `training_workflow_e2e`：数据集上传 → LibTorch GPU 训练任务 → 模型自动注册 → `torch.classifier` 推理部署 → 分类事件
-- Playwright UI 实测与中间过程截图：[`docs/e2e/training-gpu/REPORT.md`](docs/e2e/training-gpu/REPORT.md)
+- `control_plane_integration`：登录 / Refresh 轮换重放防护 / Scoped Key `403` / 设备管理与通道流联动 / 视频流 CRUD 与凭据脱敏 / 策略 CRUD 与 Dry-Run 仿真 / 触发历史 / 热更新 / 统一事件检索统计与 NDJSON 导出 / WebSocket 事件流 / HMAC Webhook 投递 / YOLO & COCO ZIP 导出
+
+已在 [`framedag-example-packs`](https://github.com/framedag/framedag-example-packs) 中提取为完整示例 pack 的端到端测试用例：
+- `packs/onnx-inference`：ONNX Runtime 模型上传/压测/元数据注入、`ort.yolo_detect` / `ort.classifier` 完整推理 DAG、Event v1 与可选 OpenVINO/TensorRT 后端检查
+- `packs/libtorch-training`：数据集上传 → LibTorch GPU 训练任务 → 模型自动注册 → `torch.classifier` 推理部署 → 分类事件；含原生 C++ workflow 测试与 Playwright UI 实测记录
+
+通过 pack 工具运行：
+```bash
+python3 tools/framedag_pack.py e2e example.onnx-inference --platform-root ../framedag-platform --build-dir ../framedag-platform/build
+python3 tools/framedag_pack.py e2e example.libtorch-training --platform-root ../framedag-platform --build-dir ../framedag-platform/build
+```
 
 ### 3. 启动服务与 Studio
 

@@ -273,12 +273,12 @@ TEST(ImageGraphTest, CompileRejectsTypeMismatchAndMissingInput) {
     EXPECT_NE(err.find("missing required input"), std::string::npos) << err;
 }
 
-TEST(ImageGraphTest, LegacyInferencePluginBridgesInsideTypedGraph) {
+TEST(ImageGraphTest, DetectionPluginBridgesInsideTypedGraph) {
     framedag_core::PluginLoader loader;
     std::vector<std::string> errors;
-    ASSERT_GT(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 0) << (errors.empty() ? "" : errors[0]);
+    ASSERT_GT(loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors), 0)
+        << (errors.empty() ? "" : errors[0]);
 
-    const std::string yoloPath = std::string(FRAMEDAG_TEST_MODELS_DIR) + "/test_yolo.onnx";
     auto jpeg = makeSyntheticJpeg();
     auto decoded = framedag_core::ImageBuffer::decodeEncoded(jpeg);
     ASSERT_TRUE(decoded.has_value());
@@ -286,16 +286,14 @@ TEST(ImageGraphTest, LegacyInferencePluginBridgesInsideTypedGraph) {
     json dag = baseGraph(
         json::array({makeSrc(),
                      {{"id", "exp"}, {"type", "image.exposure"}, {"inputs", {{"ev", 0.25}}}},
-                     {{"id", "yolo"}, {"type", "ort.yolo_detect"},
-                      {"inputs", {{"model_path", yoloPath},
-                                  {"input_width", 64},
-                                  {"input_height", 64},
-                                  {"conf", 0.25},
-                                  {"labels", json::array({"ok_part", "defect"})}}}},
+                     {{"id", "contour"}, {"type", "cv.threshold_contour"},
+                      {"inputs", {{"threshold", 150},
+                                  {"min_area", 400},
+                                  {"label", "block"}}}},
                      makeSink("out")}),
         json::array({{{"from", "src:frame"}, {"to", "exp:frame"}},
-                     {{"from", "exp:frame"}, {"to", "yolo:frame"}},
-                     {{"from", "yolo:frame"}, {"to", "out:frame"}}}));
+                     {{"from", "exp:frame"}, {"to", "contour:frame"}},
+                     {{"from", "contour:frame"}, {"to", "out:frame"}}}));
     framedag_engine::typed_graph::GraphRuntime rt;
     std::string err;
     ASSERT_TRUE(rt.compile(dag, {}, &loader, err)) << err;
@@ -304,15 +302,15 @@ TEST(ImageGraphTest, LegacyInferencePluginBridgesInsideTypedGraph) {
     ASSERT_TRUE(rt.execute(pkt, &debug, err)) << err;
     ASSERT_TRUE(pkt.annotations.contains("detections"));
     EXPECT_GE(pkt.annotations["detections"].size(), 1u);
-    bool sawYolo = false;
+    bool sawContour = false;
     for (const auto& d : debug) {
-        if (d.nodeId == "yolo") {
-            sawYolo = true;
+        if (d.nodeId == "contour") {
+            sawContour = true;
             EXPECT_FALSE(d.previewJpeg.empty());
             EXPECT_TRUE(d.ports.size() >= 1);
         }
     }
-    EXPECT_TRUE(sawYolo);
+    EXPECT_TRUE(sawContour);
 }
 
 TEST(ImageGraphTest, DebugSingleFrameTypedPipelineReturnsPortMetadata) {

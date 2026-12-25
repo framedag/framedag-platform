@@ -519,7 +519,7 @@ PASS: framedag PlatformAgent -> MediaStreamHub video+audio -> DAG/events end-to-
 回归测试：
 
 - framedag `ctest`：28/28 通过。
-- framedag-platform 已运行回归：`framedag_core_and_auth`、`engine_and_ort`、`image_graph`、`media_stream_hub_and_ffmpeg`、`policy_engine_and_triggers`、`python_shm_sandbox`、`whep_native_client`、`device_discovery_and_vault`、`onvif_and_isapi_clients`、`gb28181_native_sip_and_ps`、`control_plane_integration` 全部通过。
+- framedag-platform 已运行回归：`framedag_core_and_auth`、`engine_and_worker`、`image_graph`、`media_stream_hub_and_ffmpeg`、`policy_engine_and_triggers`、`python_shm_sandbox`、`whep_native_client`、`device_discovery_and_vault`、`onvif_and_isapi_clients`、`gb28181_native_sip_and_ps`、`control_plane_integration` 全部通过。
 
 ### 13.3 第二轮补齐（已完成）
 

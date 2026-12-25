@@ -270,9 +270,11 @@ Secret 使用 `CredentialVault`（AES-256-GCM）静态加密存储。
 
 CTest 中包含真实链路验证：
 
-- `engine_and_ort`：完整 DAG（`ort.yolo_detect` → `ort.classifier` → ByteTrack → ROI 规则 →
-  测量 → 难例）验证派生 `inference.detection` / `algorithm.measurement` /
-  `quality.judgement` / `rule.zone_intrusion` 事件及 `event_policy` 开关。
+- `engine_and_worker`：完整 DAG（OpenCV 轮廓/测量 → ByteTrack → ROI 规则 → 难例）验证派生
+  `algorithm.detection` / `algorithm.measurement` / `quality.judgement` /
+  `rule.zone_intrusion` 事件及 `event_policy` 开关。
+- ONNX Runtime 完整链路（`ort.yolo_detect` → `ort.classifier` → ByteTrack → ROI 规则 →
+  测量 → 难例）见独立仓库 `framedag-example-packs` 的 `packs/onnx-inference` e2e 测试。
 - `control_plane_integration`：`EventEnvelopeQueryAnalyticsWebhookAndWs` 验证 gRPC 上报、
   SQLite 持久化、过滤分页查询、统计聚合、NDJSON 导出、快照/Artifact 下载、
   WebSocket 实时流、Webhook 签名投递与订阅 CRUD。
