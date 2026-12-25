@@ -289,6 +289,7 @@ export interface ModelLineageInfo {
   dataset?: DatasetInfo
   datasetVersion?: DatasetVersionInfo
   trainingJob?: TrainingJobInfo
+  evaluations?: EvaluationInfo[]
 }
 
 export interface DeploymentInfo {

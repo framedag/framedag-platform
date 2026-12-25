@@ -4536,6 +4536,34 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
                     auto ver = m_store.findDatasetVersion(versionId, false);
                     if (ver) lineage["datasetVersion"] = *ver;
                 }
+                nlohmann::json relatedEvals = nlohmann::json::array();
+                for (const auto& ev : m_store.listEvaluations()) {
+                    const std::string pid = ev.value("pipelineId", "");
+                    const std::string pvid = ev.value("pipelineVersionId", "");
+                    nlohmann::json dag;
+                    if (!pvid.empty()) {
+                        auto pv = m_store.findPipelineVersion(pid, pvid);
+                        if (pv) dag = (*pv)["dag"];
+                    } else {
+                        auto pp = m_store.findPipeline(pid);
+                        if (pp) dag = (*pp)["dag"];
+                    }
+                    if (!dag.is_object() || !dag.contains("nodes") || !dag["nodes"].is_array()) {
+                        continue;
+                    }
+                    bool usesModel = false;
+                    for (const auto& n : dag["nodes"]) {
+                        if (!n.is_object() || !n.contains("inputs") || !n["inputs"].is_object()) {
+                            continue;
+                        }
+                        if (n["inputs"].value("model_id", "") == modelId) {
+                            usesModel = true;
+                            break;
+                        }
+                    }
+                    if (usesModel) relatedEvals.push_back(ev);
+                }
+                lineage["evaluations"] = std::move(relatedEvals);
                 rc.send(makeJsonResp(http::status::ok, lineage, rc.cors));
                 return true;
             }
@@ -4640,6 +4668,12 @@ bool ControlPlaneServer::handleModelRoutes(RequestContext& rc) {
             breq.set_model_path(mdl->value("filePath", ""));
             breq.set_backend(requestedBackend);
             breq.set_backend_options_json(backendOptions.dump());
+            breq.set_runtime(modelRuntime);
+            breq.set_framework(mdl->value("framework", ""));
+            breq.set_device(modelDevice);
+            breq.set_precision(mdl->value("precision", "fp32"));
+            breq.set_labels_json(
+                mdl->value("labels", nlohmann::json::array()).dump());
             breq.set_input_width(body.value("inputWidth", 64));
             breq.set_input_height(body.value("inputHeight", 64));
             breq.set_warmup_runs(body.value("warmupRuns", 3));
@@ -5243,6 +5277,34 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                     samples.push_back(std::move(provenance));
                     ++imported;
                 };
+                if (body.contains("evaluationId") && body["evaluationId"].is_string()) {
+                    const std::string evalId = body["evaluationId"].get<std::string>();
+                    auto eval = m_store.findEvaluation(evalId);
+                    if (!eval) {
+                        errors.push_back({{"sourceType", "evaluation"}, {"sourceId", evalId},
+                                          {"error", "not_found"}});
+                    } else {
+                        std::set<std::string> wanted;
+                        if (body.contains("sampleIds") && body["sampleIds"].is_array()) {
+                            for (const auto& sid : body["sampleIds"]) {
+                                if (sid.is_string()) wanted.insert(sid.get<std::string>());
+                            }
+                        }
+                        for (const auto& s : eval->value("samples", nlohmann::json::array())) {
+                            if (!s.is_object()) continue;
+                            const std::string sid = s.value("sampleId", "");
+                            if (!wanted.empty() && !wanted.count(sid)) continue;
+                            if (wanted.empty() && s.value("correct", false)) continue;
+                            addSample(s.value("imagePath", ""),
+                                      pickLabel(s.value("label", "")),
+                                      {{"sourceType", "evaluation"},
+                                       {"sourceEvaluationId", evalId},
+                                       {"sourceSampleId", sid},
+                                       {"predictedLabel", s.value("prediction", "")},
+                                       {"correct", s.value("correct", false)}});
+                        }
+                    }
+                }
                 if (body.contains("hardExampleIds") && body["hardExampleIds"].is_array()) {
                     for (const auto& idVal : body["hardExampleIds"]) {
                         if (!idVal.is_string()) continue;
@@ -5668,7 +5730,59 @@ bool ControlPlaneServer::handleEvaluationRoutes(RequestContext& rc) {
 }
 
 bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
-    static const std::regex jobRe("^/v1/training-jobs(?:/([^/]+)(?:/(cancel|logs))?)?$");
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/training-experiments") {
+        if (!rc.requireScope("pipelines:read")) return true;
+        struct Group {
+            int runCount = 0;
+            nlohmann::json jobs = nlohmann::json::array();
+            std::set<std::string> modelIds;
+            std::set<std::string> datasetVersionIds;
+            std::string latestStatus;
+            int64_t updatedAt = 0;
+        };
+        std::map<std::string, Group> groups;
+        for (const auto& j : m_store.listTrainingJobs()) {
+            const std::string eid = j.value("experimentId", "");
+            auto& g = groups[eid];
+            g.runCount++;
+            g.jobs.push_back({{"id", j.value("id", "")},
+                              {"name", j.value("name", "")},
+                              {"status", j.value("status", "")},
+                              {"modelId", j.value("modelId", "")},
+                              {"datasetId", j.value("datasetId", "")},
+                              {"datasetVersionId", j.value("datasetVersionId", "")},
+                              {"updatedAt", j.value<int64_t>("updatedAt", 0)}});
+            if (!j.value("modelId", "").empty()) g.modelIds.insert(j.value("modelId", ""));
+            if (!j.value("datasetVersionId", "").empty())
+                g.datasetVersionIds.insert(j.value("datasetVersionId", ""));
+            const int64_t u = j.value<int64_t>("updatedAt", 0);
+            if (u >= g.updatedAt) {
+                g.updatedAt = u;
+                g.latestStatus = j.value("status", "");
+            }
+        }
+        nlohmann::json arr = nlohmann::json::array();
+        for (auto& [eid, g] : groups) {
+            nlohmann::json modelIds = nlohmann::json::array();
+            for (const auto& mid : g.modelIds) modelIds.push_back(mid);
+            nlohmann::json datasetVersionIds = nlohmann::json::array();
+            for (const auto& vid : g.datasetVersionIds) datasetVersionIds.push_back(vid);
+            arr.push_back(nlohmann::json{
+                {"id", eid},
+                {"name", eid.empty() ? "default" : eid},
+                {"runCount", g.runCount},
+                {"jobs", std::move(g.jobs)},
+                {"modelIds", std::move(modelIds)},
+                {"datasetVersionIds", std::move(datasetVersionIds)},
+                {"latestStatus", g.latestStatus},
+                {"updatedAt", g.updatedAt},
+            });
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"experiments", std::move(arr)}}, rc.cors));
+        return true;
+    }
+    static const std::regex jobRe(
+        "^/v1/training-jobs(?:/([^/]+)(?:/(cancel|logs|artifacts))?)?$");
     std::smatch m;
     if (!std::regex_match(rc.path, m, jobRe)) return false;
     const bool item = m[1].matched;
@@ -5692,6 +5806,31 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             rc.send(makeJsonResp(http::status::ok,
                                  {{"id", enriched.value("id", "")},
                                   {"logs", enriched.value("logs", std::string())}},
+                                 rc.cors));
+            return true;
+        }
+        if (action == "artifacts") {
+            nlohmann::json files = nlohmann::json::array();
+            const std::string dir = job->value("outputDir", "");
+            std::error_code ec;
+            if (!dir.empty() && std::filesystem::is_directory(dir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                    if (!entry.is_regular_file(ec)) continue;
+                    std::error_code sizeEc;
+                    const auto sz = entry.file_size(sizeEc);
+                    files.push_back({{"name", entry.path().filename().string()},
+                                     {"sizeBytes", sizeEc ? 0 : static_cast<int64_t>(sz)}});
+                    if (files.size() >= 200) break;
+                }
+            }
+            std::sort(files.begin(), files.end(), [](const nlohmann::json& a,
+                                                     const nlohmann::json& b) {
+                return a.value("name", "") < b.value("name", "");
+            });
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"id", enriched.value("id", "")},
+                                  {"outputDir", dir},
+                                  {"artifacts", std::move(files)}},
                                  rc.cors));
             return true;
         }

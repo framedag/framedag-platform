@@ -50,6 +50,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import {
+  createDatasetVersion,
   createDeployment,
   createEvaluation,
   debugPipelineFrame,
@@ -63,6 +64,7 @@ import {
   fetchPipelines,
   fetchPolicies,
   fetchStreams,
+  importEventsToDatasetVersion,
   saveCustomOperator,
   updatePipeline,
 } from '@/lib/api'
@@ -1474,6 +1476,42 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     toast.success(t('Loaded version v{version}; save to publish a new version', { version: ver.version }))
   }
 
+  const handleAddFailedSamples = async () => {
+    if (!evalResult || !evalResult.datasetId) return
+    const failed = (evalResult.samples ?? []).filter((s) => !s.correct)
+    const sampleIds = failed.map((s) => String(s.sampleId ?? '')).filter(Boolean)
+    if (sampleIds.length === 0) return
+    setEvalBusy(true)
+    try {
+      const versions = await fetchDatasetVersions(evalResult.datasetId)
+      const draft = versions.find((v) => v.status === 'draft')
+      let versionId = draft?.id
+      if (!versionId) {
+        const latest = versions[0]
+        const created = await createDatasetVersion(evalResult.datasetId, {
+          copyFromVersionId: latest?.id,
+          note: t('Evaluation failed samples'),
+          source: 'evaluation',
+        })
+        versionId = created.id
+      }
+      const res = await importEventsToDatasetVersion(evalResult.datasetId, versionId, {
+        evaluationId: evalResult.id,
+        sampleIds,
+      })
+      toast.success(
+        t('Added {count} failed samples to dataset draft v{version}', {
+          count: res.imported,
+          version: res.version.version,
+        }),
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Failed to add failed samples'))
+    } finally {
+      setEvalBusy(false)
+    }
+  }
+
   const openEvalDialog = async () => {
     if (!currentPipe) return
     setEvalOpen(true)
@@ -2241,9 +2279,22 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                   )}
                   {evalResult.samples && evalResult.samples.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[10px] font-semibold uppercase tracking-wide text-ink-3">
-                        {t('Failed Samples')} (
-                        {evalResult.samples.filter((s) => !s.correct).length})
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                        <span>
+                          {t('Failed Samples')} (
+                          {evalResult.samples.filter((s) => !s.correct).length})
+                        </span>
+                        {evalResult.samples.some((s) => !s.correct) && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-[10px] normal-case"
+                            disabled={evalBusy}
+                            onClick={() => void handleAddFailedSamples()}
+                          >
+                            <Plus className="size-3" /> {t('Add Failed Samples to Dataset Draft')}
+                          </Button>
+                        )}
                       </div>
                       <div className="max-h-48 space-y-1 overflow-y-auto">
                         {evalResult.samples

@@ -2608,6 +2608,7 @@ TEST(ControlPlaneIntegrationTest, AlgorithmDevelopmentVersionsAndModelLifecycle)
 
     auto jobRes = postJson("/v1/training-jobs",
                            {{"name", "bound job"},
+                            {"experimentId", "exp-a"},
                             {"datasetId", "ds_algo_test"},
                             {"datasetVersionId", v2Id},
                             {"config", {{"epochs", 1}, {"inputSize", 8}, {"batchSize", 2}}}});
@@ -2615,6 +2616,24 @@ TEST(ControlPlaneIntegrationTest, AlgorithmDevelopmentVersionsAndModelLifecycle)
     auto jobJson = nlohmann::json::parse(jobRes.body);
     EXPECT_EQ(jobJson.value("datasetId", ""), "ds_algo_test");
     EXPECT_EQ(jobJson.value("datasetVersionId", ""), v2Id);
+    EXPECT_EQ(jobJson.value("experimentId", ""), "exp-a");
+    const std::string trainingJobId = jobJson.value("id", "");
+    auto artifactsRes = getJson("/v1/training-jobs/" + trainingJobId + "/artifacts");
+    ASSERT_EQ(artifactsRes.status, 200) << artifactsRes.body;
+    auto artifactsJson = nlohmann::json::parse(artifactsRes.body);
+    bool hasJobFile = false;
+    for (const auto& a : artifactsJson["artifacts"]) {
+        if (a.value("name", "") == "job.json") hasJobFile = true;
+    }
+    EXPECT_TRUE(hasJobFile) << artifactsRes.body;
+    auto expsRes = getJson("/v1/training-experiments");
+    ASSERT_EQ(expsRes.status, 200) << expsRes.body;
+    auto expsJson = nlohmann::json::parse(expsRes.body);
+    bool hasExpA = false;
+    for (const auto& e : expsJson["experiments"]) {
+        if (e.value("id", "") == "exp-a" && e.value("runCount", 0) >= 1) hasExpA = true;
+    }
+    EXPECT_TRUE(hasExpA) << expsRes.body;
 
     // Model versions, stage transitions and lineage.
     auto up1 = postJson("/v1/models",
@@ -2723,6 +2742,39 @@ TEST(ControlPlaneIntegrationTest, AlgorithmDevelopmentVersionsAndModelLifecycle)
     }, 100ms)) << "evaluation did not finish";
     EXPECT_EQ(evalDoc.value("status", ""), "failed");
     EXPECT_EQ(evalDoc.value("error", ""), "no_worker_available");
+
+    // Failed evaluation samples can be imported into a new dataset draft.
+    ASSERT_TRUE(cp.store().upsertEvaluation({
+        {"id", "eval_samples_test"},
+        {"name", "samples test"},
+        {"targetType", "pipeline_version"},
+        {"targetId", pvId},
+        {"pipelineId", "pipe_versions_test"},
+        {"pipelineVersionId", pvId},
+        {"datasetId", "ds_algo_test"},
+        {"datasetVersionId", v2Id},
+        {"status", "succeeded"},
+        {"samples", nlohmann::json::array({
+                        {{"sampleId", "s_0"},
+                         {"label", "red"},
+                         {"prediction", "blue"},
+                         {"correct", false},
+                         {"imagePath", hxPath}},
+                    })},
+        {"createdAt", 1700000000000LL},
+    }));
+    auto v3Res = postJson("/v1/datasets/ds_algo_test/versions",
+                          {{"copyFromVersionId", v2Id}, {"note", "from eval"}});
+    ASSERT_EQ(v3Res.status, 201) << v3Res.body;
+    const std::string v3Id = nlohmann::json::parse(v3Res.body).value("id", "");
+    auto evalImportRes = postJson(
+        "/v1/datasets/ds_algo_test/versions/" + v3Id + "/import-events",
+        {{"evaluationId", "eval_samples_test"},
+         {"sampleIds", nlohmann::json::array({"s_0"})}});
+    ASSERT_EQ(evalImportRes.status, 200) << evalImportRes.body;
+    auto evalImportJson = nlohmann::json::parse(evalImportRes.body);
+    EXPECT_EQ(evalImportJson.value("imported", 0), 1);
+    EXPECT_EQ(evalImportJson["version"].value("sampleCount", 0), 5);
 }
 
 TEST(ControlPlaneIntegrationTest, MixedWorkerDeploymentRejected) {

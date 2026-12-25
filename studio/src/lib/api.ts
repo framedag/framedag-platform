@@ -256,7 +256,13 @@ export async function freezeDatasetVersion(
 export async function importEventsToDatasetVersion(
   datasetId: string,
   versionId: string,
-  payload: { eventIds?: string[]; hardExampleIds?: string[]; label?: string },
+  payload: {
+    eventIds?: string[]
+    hardExampleIds?: string[]
+    evaluationId?: string
+    sampleIds?: string[]
+    label?: string
+  },
 ): Promise<{ version: DatasetVersionInfo; imported: number; errors: Array<Record<string, unknown>> }> {
   return requestJson(
     `/v1/datasets/${encodeURIComponent(datasetId)}/versions/${encodeURIComponent(versionId)}/import-events`,
@@ -271,6 +277,12 @@ export async function fetchTrainingJobs(): Promise<TrainingJobInfo[]> {
 
 export async function fetchTrainingJob(id: string): Promise<TrainingJobInfo> {
   return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}`)
+}
+
+export async function fetchTrainingArtifacts(
+  id: string,
+): Promise<{ id: string; outputDir: string; artifacts: Array<{ name: string; sizeBytes: number }> }> {
+  return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}/artifacts`)
 }
 
 export async function createTrainingJob(payload: {

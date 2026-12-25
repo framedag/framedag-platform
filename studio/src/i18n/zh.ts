@@ -1444,6 +1444,15 @@ export const zh: Record<string, string> = {
   "e.g. adjust threshold and model binding": "例如：调整阈值与模型版本绑定",
   "Recall": "召回率",
   "cancelled": "已取消",
+  "Add Failed Samples to Dataset Draft": "将失败样本加入数据集草稿",
+  "Added {count} failed samples to dataset draft v{version}": "已将 {count} 个失败样本加入数据集草稿 v{version}",
+  "Artifacts": "产物",
+  "Evaluation failed samples": "评估失败样本",
+  "Experiment Group": "实验分组",
+  "Failed to add failed samples": "加入失败样本失败",
+  "No artifacts yet": "暂无产物",
+  "Related Evaluations": "关联评估",
+  "e.g. defect-classifier-v1": "例如：defect-classifier-v1",
 }
 
 export default zh

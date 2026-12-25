@@ -37,6 +37,7 @@ import {
   deleteDataset,
   fetchDatasetVersions,
   fetchDatasets,
+  fetchTrainingArtifacts,
   fetchTrainingJobs,
   freezeDatasetVersion,
 } from '@/lib/api'
@@ -69,6 +70,7 @@ export function TrainingPage() {
   const [versionsDataset, setVersionsDataset] = useState<DatasetInfo | null>(null)
   const [versionsBusy, setVersionsBusy] = useState(false)
   const [modelName, setModelName] = useState('trained-classifier')
+  const [experimentId, setExperimentId] = useState('')
   const [epochs, setEpochs] = useState(8)
   const [batchSize, setBatchSize] = useState(8)
   const [inputSize, setInputSize] = useState(32)
@@ -78,6 +80,7 @@ export function TrainingPage() {
   const [device, setDevice] = useState('auto')
   const [submitting, setSubmitting] = useState(false)
   const [detailJob, setDetailJob] = useState<TrainingJobInfo | null>(null)
+  const [detailArtifacts, setDetailArtifacts] = useState<Array<{ name: string; sizeBytes: number }>>([])
 
   const labels = useMemo(
     () => dsLabels.split(',').map((s) => s.trim()).filter(Boolean),
@@ -223,6 +226,7 @@ export function TrainingPage() {
         name: t('{name} training', { name: modelName || 'classifier' }),
         datasetId: selectedDatasetId,
         datasetVersionId: selectedVersionId,
+        experimentId: experimentId.trim() || undefined,
         modelName: modelName.trim() || 'trained-classifier',
         config: {
           architecture: 'small_cnn_classifier',
@@ -288,6 +292,17 @@ export function TrainingPage() {
       toast.error(err instanceof Error ? err.message : t('Freeze failed'))
     } finally {
       setVersionsBusy(false)
+    }
+  }
+
+  const openJobDetail = async (job: TrainingJobInfo) => {
+    setDetailJob(job)
+    setDetailArtifacts([])
+    try {
+      const res = await fetchTrainingArtifacts(job.id)
+      setDetailArtifacts(res.artifacts)
+    } catch {
+      // artifacts endpoint is best-effort when job output directory is absent
     }
   }
 
@@ -453,6 +468,15 @@ export function TrainingPage() {
                 <Label className="text-xs">{t('Model Name')}</Label>
                 <Input value={modelName} onChange={(e) => setModelName(e.target.value)} className="h-8 text-xs" />
               </div>
+              <div className="col-span-2 space-y-1.5">
+                <Label className="text-xs">{t('Experiment Group')}</Label>
+                <Input
+                  value={experimentId}
+                  onChange={(e) => setExperimentId(e.target.value)}
+                  placeholder={t('e.g. defect-classifier-v1')}
+                  className="h-8 text-xs"
+                />
+              </div>
               <div className="space-y-1.5">
                 <Label className="text-xs">{t('Epochs')}</Label>
                 <Input type="number" value={epochs} onChange={(e) => setEpochs(Number(e.target.value) || 1)} className="h-8 text-xs" />
@@ -528,12 +552,17 @@ export function TrainingPage() {
                 const p = job.progress ?? {}
                 const m = job.metrics ?? {}
                 return (
-                  <TableRow key={job.id} className="cursor-pointer" onClick={() => setDetailJob(job)}>
+                  <TableRow key={job.id} className="cursor-pointer" onClick={() => void openJobDetail(job)}>
                     <TableCell>
                       <div className="text-xs font-medium text-ink">{job.name}</div>
                       <div className="font-mono text-[10px] text-ink-3">{job.id}</div>
+                      {job.experimentId && (
+                        <Badge variant="secondary" className="mt-1 text-[9px]">
+                          {job.experimentId}
+                        </Badge>
+                      )}
                       {job.datasetVersionId && (
-                        <Badge variant="outline" className="mt-1 font-mono text-[9px]">
+                        <Badge variant="outline" className="mt-1 ml-1 font-mono text-[9px]">
                           {job.datasetVersionId}
                         </Badge>
                       )}
@@ -749,6 +778,25 @@ export function TrainingPage() {
           <div className="space-y-3">
             <div className="rounded-md border bg-muted/30 p-3 text-xs font-mono whitespace-pre-wrap">
               {JSON.stringify(detailJob?.metrics ?? {}, null, 2)}
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">{t('Artifacts')}</Label>
+              {detailArtifacts.length === 0 ? (
+                <div className="text-[11px] text-muted-foreground">{t('No artifacts yet')}</div>
+              ) : (
+                <div className="max-h-40 space-y-1 overflow-y-auto rounded-control bg-inset p-2 shadow-hairline">
+                  {detailArtifacts.map((artifact) => (
+                    <div key={artifact.name} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="truncate font-mono">{artifact.name}</span>
+                      <span className="shrink-0 tabular-nums text-muted-foreground">
+                        {artifact.sizeBytes >= 1024
+                          ? `${(artifact.sizeBytes / 1024).toFixed(1)} KB`
+                          : `${artifact.sizeBytes} B`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="space-y-1">
               <Label className="text-xs">{t('Logs')}</Label>

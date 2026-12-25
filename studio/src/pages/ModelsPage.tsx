@@ -86,6 +86,20 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`
 }
 
+function formatFps(fps: number): string {
+  if (!Number.isFinite(fps) || fps <= 0) return '0'
+  if (fps >= 100000) return `${(fps / 1000).toFixed(1)}k`
+  if (fps >= 1000) return fps.toLocaleString(undefined, { maximumFractionDigits: 0 })
+  return fps.toFixed(1)
+}
+
+function formatLatencyMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  if (ms >= 1) return `${ms.toFixed(2)} ms`
+  if (ms >= 0.001) return `${(ms * 1000).toFixed(2)} µs`
+  return `${(ms * 1_000_000).toFixed(0)} ns`
+}
+
 export function ModelsPage() {
   const { t } = useI18n()
   const [models, setModels] = useState<ModelInfo[]>([])
@@ -185,15 +199,19 @@ export function ModelsPage() {
   const handleBenchmark = async (m: ModelInfo) => {
     setBusyId(m.id)
     try {
-      const backend = m.runtime && m.runtime !== 'onnxruntime' ? m.runtime : (m.device || 'cpu')
       const bm = await benchmarkModel(m.id, {
-        backend,
+        backend: m.device || 'cpu',
         inputWidth: 64,
         inputHeight: 64,
         warmupRuns: 3,
         benchmarkRuns: 10,
       })
-      toast.success(t('Benchmark complete: {fps} FPS (P95 {p95} ms)', { fps: bm.fps.toFixed(1), p95: bm.p95Ms.toFixed(2) }))
+      toast.success(
+        t('Benchmark complete: {fps} FPS (P95 {p95} ms)', {
+          fps: formatFps(bm.fps),
+          p95: formatLatencyMs(bm.p95Ms),
+        }),
+      )
       await load()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('Benchmark failed'))
@@ -377,11 +395,11 @@ export function ModelsPage() {
                         {latest ? (
                           <div>
                             <span className="text-[13px] font-semibold text-ink">
-                              {latest.fps.toFixed(1)} FPS
+                              {formatFps(latest.fps)} FPS
                             </span>
                             <div className="mt-0.5 text-[10.5px] text-ink-3">
-                              {latest.backend} · P50 {latest.p50Ms.toFixed(2)}ms · P95{' '}
-                              {latest.p95Ms.toFixed(2)}ms · P99 {latest.p99Ms.toFixed(2)}ms
+                              {latest.backend} · P50 {formatLatencyMs(latest.p50Ms)} · P95{' '}
+                              {formatLatencyMs(latest.p95Ms)} · P99 {formatLatencyMs(latest.p99Ms)}
                             </div>
                           </div>
                         ) : (
@@ -501,6 +519,41 @@ export function ModelsPage() {
                   </div>
                 </div>
               </div>
+              {(lineage.evaluations ?? []).length > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                    {t('Related Evaluations')}
+                  </div>
+                  <div className="space-y-1.5">
+                    {(lineage.evaluations ?? []).map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-inset px-3 py-2 shadow-hairline"
+                      >
+                        <span className="font-mono text-[11px]">{ev.id}</span>
+                        <div className="flex items-center gap-1.5">
+                          <Badge
+                            variant={
+                              ev.status === 'succeeded'
+                                ? 'success'
+                                : ev.status === 'failed'
+                                  ? 'destructive'
+                                  : 'secondary'
+                            }
+                          >
+                            {t(ev.status)}
+                          </Badge>
+                          {ev.status === 'succeeded' && ev.metrics && (
+                            <span className="text-[10px] tabular-nums text-ink-3">
+                              {t('Accuracy')} {(Number(ev.metrics.accuracy ?? 0) * 100).toFixed(1)}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div>
                 <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-3">
                   {t('Versions in this Model')}
