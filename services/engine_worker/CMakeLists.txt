@@ -15,6 +15,13 @@ pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0 gobject-2.0)
 add_library(framedag_engine_lib STATIC
   MediaSource.cpp
   TypedGraph.cpp
+  graph/TypedGraphValues.cpp
+  graph/TypedGraphDescriptors.cpp
+  graph/TypedGraphImageOps.cpp
+  graph/TypedGraphMaskOps.cpp
+  graph/TypedGraphCascadeOps.cpp
+  graph/TypedGraphPluginBridge.cpp
+  graph/TypedGraphGroups.cpp
   NodeEventProcessor.cpp
   DagExecutor.cpp
   WorkerService.cpp
@@ -35,6 +42,7 @@ add_library(framedag_engine_lib STATIC
 target_include_directories(framedag_engine_lib
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/graph"
     "${CMAKE_CURRENT_SOURCE_DIR}/stream"
     "${CMAKE_CURRENT_SOURCE_DIR}/device"
     ${Boost_INCLUDE_DIRS}

@@ -12,15 +12,39 @@ pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
 add_library(framedag_control_plane_lib STATIC
   ControlPlaneConfig.cpp
   MetadataStore.cpp
+  store/MetadataStoreAuth.cpp
+  store/MetadataStoreModelsAndPacks.cpp
+  store/MetadataStoreTraining.cpp
+  store/MetadataStorePipelines.cpp
+  store/MetadataStoreEvents.cpp
+  store/MetadataStoreStreams.cpp
+  store/MetadataStoreMedia.cpp
+  store/MetadataStoreDevices.cpp
   PolicyEngine.cpp
   Gb28181SipServer.cpp
   EventNotifier.cpp
   ControlPlaneServer.cpp
+  server/ControlPlaneHelpers.cpp
+  server/ControlPlaneDagRouting.cpp
+  server/ControlPlanePackRuntime.cpp
+  server/ControlPlaneFramedagBridge.cpp
+  server/ControlPlaneGrpcAndWs.cpp
+  server/RoutesAuthAndSettings.cpp
+  server/RoutesPacksAndModels.cpp
+  server/RoutesPipelinesAndDeployments.cpp
+  server/RoutesDatasets.cpp
+  server/RoutesTrainingAndEval.cpp
+  server/RoutesEventsAndHardExamples.cpp
+  server/RoutesStreamsAndPolicies.cpp
+  server/RoutesMediaAssets.cpp
+  server/RoutesDevices.cpp
 )
 
 target_include_directories(framedag_control_plane_lib
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/store"
+    "${CMAKE_CURRENT_SOURCE_DIR}/server"
     ${Boost_INCLUDE_DIRS}
     ${SQLite3_INCLUDE_DIRS}
 )
