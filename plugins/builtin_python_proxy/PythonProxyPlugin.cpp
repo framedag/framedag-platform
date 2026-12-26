@@ -285,6 +285,8 @@ std::atomic<uint64_t> g_instanceSeq{1};
 struct PythonProxyState {
     std::string opName = "edge_defect_py";
     std::string sandboxDir = FRAMEDAG_SANDBOX_DIR;
+    std::string packDir;
+    std::string pythonBin;
     json opConfig = json::object();
     int timeoutMs = 1500;
     size_t maxInputs = kDefaultMaxInputs;
@@ -450,7 +452,9 @@ struct PythonProxyState {
 
         const char* envPy = ::getenv("FRAMEDAG_PYTHON_BIN");
         std::string pyBin;
-        if (envPy && *envPy) {
+        if (!pythonBin.empty() && ::access(pythonBin.c_str(), X_OK) == 0) {
+            pyBin = pythonBin;
+        } else if (envPy && *envPy) {
             pyBin = envPy;
         } else if (::access("/opt/framedag-python/bin/python", X_OK) == 0) {
             pyBin = "/opt/framedag-python/bin/python";
@@ -478,8 +482,12 @@ struct PythonProxyState {
         for (auto& s : args) argv.push_back(s.data());
         argv.push_back(nullptr);
 
-        std::string pythonPath = std::string(FRAMEDAG_PYTHON_SDK_DIR) + ":" +
-                                 FRAMEDAG_SANDBOX_DIR + ":" + sandboxDir;
+        std::string pythonPath;
+        if (!packDir.empty()) {
+            pythonPath += packDir + ":" + packDir + "/src:";
+        }
+        pythonPath += std::string(FRAMEDAG_PYTHON_SDK_DIR) + ":" +
+                      FRAMEDAG_SANDBOX_DIR + ":" + sandboxDir;
         std::vector<std::string> envStorage;
         bool replacedPythonPath = false;
         for (char** e = environ; e && *e; ++e) {
@@ -629,9 +637,13 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
 
         std::string opName = "edge_defect_py";
         std::string sandboxDir = FRAMEDAG_SANDBOX_DIR;
+        std::string packDir;
+        std::string pythonBin;
         if (!readStringField(j, "operator", opName) ||
-            !readStringField(j, "sandbox_dir", sandboxDir)) {
-            copyErr(err, errLen, "operator and sandbox_dir must be strings");
+            !readStringField(j, "sandbox_dir", sandboxDir) ||
+            !readStringField(j, "pack_dir", packDir) ||
+            !readStringField(j, "python_bin", pythonBin)) {
+            copyErr(err, errLen, "operator, sandbox_dir, pack_dir and python_bin must be strings");
             return -1;
         }
         if (sandboxDir.empty()) sandboxDir = FRAMEDAG_SANDBOX_DIR;
@@ -666,31 +678,38 @@ int pyConfigure(void* p, const char* cfgStr, char* err, size_t errLen)
         std::lock_guard<std::mutex> lock(st->mutex);
         const bool maxInputsChanged = newMaxInputs != st->maxInputs;
         const bool sandboxChanged = sandboxDir != st->sandboxDir;
+        const bool envChanged = (packDir != st->packDir) || (pythonBin != st->pythonBin);
         bool stopAfterCommit = false;
 
         if (st->childPid > 0 && st->sockFd >= 0) {
-            const json req = {
-                {"cmd", "configure"},
-                {"operator", opName},
-                {"config", j},
-            };
-            json resp;
-            std::string rpcErr;
-            if (!st->sendRpcLocked(req, resp, rpcErr)) {
+            if (envChanged) {
                 st->stopChildLocked();
-                copyErr(err, errLen, rpcErr);
-                return -1;
+            } else {
+                const json req = {
+                    {"cmd", "configure"},
+                    {"operator", opName},
+                    {"config", j},
+                };
+                json resp;
+                std::string rpcErr;
+                if (!st->sendRpcLocked(req, resp, rpcErr)) {
+                    st->stopChildLocked();
+                    copyErr(err, errLen, rpcErr);
+                    return -1;
+                }
+                if (!responseOk(resp)) {
+                    copyErr(err, errLen, responseError(resp, "python configure failed"));
+                    return -1;
+                }
+                stopAfterCommit = maxInputsChanged || sandboxChanged;
             }
-            if (!responseOk(resp)) {
-                copyErr(err, errLen, responseError(resp, "python configure failed"));
-                return -1;
-            }
-            stopAfterCommit = maxInputsChanged || sandboxChanged;
         }
 
         st->opName = std::move(opName);
         st->timeoutMs = timeoutMs;
         st->sandboxDir = std::move(sandboxDir);
+        st->packDir = std::move(packDir);
+        st->pythonBin = std::move(pythonBin);
         st->opConfig = j;
         st->maxInputs = newMaxInputs;
         if (stopAfterCommit) st->stopChildLocked();

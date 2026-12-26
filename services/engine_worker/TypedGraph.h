@@ -21,7 +21,13 @@ namespace framedag_engine::typed_graph {
 // Typed image graph value/socket types.
 enum class ValueType {
     Frame,
+    FrameBatch,
     Mask,
+    Detections,
+    Classifications,
+    Keypoints,
+    Polygons,
+    EventList,
     Float,
     Int,
     Bool,
@@ -75,6 +81,7 @@ struct DebugNodeResult {
     std::string nodeId;
     std::string nodeType;
     int64_t durationUs = 0;
+    bool cached = false;
     std::string error;
     std::vector<uint8_t> previewJpeg;
     std::string annotationsJson;
@@ -92,6 +99,25 @@ struct PluginNodeTrace {
     int64_t timestampNs = 0;
     std::string streamId;
     int64_t durationUs = 0;
+};
+
+// Node-level memoization cache used exclusively by single-frame debugging.
+// Live streaming execution never passes a memo cache.
+class DebugMemoCache {
+public:
+    explicit DebugMemoCache(size_t maxEntries = 64);
+    ~DebugMemoCache();
+    DebugMemoCache(const DebugMemoCache&) = delete;
+    DebugMemoCache& operator=(const DebugMemoCache&) = delete;
+
+    void clear();
+    size_t size() const;
+
+    struct Impl;
+    Impl* impl() noexcept { return m_impl.get(); }
+
+private:
+    std::unique_ptr<Impl> m_impl;
 };
 
 // Pull-based typed graph runtime. Existing C++/Python plugin operators are
@@ -116,6 +142,11 @@ public:
     bool execute(framedag_core::FramePacket& packet,
                  std::vector<DebugNodeResult>* debugOut,
                  std::vector<PluginNodeTrace>* pluginTracesOut,
+                 std::string& errorOut);
+    bool execute(framedag_core::FramePacket& packet,
+                 std::vector<DebugNodeResult>* debugOut,
+                 std::vector<PluginNodeTrace>* pluginTracesOut,
+                 DebugMemoCache* memoCache,
                  std::string& errorOut);
 
     bool updateNodeConfig(const std::string& nodeId,

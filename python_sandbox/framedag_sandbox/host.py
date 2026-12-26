@@ -22,11 +22,86 @@ import numpy as np
 from framedag_sdk import (
     OUTPUT_IMAGE_KEY,
     AudioView,
+    BaseOperator,
     FrameView,
     InputView,
+    OperatorContext,
     get_operator,
+    list_operator_descriptors,
     list_operators,
+    operator,
 )
+
+
+def _ensure_pack_sys_path(pack_dir: str) -> None:
+    if not pack_dir:
+        return
+    base = os.path.abspath(pack_dir)
+    if not os.path.isdir(base):
+        return
+    candidates = [base]
+    src_dir = os.path.join(base, "src")
+    if os.path.isdir(src_dir):
+        candidates.append(src_dir)
+    for cand in reversed(candidates):
+        if cand not in sys.path:
+            sys.path.insert(0, cand)
+
+
+def _parse_entry_spec(entry_spec: str) -> tuple[str, str]:
+    raw = str(entry_spec or "").strip()
+    if not raw:
+        return "", ""
+    if ":" in raw:
+        left, right = raw.rsplit(":", 1)
+        if right.isidentifier():
+            return left.strip(), right.strip()
+    return raw, ""
+
+
+def _load_operator_entry(entry_spec: str, op_name: str, pack_dir: str) -> str:
+    file_part, symbol_name = _parse_entry_spec(entry_spec)
+    if not file_part:
+        raise RuntimeError(f"invalid operator_entry: {entry_spec}")
+    path = file_part
+    if not os.path.isabs(path) and pack_dir:
+        path = os.path.join(pack_dir, path)
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        raise RuntimeError(f"operator_entry file does not exist: {path}")
+    if pack_dir:
+        _ensure_pack_sys_path(pack_dir)
+    else:
+        _ensure_pack_sys_path(os.path.dirname(path))
+    mod_name = "framedag_pack_op_" + str(abs(hash(path + "::" + op_name)))
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load operator_entry file: {path}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"failed to load operator_entry {entry_spec}: {exc}") from exc
+    if symbol_name:
+        if not hasattr(module, symbol_name):
+            raise RuntimeError(f"symbol '{symbol_name}' not found in {path}")
+        sym = getattr(module, symbol_name)
+        if get_operator(op_name) is None or (
+            isinstance(sym, type) and issubclass(sym, BaseOperator)
+        ) or callable(sym):
+            if get_operator(op_name) is None:
+                operator(op_name)(sym)
+    return path
+
+
+def _merge_effective_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(cfg or {})
+    nested = merged.get("params")
+    if isinstance(nested, dict):
+        for k, v in nested.items():
+            if k not in merged:
+                merged[k] = v
+    return merged
 
 
 def _load_custom_operators(operator_dir: str) -> List[str]:
@@ -109,7 +184,10 @@ def main() -> int:
     sock.connect(args.socket)
 
     active_cfg: Dict[str, Any] = {}
+    active_instances: Dict[str, BaseOperator] = {}
+    active_contexts: Dict[str, OperatorContext] = {}
     loaded_custom_dirs: Dict[str, List[str]] = {}
+    loaded_entries: set[tuple[str, str]] = set()
     try:
         while True:
             try:
@@ -122,12 +200,30 @@ def main() -> int:
                 _send_json(sock, {"ok": True, "operators": list_operators()})
                 continue
 
+            if cmd == "describe":
+                _send_json(sock, {"ok": True, "descriptors": list_operator_descriptors()})
+                continue
+
             if cmd == "configure":
                 op_name = req.get("operator", "")
                 cfg = req.get("config", {})
                 if not isinstance(cfg, dict):
                     cfg = {}
-                op_dir = str(cfg.get("operator_dir", "") or "")
+                effective = _merge_effective_config(cfg)
+                pack_dir = str(effective.get("pack_dir", "") or "")
+                if pack_dir:
+                    _ensure_pack_sys_path(pack_dir)
+                op_entry = str(effective.get("operator_entry", "") or "")
+                if op_entry:
+                    entry_key = (op_entry, op_name)
+                    if entry_key not in loaded_entries:
+                        try:
+                            _load_operator_entry(op_entry, op_name, pack_dir)
+                            loaded_entries.add(entry_key)
+                        except Exception as exc:  # noqa: BLE001
+                            _send_json(sock, {"ok": False, "error": str(exc)})
+                            continue
+                op_dir = str(effective.get("operator_dir", "") or "")
                 if op_dir:
                     try:
                         if op_dir not in loaded_custom_dirs:
@@ -135,10 +231,62 @@ def main() -> int:
                     except Exception as exc:  # noqa: BLE001
                         _send_json(sock, {"ok": False, "error": str(exc)})
                         continue
-                if get_operator(op_name) is None:
+                op_obj = get_operator(op_name)
+                if op_obj is None:
                     _send_json(sock, {"ok": False, "error": f"Unknown python operator: {op_name}"})
                     continue
-                active_cfg[op_name] = cfg
+
+                if isinstance(op_obj, type) and issubclass(op_obj, BaseOperator):
+                    ctx = OperatorContext.from_config(op_name, effective)
+                    existing = active_instances.get(op_name)
+                    old_ctx = active_contexts.get(op_name)
+                    try:
+                        need_setup = existing is None or type(existing) is not op_obj
+                        if not need_setup and old_ctx is not None:
+                            if (
+                                old_ctx.model_id != ctx.model_id
+                                or old_ctx.model_path != ctx.model_path
+                                or old_ctx.pack_dir != ctx.pack_dir
+                            ):
+                                need_setup = True
+                        if not need_setup and existing is not None:
+                            specs = op_obj.param_specs()
+                            for pname, pspec in specs.items():
+                                new_val = effective.get(pname, pspec.default)
+                                old_val = getattr(existing, pname, None)
+                                if old_val != new_val and not pspec.hot_patch:
+                                    need_setup = True
+                                    break
+                        if need_setup:
+                            if existing is not None:
+                                try:
+                                    existing.teardown()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            inst = op_obj()
+                            inst.apply_params(effective)
+                            inst.setup(ctx)
+                            active_instances[op_name] = inst
+                            active_contexts[op_name] = ctx
+                        else:
+                            assert existing is not None
+                            changed = existing.apply_params(effective)
+                            if changed:
+                                existing.on_param_update(changed, ctx)
+                            active_contexts[op_name] = ctx
+                    except Exception as exc:  # noqa: BLE001
+                        _send_json(sock, {"ok": False, "error": str(exc)})
+                        continue
+                else:
+                    old_inst = active_instances.pop(op_name, None)
+                    active_contexts.pop(op_name, None)
+                    if old_inst is not None:
+                        try:
+                            old_inst.teardown()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                active_cfg[op_name] = effective
                 _send_json(sock, {"ok": True, "loaded_custom_files": sorted(
                     {f for files in loaded_custom_dirs.values() for f in files}
                 )})
@@ -238,7 +386,10 @@ def main() -> int:
                         audio=audio_view,
                     )
                 try:
-                    out_ann = op_fn(fv, active_cfg.get(op_name, {}))
+                    if op_name in active_instances:
+                        out_ann = active_instances[op_name].process(fv)
+                    else:
+                        out_ann = op_fn(fv, active_cfg.get(op_name, {}))
                     if out_ann is None:
                         out_ann = {}
                     if not isinstance(out_ann, dict):
@@ -298,6 +449,12 @@ def main() -> int:
 
             _send_json(sock, {"ok": False, "error": f"Unknown cmd: {cmd}"})
     finally:
+        for inst in list(active_instances.values()):
+            try:
+                inst.teardown()
+            except Exception:
+                pass
+        active_instances.clear()
         try:
             sock.close()
         except Exception:

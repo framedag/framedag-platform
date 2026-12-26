@@ -14,6 +14,7 @@ import {
   LayoutDashboard,
   LogOut,
   Moon,
+  Package,
   Radio,
   Settings,
   Sun,
@@ -34,6 +35,7 @@ import { LiveMonitorPage } from '@/pages/LiveMonitorPage'
 import { MediaAssetsPage } from '@/pages/MediaAssetsPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { ModelsPage } from '@/pages/ModelsPage'
+import { PacksPage } from '@/pages/PacksPage'
 import { PipelineStudioPage } from '@/pages/PipelineStudioPage'
 import { PoliciesPage } from '@/pages/PoliciesPage'
 import { ReconstructionPage } from '@/pages/ReconstructionPage'
@@ -54,6 +56,7 @@ const NAV_GROUPS = [
   {
     label: 'Algorithm Development',
     items: [
+      { id: 'packs', label: 'Algorithm Packs', icon: Package },
       { id: 'training', label: 'Model Training', icon: GraduationCap },
       { id: 'models', label: 'Model Library', icon: Box },
       { id: 'studio', label: 'Inference Orchestration', icon: GitBranch },
@@ -83,6 +86,9 @@ export function App() {
   const [streamsFilterDeviceId, setStreamsFilterDeviceId] = useState<string | undefined>(undefined)
   const [mediaSearch, setMediaSearch] = useState<string | undefined>(undefined)
   const [mediaSeekMs, setMediaSeekMs] = useState<number | undefined>(undefined)
+  const [trainPackId, setTrainPackId] = useState<string | undefined>(undefined)
+  const [trainRecipeId, setTrainRecipeId] = useState<string | undefined>(undefined)
+  const [studioModelId, setStudioModelId] = useState<string | undefined>(undefined)
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
 
   useEffect(() => {
@@ -131,6 +137,17 @@ export function App() {
     setMediaSearch(streamId)
     setMediaSeekMs(timestampMs)
     setTab('media')
+  }
+
+  const openTrainingWithRecipe = (packId: string, recipeId: string) => {
+    setTrainPackId(packId)
+    setTrainRecipeId(recipeId)
+    setTab('training')
+  }
+
+  const openStudioWithModel = (modelId: string) => {
+    setStudioModelId(modelId)
+    setTab('studio')
   }
 
   return (
@@ -239,14 +256,28 @@ export function App() {
             />
           )}
           {tab === 'policies' && <PoliciesPage />}
-          {tab === 'studio' && <PipelineStudioPage onDeployed={openMonitor} />}
-          {tab === 'training' && <TrainingPage />}
+          {tab === 'studio' && (
+            <PipelineStudioPage
+              onDeployed={openMonitor}
+              initialModelId={studioModelId}
+              onConsumedInitialModel={() => setStudioModelId(undefined)}
+            />
+          )}
+          {tab === 'packs' && <PacksPage onTrainWithRecipe={openTrainingWithRecipe} />}
+          {tab === 'training' && (
+            <TrainingPage
+              initialPackId={trainPackId}
+              initialRecipeId={trainRecipeId}
+              onNavigate={setTab}
+              onUseInInference={openStudioWithModel}
+            />
+          )}
           {tab === 'monitor' && <LiveMonitorPage initialDeploymentId={monitorDepId} />}
           {tab === 'media' && <MediaAssetsPage initialSearch={mediaSearch} initialSeekMs={mediaSeekMs} />}
           {tab === 'reconstruction' && (
             <ReconstructionPage initialEventId={reconstructionEventId} />
           )}
-          {tab === 'models' && <ModelsPage />}
+          {tab === 'models' && <ModelsPage onUseInInference={openStudioWithModel} />}
           {tab === 'events' && <EventsAndDataPage onOpen3D={openReconstruction} onOpenMedia={openMediaForEvent} />}
           {tab === 'settings' && <SettingsPage />}
         </div>

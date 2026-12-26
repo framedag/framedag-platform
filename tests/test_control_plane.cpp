@@ -31,6 +31,7 @@
 #include "ControlPlaneServer.h"
 #include "Crypto.h"
 #include "WorkerService.h"
+#include "ZipWriter.h"
 #include "test_support.h"
 
 namespace beast = boost::beast;
@@ -54,11 +55,12 @@ HttpResp httpCall(uint16_t port,
                   const std::string& target,
                   const std::string& body = "",
                   const std::string& bearer = "",
-                  const std::string& cookie = "") {
+                  const std::string& cookie = "",
+                  std::chrono::seconds timeout = 5s) {
     net::io_context ioc;
     tcp::resolver resolver(ioc);
     beast::tcp_stream stream(ioc);
-    stream.expires_after(5s);
+    stream.expires_after(timeout);
     stream.connect(resolver.resolve("127.0.0.1", std::to_string(port)));
 
     http::request<http::string_body> req{method, target, 11};
@@ -68,12 +70,12 @@ HttpResp httpCall(uint16_t port,
     if (!cookie.empty()) req.set(http::field::cookie, cookie);
     req.body() = body;
     req.prepare_payload();
-    stream.expires_after(5s);
+    stream.expires_after(timeout);
     http::write(stream, req);
 
     beast::flat_buffer buf;
     http::response<http::string_body> res;
-    stream.expires_after(5s);
+    stream.expires_after(timeout);
     http::read(stream, buf, res);
 
     HttpResp out;
@@ -3018,3 +3020,946 @@ TEST(ControlPlaneIntegrationTest, MixedWorkerDeploymentRejected) {
     ASSERT_EQ(depOk.status, 201) << depOk.body;
     EXPECT_EQ(nlohmann::json::parse(depOk.body)["inputs"].size(), 2u);
 }
+
+TEST(ControlPlaneIntegrationTest, PackRegistryAndMultiTaskTrainingLifecycle) {
+    TempDir tmpDir("framedag_cp_pack_detect");
+    ASSERT_TRUE(tmpDir.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto postJson = [&](const std::string& path, const nlohmann::json& body,
+                        std::chrono::seconds timeout = 15s) {
+        return httpCall(port, http::verb::post, path, body.dump(), token, "", timeout);
+    };
+    auto getReq = [&](const std::string& path, std::chrono::seconds timeout = 10s) {
+        return httpCall(port, http::verb::get, path, "", token, "", timeout);
+    };
+    auto patchJson = [&](const std::string& path, const nlohmann::json& body) {
+        return httpCall(port, http::verb::patch, path, body.dump(), token);
+    };
+    auto deleteReq = [&](const std::string& path) {
+        return httpCall(port, http::verb::delete_, path, "", token);
+    };
+
+    // Build a temporary multi-file Python detection pack on disk.
+    const std::filesystem::path packDir = std::filesystem::path(tmpDir.string()) / "src_detect_pack";
+    std::filesystem::create_directories(packDir / "src");
+    auto writeText = [](const std::filesystem::path& p, const std::string& text) {
+        std::ofstream ofs(p);
+        ASSERT_TRUE(ofs.good()) << p;
+        ofs << text;
+    };
+
+    const nlohmann::json manifest = {
+        {"schema", "framedag.pack"},
+        {"id", "test.detect-pack"},
+        {"name", "Test Detection Pack"},
+        {"version", "0.1.0"},
+        {"description", "Multi-file detection pack for integration testing"},
+        {"license", "Apache-2.0"},
+        {"runtimeEnv", {{"python", {{"requirements", "requirements.txt"}}}}},
+        {"recipes",
+         nlohmann::json::array({{
+             {"id", "detect_demo"},
+             {"name", "Demo Detector"},
+             {"task", "detection"},
+             {"datasetFormats", nlohmann::json::array({"yolo"})},
+             {"entry", "src/train.py:train"},
+             {"runtime", "python_pack"},
+             {"framework", "python"},
+             {"primaryMetric",
+              {{"key", "val_mAP50"}, {"label", "mAP@50"}, {"direction", "max"}}},
+             {"configSchema",
+              nlohmann::json::array({
+                  {{"key", "epochs"}, {"label", "Epochs"}, {"type", "int"}, {"default", 2},
+                   {"min", 1}, {"max", 20}},
+              })},
+             {"exporters", nlohmann::json::array({"bundle_export"})},
+         }})},
+        {"exporters",
+         nlohmann::json::array({{
+             {"id", "bundle_export"},
+             {"name", "Bundle Exporter"},
+             {"fromFormat", "json"},
+             {"toFormat", "bundle"},
+             {"entry", "src/export.py:export"},
+             {"emitsContract", true},
+         }})},
+    };
+    writeText(packDir / "framedag-pack.json", manifest.dump(2));
+    writeText(packDir / "requirements.txt", "# Offline-safe empty requirements\n");
+    writeText(packDir / "src" / "helpers.py", R"PY(
+def count_boxes(samples):
+    total = 0
+    for s in samples:
+        total += len(s.get("annotations") or [])
+    return total
+)PY");
+    writeText(packDir / "src" / "train.py", R"PY(
+import json
+import helpers
+from framedag_sdk.training import DatasetView, build_model_result
+
+def train(dataset, config, ctx):
+    ds = DatasetView.from_dict(dataset)
+    epochs = int(config.get("epochs", 2))
+    box_count = helpers.count_boxes(dataset.get("samples", []))
+    for ep in range(1, epochs + 1):
+        loss = round(1.0 / (ep + 0.5), 4)
+        map50 = round(0.5 + 0.2 * ep / max(1, epochs), 4)
+        ctx.log_metrics(epoch=ep, totalEpochs=epochs, train_loss=loss, val_mAP50=map50)
+        ctx.log(f"epoch {ep}/{epochs} loss={loss} mAP50={map50}")
+    model_path = ctx.path("detector.json")
+    with open(model_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "task": "detection",
+            "labels": list(ds.labels),
+            "sampleCount": len(ds.samples),
+            "boxCount": box_count,
+        }, handle, indent=2)
+    ctx.save_checkpoint(model_path, epoch=epochs, metrics=dict(ctx.metrics), is_best=True)
+    return build_model_result(
+        model_path=model_path,
+        task="detection",
+        labels=list(ds.labels),
+        metrics=dict(ctx.metrics),
+        format="json",
+        input_shapes=[[1, 3, 64, 64]],
+        output_shapes=[[1, max(1, len(ds.labels)) + 4]],
+    )
+)PY");
+    writeText(packDir / "src" / "export.py", R"PY(
+import json
+from pathlib import Path
+
+def export(model, dataset, config, ctx):
+    out_path = Path(ctx.path("exported.bundle"))
+    out_path.write_text(json.dumps({
+        "task": model.get("task"),
+        "labels": model.get("labels", []),
+        "source": Path(model["modelPath"]).name,
+    }), encoding="utf-8")
+    return {
+        "path": str(out_path),
+        "format": "bundle",
+        "precision": "fp32",
+        "preprocessContract": {
+            "colorSpace": "RGB",
+            "resizeMode": "letterbox",
+            "inputSize": [64, 64],
+            "normalize": {"scale": 1.0 / 255.0, "mean": [0.0, 0.0, 0.0], "std": [1.0, 1.0, 1.0]},
+        },
+    }
+)PY");
+
+    // 1. Install pack with uv env sync.
+    auto installRes = postJson(
+        "/v1/packs/install",
+        {{"localPath", packDir.string()}, {"syncEnv", true}},
+        30s);
+    ASSERT_EQ(installRes.status, 201) << installRes.body;
+    auto packJson = nlohmann::json::parse(installRes.body);
+    EXPECT_EQ(packJson.value("id", ""), "test.detect-pack");
+    EXPECT_EQ(packJson.value("envStatus", ""), "ready") << installRes.body;
+    EXPECT_FALSE(packJson.value("envHash", "").empty());
+    EXPECT_FALSE(packJson.value("envPython", "").empty());
+
+    // 2. Verify listing and recipe discovery.
+    auto packsList = getReq("/v1/packs");
+    ASSERT_EQ(packsList.status, 200) << packsList.body;
+    const auto packsListJson = nlohmann::json::parse(packsList.body);
+    bool foundPack = false;
+    for (const auto& p : packsListJson["packs"]) {
+        if (p.value("id", "") == "test.detect-pack") foundPack = true;
+    }
+    EXPECT_TRUE(foundPack);
+
+    auto recipesRes = getReq("/v1/packs/recipes");
+    ASSERT_EQ(recipesRes.status, 200) << recipesRes.body;
+    const auto recipesJson = nlohmann::json::parse(recipesRes.body);
+    nlohmann::json detectRecipe;
+    for (const auto& r : recipesJson["recipes"]) {
+        if (r.value("packId", "") == "test.detect-pack" &&
+            r.value("id", "") == "detect_demo") {
+            detectRecipe = r;
+            break;
+        }
+    }
+    ASSERT_FALSE(detectRecipe.is_null()) << recipesRes.body;
+    EXPECT_EQ(detectRecipe.value("task", ""), "detection");
+    ASSERT_EQ(detectRecipe["exporterDetails"].size(), 1u);
+
+    // 3. Import a minimal valid YOLO ZIP archive.
+    static const uint8_t kTinyPng[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+        0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    framedag_core::ZipWriter zw;
+    zw.addText("data.yaml", "names:\n  - person\n  - helmet\n");
+    zw.addFile("images/train/img1.png", kTinyPng, sizeof(kTinyPng));
+    zw.addText("labels/train/img1.txt", "0 0.5 0.5 0.4 0.4\n");
+    zw.addFile("images/val/img2.png", kTinyPng, sizeof(kTinyPng));
+    zw.addText("labels/val/img2.txt", "1 0.3 0.4 0.2 0.2\n");
+    const auto zipBytes = zw.finalize();
+    ASSERT_FALSE(zipBytes.empty());
+    const std::string zipB64 = framedag_auth::base64Encode(
+        std::string_view(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size()));
+
+    auto importRes = postJson(
+        "/v1/datasets/import-archive",
+        {{"name", "YOLO Detect DS"}, {"archiveBase64", zipB64}},
+        15s);
+    ASSERT_EQ(importRes.status, 201) << importRes.body;
+    auto importJson = nlohmann::json::parse(importRes.body);
+    const std::string dsId = importJson.value("id", "");
+    const std::string verId = importJson.value("latestVersionId", "");
+    ASSERT_FALSE(dsId.empty());
+    ASSERT_FALSE(verId.empty());
+    EXPECT_EQ(importJson.value("task", ""), "detection");
+    EXPECT_EQ(importJson["labels"], nlohmann::json::array({"person", "helmet"}));
+    EXPECT_EQ(importJson["stats"].value("total", 0), 2);
+    EXPECT_EQ(importJson["stats"].value("annotationCount", 0), 2);
+
+    // 4. Verify authenticated sample image preview returns PNG bytes.
+    auto verRes = getReq("/v1/datasets/" + dsId + "/versions/" + verId);
+    ASSERT_EQ(verRes.status, 200) << verRes.body;
+    auto verJson = nlohmann::json::parse(verRes.body);
+    ASSERT_EQ(verJson["samples"].size(), 2u);
+    const std::string sampleId = verJson["samples"][0].value("id", "");
+    ASSERT_FALSE(sampleId.empty());
+    auto imgRes = getReq("/v1/datasets/" + dsId + "/versions/" + verId + "/samples/" + sampleId + "/image");
+    ASSERT_EQ(imgRes.status, 200);
+    ASSERT_GE(imgRes.body.size(), 8u);
+    EXPECT_EQ(static_cast<unsigned char>(imgRes.body[0]), 0x89u);
+    EXPECT_EQ(imgRes.body.substr(1, 3), "PNG");
+
+    // 5. Launch pack-recipe detection training job.
+    auto jobRes = postJson("/v1/training-jobs",
+                           {{"name", "detect job"},
+                            {"datasetId", dsId},
+                            {"datasetVersionId", verId},
+                            {"packId", "test.detect-pack"},
+                            {"recipeId", "detect_demo"},
+                            {"config", {{"epochs", 2}}}});
+    ASSERT_EQ(jobRes.status, 201) << jobRes.body;
+    auto jobJson = nlohmann::json::parse(jobRes.body);
+    EXPECT_EQ(jobJson.value("task", ""), "detection");
+    EXPECT_EQ(jobJson.value("packId", ""), "test.detect-pack");
+    EXPECT_EQ(jobJson.value("recipeId", ""), "detect_demo");
+    const std::string jobId = jobJson.value("id", "");
+
+    nlohmann::json finished;
+    ASSERT_TRUE(pollFor(20s, [&] {
+        auto r = getReq("/v1/training-jobs/" + jobId);
+        if (r.status != 200) return false;
+        finished = nlohmann::json::parse(r.body, nullptr, false);
+        if (finished.is_discarded()) return false;
+        const std::string st = finished.value("status", "");
+        return st == "succeeded" || st == "failed" || st == "cancelled";
+    }, 100ms)) << "pack detection training job did not finish";
+    ASSERT_EQ(finished.value("status", ""), "succeeded") << finished.dump();
+    EXPECT_GE(finished["checkpoints"].size(), 1u);
+    const std::string modelId = finished.value("modelId", "");
+    ASSERT_FALSE(modelId.empty());
+
+    // 6. Verify metrics history curve endpoint.
+    auto histRes = getReq("/v1/training-jobs/" + jobId + "/metrics-history");
+    ASSERT_EQ(histRes.status, 200) << histRes.body;
+    auto histJson = nlohmann::json::parse(histRes.body);
+    ASSERT_GE(histJson["history"].size(), 2u);
+    EXPECT_TRUE(histJson["history"][0]["metrics"].contains("val_mAP50"));
+
+    // 7. Verify model metadata, multi-format artifacts, and preprocessContract.
+    auto modelRes = getReq("/v1/models/" + modelId);
+    ASSERT_EQ(modelRes.status, 200) << modelRes.body;
+    auto modelJson = nlohmann::json::parse(modelRes.body);
+    EXPECT_EQ(modelJson.value("task", ""), "detection");
+    EXPECT_EQ(modelJson.value("packId", ""), "test.detect-pack");
+    EXPECT_EQ(modelJson.value("recipeId", ""), "detect_demo");
+    ASSERT_GE(modelJson["artifacts"].size(), 2u);
+    EXPECT_EQ(modelJson["preprocessContract"].value("colorSpace", ""), "RGB");
+
+    // 8. Disable/enable toggle and delete pack.
+    auto disableRes = patchJson("/v1/packs/test.detect-pack", {{"enabled", false}});
+    ASSERT_EQ(disableRes.status, 200) << disableRes.body;
+    EXPECT_FALSE(nlohmann::json::parse(disableRes.body).value("enabled", true));
+    auto recipesAfterDisable = getReq("/v1/packs/recipes");
+    ASSERT_EQ(recipesAfterDisable.status, 200);
+    const auto recipesAfterDisableJson = nlohmann::json::parse(recipesAfterDisable.body);
+    for (const auto& r : recipesAfterDisableJson["recipes"]) {
+        EXPECT_NE(r.value("packId", ""), "test.detect-pack");
+    }
+    auto enableRes = patchJson("/v1/packs/test.detect-pack", {{"enabled", true}});
+    ASSERT_EQ(enableRes.status, 200) << enableRes.body;
+    EXPECT_TRUE(nlohmann::json::parse(enableRes.body).value("enabled", false));
+
+    auto delRes = deleteReq("/v1/packs/test.detect-pack");
+    ASSERT_EQ(delRes.status, 200) << delRes.body;
+    EXPECT_TRUE(nlohmann::json::parse(delRes.body).value("ok", false));
+}
+
+TEST(ControlPlaneIntegrationTest, PackFirstClassOperatorTrainToInferenceDebugLoop) {
+    TempDir tmpDir("framedag_cp_pack_infer_e2e");
+    ASSERT_TRUE(tmpDir.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t httpPort = cp.boundHttpPort();
+    const uint16_t grpcPort = cp.boundGrpcPort();
+
+    framedag_engine::WorkerConfig wcfg;
+    wcfg.workerId = "test-worker-pack-infer";
+    wcfg.grpcIp = "127.0.0.1";
+    wcfg.grpcPort = 0;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
+    wcfg.controlPlaneAddress = "127.0.0.1:" + std::to_string(grpcPort);
+    std::unique_ptr<grpc::Server> wserver;
+    framedag_engine::WorkerService wsvc(wcfg);
+    std::vector<std::string> werr;
+    ScopeExit workerGuard([&] {
+        wsvc.shutdown();
+        if (wserver) wserver->Shutdown();
+    });
+    ASSERT_TRUE(wsvc.init(werr)) << (werr.empty() ? "" : werr.front());
+
+    int workerPort = 0;
+    grpc::ServerBuilder wb;
+    wb.SetMaxReceiveMessageSize(64 * 1024 * 1024);
+    wb.SetMaxSendMessageSize(64 * 1024 * 1024);
+    wb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &workerPort);
+    wb.RegisterService(&wsvc);
+    wserver = wb.BuildAndStart();
+    ASSERT_NE(wserver, nullptr);
+    wsvc.startHeartbeatLoop(static_cast<uint16_t>(workerPort));
+    ASSERT_TRUE(pollFor(5s, [&] { return !cp.store().listWorkers().empty(); }, 50ms));
+
+    auto login = httpCall(httpPort, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto postJson = [&](const std::string& path, const nlohmann::json& body,
+                        std::chrono::seconds timeout = 30s) {
+        return httpCall(httpPort, http::verb::post, path, body.dump(), token, "", timeout);
+    };
+    auto getReq = [&](const std::string& path, std::chrono::seconds timeout = 15s) {
+        return httpCall(httpPort, http::verb::get, path, "", token, "", timeout);
+    };
+
+    const std::filesystem::path packDir = std::filesystem::path(tmpDir.string()) / "e2e_det_pack";
+    std::filesystem::create_directories(packDir / "src");
+    auto writeText = [](const std::filesystem::path& p, const std::string& text) {
+        std::ofstream ofs(p);
+        ASSERT_TRUE(ofs.good()) << p;
+        ofs << text;
+    };
+
+    const nlohmann::json manifest = {
+        {"schema", "framedag.pack"},
+        {"id", "test.e2e-infer-pack"},
+        {"name", "E2E Train-to-Infer Pack"},
+        {"version", "0.1.0"},
+        {"description", "Full train to BaseOperator inference debug loop pack"},
+        {"license", "Apache-2.0"},
+        {"runtimeEnv", {{"python", {{"requirements", "requirements.txt"},
+                                    {"systemSitePackages", true}}}}},
+        {"recipes",
+         nlohmann::json::array({{
+             {"id", "det_recipe"},
+             {"name", "Demo Detector Recipe"},
+             {"task", "detection"},
+             {"datasetFormats", nlohmann::json::array({"yolo"})},
+             {"entry", "src/train.py:train"},
+             {"runtime", "python_pack"},
+             {"framework", "python"},
+             {"exporters", nlohmann::json::array({"bundle_export"})},
+         }})},
+        {"exporters",
+         nlohmann::json::array({{
+             {"id", "bundle_export"},
+             {"name", "Bundle Exporter"},
+             {"fromFormat", "json"},
+             {"toFormat", "bundle"},
+             {"entry", "src/export.py:export"},
+             {"emitsContract", true},
+         }})},
+        {"operators",
+         nlohmann::json::array({{
+             {"id", "demo_e2e_detect_py"},
+             {"entry", "src/infer.py:DemoDetector"},
+             {"name", "Demo E2E Detector"},
+             {"description", "First-class pack detector operator"},
+             {"category", "ai_infer"},
+             {"task", "detection"},
+             {"params",
+              nlohmann::json::array({
+                  {{"name", "model_id"}, {"type", "ModelRef"}, {"label", "Model"},
+                   {"task", "detection"}, {"packId", "test.e2e-infer-pack"}, {"required", true}},
+                  {{"name", "conf"}, {"type", "Float"}, {"label", "Confidence"},
+                   {"default", 0.35}, {"min", 0.05}, {"max", 0.95}, {"hotPatch", true}},
+              })},
+             {"modelBinding",
+              {{"runtime", "python"},
+               {"framework", "python"},
+               {"inputs",
+                {{"model_path", "$artifact.bundle"},
+                 {"preprocess_contract", "$preprocessContract"},
+                 {"labels", "$labels"}}}}},
+         }})},
+    };
+    writeText(packDir / "framedag-pack.json", manifest.dump(2));
+    writeText(packDir / "requirements.txt", "# empty\n");
+    writeText(packDir / "src" / "common.py", R"PY(
+DEFAULT_BOX = [0.5, 0.5, 0.4, 0.4]
+)PY");
+    writeText(packDir / "src" / "train.py", R"PY(
+import json
+from framedag_sdk.training import DatasetView, build_model_result
+
+def train(dataset, config, ctx):
+    ds = DatasetView.from_dict(dataset)
+    ctx.log_metrics(epoch=1, totalEpochs=1, train_loss=0.25, val_mAP50=0.82)
+    out = ctx.path("model.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"labels": list(ds.labels), "task": "detection"}, f)
+    return build_model_result(
+        model_path=out,
+        task="detection",
+        labels=list(ds.labels),
+        metrics=dict(ctx.metrics),
+        format="json",
+    )
+)PY");
+    writeText(packDir / "src" / "export.py", R"PY(
+import json
+from pathlib import Path
+import common
+
+def export(model, dataset, config, ctx):
+    out_path = Path(ctx.path("detector.bundle"))
+    labels = list(model.get("labels") or ["object"])
+    priors = {lbl: common.DEFAULT_BOX for lbl in labels}
+    out_path.write_text(json.dumps({"labels": labels, "priors": priors}), encoding="utf-8")
+    return {
+        "path": str(out_path),
+        "format": "bundle",
+        "precision": "fp32",
+        "preprocessContract": {
+            "colorSpace": "RGB",
+            "resizeMode": "letterbox",
+            "inputSize": [64, 64],
+        },
+    }
+)PY");
+    writeText(packDir / "src" / "infer.py", R"PY(
+import json
+from pathlib import Path
+from framedag_sdk import BaseOperator, FrameView, ModelRef, OperatorContext, Param, operator, with_image
+
+@operator("demo_e2e_detect_py", display_name="Demo E2E Detector", category="ai_infer", task="detection")
+class DemoDetector(BaseOperator):
+    model_id: ModelRef = Param(type="ModelRef", task="detection", pack_id="test.e2e-infer-pack", required=True)
+    conf: float = Param(type="Float", default=0.35, min=0.05, max=0.95, hot_patch=True)
+
+    def __init__(self):
+        super().__init__()
+        self._labels = []
+        self._priors = {}
+        self._color_space = ""
+        self._loaded = False
+
+    def setup(self, ctx: OperatorContext) -> None:
+        self._color_space = str(ctx.preprocess_contract.get("colorSpace", ""))
+        self._labels = list(ctx.model_labels)
+        bundle = ctx.artifact_path("bundle") or ctx.model_path
+        if bundle and Path(bundle).is_file():
+            data = json.loads(Path(bundle).read_text(encoding="utf-8"))
+            self._labels = list(data.get("labels") or self._labels)
+            self._priors = dict(data.get("priors") or {})
+            self._loaded = True
+
+    def process(self, frame: FrameView):
+        h, w = frame.array.shape[:2]
+        dets = []
+        for idx, lbl in enumerate(self._labels):
+            box = self._priors.get(lbl)
+            if isinstance(box, list) and len(box) == 4:
+                cx, cy, bw, bh = box
+                dets.append({
+                    "class_id": idx,
+                    "label": lbl,
+                    "score": round(max(float(self.conf), 0.75), 3),
+                    "bbox": [round((cx - bw / 2) * w, 1), round((cy - bh / 2) * h, 1), round(bw * w, 1), round(bh * h, 1)],
+                })
+        ann = dict(frame.annotations) if isinstance(frame.annotations, dict) else {}
+        ann["detections"] = dets
+        ann["bundle_loaded"] = self._loaded
+        ann["preprocess_color_space"] = self._color_space
+        return with_image(ann, frame.array, "BGR8")
+)PY");
+
+    // 1. Install pack.
+    auto installRes = postJson("/v1/packs/install",
+                               {{"localPath", packDir.string()}, {"syncEnv", true}}, 30s);
+    ASSERT_EQ(installRes.status, 201) << installRes.body;
+
+    // 2. Verify GET /v1/operators exposes demo_e2e_detect_py as a first-class pack operator.
+    auto opsRes = getReq("/v1/operators");
+    ASSERT_EQ(opsRes.status, 200) << opsRes.body;
+    const auto opsJson = nlohmann::json::parse(opsRes.body);
+    nlohmann::json foundOp;
+    for (const auto& op : opsJson["operators"]) {
+        if (op.value("typeId", "") == "demo_e2e_detect_py") {
+            foundOp = op;
+            break;
+        }
+    }
+    ASSERT_FALSE(foundOp.is_null()) << opsRes.body;
+    EXPECT_EQ(foundOp.value("packId", ""), "test.e2e-infer-pack");
+    EXPECT_EQ(foundOp.value("task", ""), "detection");
+    EXPECT_EQ(foundOp.value("category", ""), "ai_infer");
+    bool foundModelSelect = false;
+    for (const auto& port : foundOp["inputPorts"]) {
+        if (port.value("name", "") == "model_id") {
+            foundModelSelect =
+                port.contains("ui") && port["ui"].value("widget", "") == "model_select";
+        }
+    }
+    EXPECT_TRUE(foundModelSelect) << foundOp.dump();
+
+    // 3. Import YOLO dataset ZIP and train a model.
+    static const uint8_t kTinyPng[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+        0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    framedag_core::ZipWriter zw;
+    zw.addText("data.yaml", "names:\n  - helmet\n");
+    zw.addFile("images/train/img1.png", kTinyPng, sizeof(kTinyPng));
+    zw.addText("labels/train/img1.txt", "0 0.5 0.5 0.4 0.4\n");
+    const auto zipBytes = zw.finalize();
+    const std::string zipB64 = framedag_auth::base64Encode(
+        std::string_view(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size()));
+    auto importRes = postJson("/v1/datasets/import-archive",
+                              {{"name", "E2E Infer DS"}, {"archiveBase64", zipB64}}, 15s);
+    ASSERT_EQ(importRes.status, 201) << importRes.body;
+    const auto importJson = nlohmann::json::parse(importRes.body);
+    const std::string dsId = importJson.value("id", "");
+    const std::string verId = importJson.value("latestVersionId", "");
+
+    auto jobRes = postJson("/v1/training-jobs",
+                           {{"name", "e2e det job"},
+                            {"datasetId", dsId},
+                            {"datasetVersionId", verId},
+                            {"packId", "test.e2e-infer-pack"},
+                            {"recipeId", "det_recipe"},
+                            {"config", {{"epochs", 1}}}});
+    ASSERT_EQ(jobRes.status, 201) << jobRes.body;
+    const std::string jobId = nlohmann::json::parse(jobRes.body).value("id", "");
+    nlohmann::json finished;
+    ASSERT_TRUE(pollFor(20s, [&] {
+        auto r = getReq("/v1/training-jobs/" + jobId);
+        if (r.status != 200) return false;
+        finished = nlohmann::json::parse(r.body, nullptr, false);
+        if (finished.is_discarded()) return false;
+        const std::string st = finished.value("status", "");
+        return st == "succeeded" || st == "failed" || st == "cancelled";
+    }, 100ms)) << "training job timed out";
+    ASSERT_EQ(finished.value("status", ""), "succeeded") << finished.dump();
+    const std::string modelId = finished.value("modelId", "");
+    ASSERT_FALSE(modelId.empty());
+
+    // 4. Create pipeline referencing demo_e2e_detect_py directly.
+    const nlohmann::json dag = {
+        {"version", "1"},
+        {"nodes",
+         nlohmann::json::array({
+             {{"id", "src"},
+              {"type", "source.test_pattern"},
+              {"inputs", {{"width", 160}, {"height", 120}}}},
+             {{"id", "det"},
+              {"type", "demo_e2e_detect_py"},
+              {"inputs", {{"model_id", modelId}, {"conf", 0.4}}}},
+             {{"id", "sink"},
+              {"type", "sink.event"},
+              {"inputs", nlohmann::json::object()}},
+         })},
+        {"edges",
+         nlohmann::json::array({
+             {{"from", "src:frame"}, {"to", "det:frame"}},
+             {{"from", "det:frame"}, {"to", "sink:frame"}},
+         })},
+    };
+    auto pipeRes = postJson("/v1/pipelines",
+                            {{"id", "e2e-pack-infer"},
+                             {"name", "E2E Pack Infer"},
+                             {"dag", dag}});
+    ASSERT_EQ(pipeRes.status, 201) << pipeRes.body;
+
+    // 5. Execute debug-frame and verify logical nodeType restoration + bundle/contract injection.
+    auto dbgRes = postJson("/v1/pipelines/e2e-pack-infer/debug-frame",
+                           {{"workerId", "test-worker-pack-infer"}}, 30s);
+    ASSERT_EQ(dbgRes.status, 200) << dbgRes.body;
+    const auto dbgJson = nlohmann::json::parse(dbgRes.body);
+    ASSERT_TRUE(dbgJson.value("ok", false)) << dbgRes.body;
+    nlohmann::json detNode;
+    for (const auto& n : dbgJson["nodes"]) {
+        if (n.value("nodeId", "") == "det") {
+            detNode = n;
+            break;
+        }
+    }
+    ASSERT_FALSE(detNode.is_null()) << dbgRes.body;
+    EXPECT_EQ(detNode.value("nodeType", ""), "demo_e2e_detect_py");
+    EXPECT_FALSE(detNode.value("previewJpegBase64", "").empty());
+    ASSERT_TRUE(detNode.contains("annotations"));
+    const auto& ann = detNode["annotations"];
+    EXPECT_TRUE(ann.value("bundle_loaded", false)) << ann.dump();
+    EXPECT_EQ(ann.value("preprocess_color_space", ""), "RGB") << ann.dump();
+    ASSERT_TRUE(ann.contains("detections") && ann["detections"].is_array());
+    ASSERT_GE(ann["detections"].size(), 1u) << ann.dump();
+    EXPECT_EQ(ann["detections"][0].value("label", ""), "helmet");
+}
+
+TEST(ControlPlaneIntegrationTest, MultiBackendExecutionProfileRoutingAndDebugCache) {
+    TempDir tmpDir("framedag_cp_m3_routing");
+    ASSERT_TRUE(tmpDir.valid());
+
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmpDir.string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "test-password-123";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t httpPort = cp.boundHttpPort();
+    const uint16_t grpcPort = cp.boundGrpcPort();
+
+    framedag_engine::WorkerConfig wcfg;
+    wcfg.workerId = "test-worker-m3-routing";
+    wcfg.grpcIp = "127.0.0.1";
+    wcfg.grpcPort = 0;
+    wcfg.pluginDir = FRAMEDAG_PLUGINS_DIR;
+    wcfg.controlPlaneAddress = "127.0.0.1:" + std::to_string(grpcPort);
+    std::unique_ptr<grpc::Server> wserver;
+    framedag_engine::WorkerService wsvc(wcfg);
+    std::vector<std::string> werr;
+    ScopeExit workerGuard([&] {
+        wsvc.shutdown();
+        if (wserver) wserver->Shutdown();
+    });
+    ASSERT_TRUE(wsvc.init(werr)) << (werr.empty() ? "" : werr.front());
+
+    int workerPort = 0;
+    grpc::ServerBuilder wb;
+    wb.SetMaxReceiveMessageSize(64 * 1024 * 1024);
+    wb.SetMaxSendMessageSize(64 * 1024 * 1024);
+    wb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &workerPort);
+    wb.RegisterService(&wsvc);
+    wserver = wb.BuildAndStart();
+    ASSERT_NE(wserver, nullptr);
+    wsvc.startHeartbeatLoop(static_cast<uint16_t>(workerPort));
+    ASSERT_TRUE(pollFor(5s, [&] { return !cp.store().listWorkers().empty(); }, 50ms));
+
+    auto login = httpCall(httpPort, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "test-password-123"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    auto postJson = [&](const std::string& path, const nlohmann::json& body,
+                        std::chrono::seconds timeout = 30s) {
+        return httpCall(httpPort, http::verb::post, path, body.dump(), token, "", timeout);
+    };
+    auto getReq = [&](const std::string& path) {
+        return httpCall(httpPort, http::verb::get, path, "", token);
+    };
+
+    // Pack declaring a single logical operator backed by both native_plugin (image.grayscale)
+    // and Python fallback (src/infer.py:DualFallbackOp).
+    const std::filesystem::path packDir = std::filesystem::path(tmpDir.string()) / "dual_backend_pack";
+    std::filesystem::create_directories(packDir / "src");
+    auto writeText = [](const std::filesystem::path& p, const std::string& text) {
+        std::ofstream ofs(p);
+        ASSERT_TRUE(ofs.good()) << p;
+        ofs << text;
+    };
+
+    const nlohmann::json manifest = {
+        {"schema", "framedag.pack"},
+        {"id", "test.dual-backend"},
+        {"name", "Dual Backend Routing Pack"},
+        {"version", "0.1.0"},
+        {"description", "Tests multi-backend executionProfile routing"},
+        {"license", "Apache-2.0"},
+        {"operators",
+         nlohmann::json::array({{
+             {"id", "dual_preprocess_op"},
+             {"name", "Dual Preprocess"},
+             {"description", "Routes to native grayscale or Python fallback"},
+             {"category", "ai_infer"},
+             {"implementations",
+              nlohmann::json::array({
+                  {{"backend", "cpp_native"},
+                   {"kind", "native_plugin"},
+                   {"symbol", "image.grayscale"},
+                   {"profiles", nlohmann::json::array({"auto_best"})},
+                   {"priority", 90}},
+                  {{"backend", "python"},
+                   {"kind", "python"},
+                   {"entry", "src/infer.py:DualFallbackOp"},
+                   {"profiles", nlohmann::json::array({"python_debug", "python"})},
+                   {"priority", 40}},
+              })},
+         }})},
+    };
+    writeText(packDir / "framedag-pack.json", manifest.dump(2));
+    writeText(packDir / "src" / "infer.py", R"PY(
+from framedag_sdk import BaseOperator, FrameView, operator, with_image
+
+@operator("dual_preprocess_op", display_name="Dual Preprocess", category="ai_infer")
+class DualFallbackOp(BaseOperator):
+    def process(self, frame: FrameView):
+        ann = dict(frame.annotations) if isinstance(frame.annotations, dict) else {}
+        ann["used_python_fallback"] = True
+        return with_image(ann, frame.array, "BGR8")
+)PY");
+
+    auto installRes = postJson("/v1/packs/install",
+                               {{"localPath", packDir.string()}, {"syncEnv", false}}, 15s);
+    ASSERT_EQ(installRes.status, 201) << installRes.body;
+
+    // GET /v1/operators must expose executionProfiles and the dual-backend operator.
+    auto opsRes = getReq("/v1/operators");
+    ASSERT_EQ(opsRes.status, 200) << opsRes.body;
+    const auto opsJson = nlohmann::json::parse(opsRes.body);
+    EXPECT_TRUE(opsJson.contains("executionProfiles") && opsJson["executionProfiles"].is_array());
+    bool foundDual = false;
+    for (const auto& op : opsJson["operators"]) {
+        if (op.value("typeId", "") == "dual_preprocess_op") {
+            foundDual = op.contains("implementations") && op["implementations"].size() == 2u;
+        }
+    }
+    EXPECT_TRUE(foundDual) << opsRes.body;
+
+    auto makeDag = [](double minScore) {
+        return nlohmann::json{
+            {"version", "1"},
+            {"nodes",
+             nlohmann::json::array({
+                 {{"id", "src"}, {"type", "source.test_pattern"},
+                  {"inputs", {{"width", 64}, {"height", 48}}}},
+                 {{"id", "op"}, {"type", "dual_preprocess_op"},
+                  {"inputs", nlohmann::json::object()}},
+                 {{"id", "filt"}, {"type", "vision.filter_detections"},
+                  {"inputs", {{"min_score", minScore}}}},
+                 {{"id", "sink"}, {"type", "sink.event"},
+                  {"inputs", nlohmann::json::object()}},
+             })},
+            {"edges",
+             nlohmann::json::array({
+                 {{"from", "src:frame"}, {"to", "op:frame"}},
+                 {{"from", "op:frame"}, {"to", "filt:frame"}},
+                 {{"from", "filt:frame"}, {"to", "sink:frame"}},
+             })},
+        };
+    };
+
+    auto pipeRes = postJson("/v1/pipelines",
+                            {{"id", "m3-dual-pipe"},
+                             {"name", "M3 Dual Pipe"},
+                             {"dag", makeDag(0.3)}});
+    ASSERT_EQ(pipeRes.status, 201) << pipeRes.body;
+
+    // 1. auto_best -> routes to native image.grayscale
+    auto dbgAuto1 = postJson("/v1/pipelines/m3-dual-pipe/debug-frame",
+                             {{"workerId", "test-worker-m3-routing"},
+                              {"executionProfile", "auto_best"},
+                              {"dag", makeDag(0.3)}}, 30s);
+    ASSERT_EQ(dbgAuto1.status, 200) << dbgAuto1.body;
+    const auto autoJson1 = nlohmann::json::parse(dbgAuto1.body);
+    ASSERT_TRUE(autoJson1.value("ok", false));
+    ASSERT_EQ(autoJson1["resolvedRoutes"].size(), 1u);
+    EXPECT_EQ(autoJson1["resolvedRoutes"][0].value("logicalType", ""), "dual_preprocess_op");
+    EXPECT_EQ(autoJson1["resolvedRoutes"][0].value("resolvedType", ""), "image.grayscale");
+    EXPECT_EQ(autoJson1["resolvedRoutes"][0].value("backend", ""), "cpp_native");
+
+    // 2. Second debug-frame with changed downstream min_score -> upstream 'op' hits cache
+    auto dbgAuto2 = postJson("/v1/pipelines/m3-dual-pipe/debug-frame",
+                             {{"workerId", "test-worker-m3-routing"},
+                              {"executionProfile", "auto_best"},
+                              {"dag", makeDag(0.8)}}, 30s);
+    ASSERT_EQ(dbgAuto2.status, 200) << dbgAuto2.body;
+    const auto autoJson2 = nlohmann::json::parse(dbgAuto2.body);
+    ASSERT_TRUE(autoJson2.value("ok", false));
+    EXPECT_GE(autoJson2.value("cacheHits", 0), 1) << dbgAuto2.body;
+    bool opCached = false;
+    bool filtCached = true;
+    for (const auto& n : autoJson2["nodes"]) {
+        if (n.value("nodeId", "") == "op") opCached = n.value("cached", false);
+        if (n.value("nodeId", "") == "filt") filtCached = n.value("cached", false);
+    }
+    EXPECT_TRUE(opCached) << dbgAuto2.body;
+    EXPECT_FALSE(filtCached) << dbgAuto2.body;
+
+    // 3. python_debug -> routes to Python fallback operator
+    auto dbgPy = postJson("/v1/pipelines/m3-dual-pipe/debug-frame",
+                          {{"workerId", "test-worker-m3-routing"},
+                           {"executionProfile", "python_debug"},
+                           {"dag", makeDag(0.3)}}, 30s);
+    ASSERT_EQ(dbgPy.status, 200) << dbgPy.body;
+    const auto pyJson = nlohmann::json::parse(dbgPy.body);
+    ASSERT_TRUE(pyJson.value("ok", false));
+    ASSERT_EQ(pyJson["resolvedRoutes"].size(), 1u);
+    EXPECT_EQ(pyJson["resolvedRoutes"][0].value("resolvedType", ""), "python.custom_op");
+    EXPECT_EQ(pyJson["resolvedRoutes"][0].value("backend", ""), "python");
+    bool sawPythonFlag = false;
+    for (const auto& n : pyJson["nodes"]) {
+        if (n.value("nodeId", "") == "op") {
+            EXPECT_EQ(n.value("nodeType", ""), "dual_preprocess_op");
+            sawPythonFlag = n["annotations"].value("used_python_fallback", false);
+        }
+    }
+    EXPECT_TRUE(sawPythonFlag) << dbgPy.body;
+}
+
+TEST(ControlPlaneIntegrationTest, HardExampleAutoCollectAndFromDebugLoop) {
+    TempDir tmp;
+    framedag_cp::ControlPlaneConfig cfg;
+    cfg.httpHost = "127.0.0.1";
+    cfg.httpPort = 0;
+    cfg.grpcHost = "127.0.0.1";
+    cfg.grpcPort = 0;
+    cfg.dataDir = tmp.path().string();
+    cfg.adminUser = "admin";
+    cfg.adminPassword = "secret-password";
+    cfg.gb28181Enabled = false;
+    cfg.finalizeDefaults();
+
+    framedag_cp::ControlPlaneServer cp(cfg);
+    ScopeExit cpGuard([&] { cp.stop(); });
+    std::string err;
+    ASSERT_TRUE(cp.start(err)) << err;
+    const uint16_t port = cp.boundHttpPort();
+    auto login = httpCall(port, http::verb::post, "/v1/auth/login",
+                          nlohmann::json({{"username", "admin"},
+                                          {"password", "secret-password"}}).dump());
+    ASSERT_EQ(login.status, 200) << login.body;
+    const std::string token = nlohmann::json::parse(login.body).value("accessToken", "");
+
+    // 1. Create a detection dataset
+    cv::Mat sampleImg(32, 32, CV_8UC3, cv::Scalar(20, 40, 60));
+    std::vector<uchar> jpgBytes;
+    ASSERT_TRUE(cv::imencode(".jpg", sampleImg, jpgBytes));
+    const std::string imgB64 = framedag_auth::base64Encode(
+        std::string(reinterpret_cast<const char*>(jpgBytes.data()), jpgBytes.size()));
+    auto dsRes = httpCall(
+        port, http::verb::post, "/v1/datasets",
+        nlohmann::json({{"name", "hx-loop-ds"},
+                        {"task", "detection"},
+                        {"labels", {"person"}},
+                        {"samples", {{{"label", "person"}, {"imageBase64", imgB64}}}}})
+            .dump(),
+        token);
+    ASSERT_EQ(dsRes.status, 201) << dsRes.body;
+    const std::string dsId = nlohmann::json::parse(dsRes.body).value("id", "");
+    ASSERT_FALSE(dsId.empty());
+
+    // 2. Push a debug frame + predicted detections via /v1/hard-examples/from-debug
+    auto dbgFeedbackRes = httpCall(
+        port, http::verb::post, "/v1/hard-examples/from-debug",
+        nlohmann::json({
+            {"datasetId", dsId},
+            {"imageBase64", imgB64},
+            {"label", "defect"},
+            {"annotations", {{{"label", "defect"}, {"score", 0.42}, {"bbox", {2, 2, 10, 10}}}}},
+            {"width", 32},
+            {"height", 32},
+        }).dump(),
+        token);
+    ASSERT_EQ(dbgFeedbackRes.status, 201) << dbgFeedbackRes.body;
+    const auto dbgJson = nlohmann::json::parse(dbgFeedbackRes.body);
+    EXPECT_EQ(dbgJson.value("imported", 0), 1);
+    const std::string draftVerId = dbgJson.value("versionId", "");
+    ASSERT_FALSE(draftVerId.empty());
+
+    // 3. Seed a pending hard example on disk and run /v1/hard-examples/auto-collect
+    const std::filesystem::path hxDir = tmp.path() / "hard_examples";
+    std::filesystem::create_directories(hxDir);
+    const std::filesystem::path hxImg = hxDir / "hx_pending_1.jpg";
+    {
+        std::ofstream ofs(hxImg, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(jpgBytes.data()),
+                  static_cast<std::streamsize>(jpgBytes.size()));
+    }
+    ASSERT_TRUE(cp.store().insertHardExample({
+        {"id", "hx_pending_1"},
+        {"eventId", ""},
+        {"pipelineId", "pipe_1"},
+        {"deploymentId", ""},
+        {"label", "person"},
+        {"confidence", 0.38},
+        {"imagePath", hxImg.string()},
+        {"imageWidth", 32},
+        {"imageHeight", 32},
+        {"annotations", nlohmann::json::array({{{"label", "person"}, {"score", 0.38}, {"bbox", {4, 4, 12, 12}}}})},
+        {"status", "pending"},
+        {"createdAt", 1000},
+    }));
+
+    auto autoRes = httpCall(
+        port, http::verb::post, "/v1/hard-examples/auto-collect",
+        nlohmann::json({{"datasetId", dsId}, {"versionId", draftVerId}, {"autoLabel", true}}).dump(),
+        token);
+    ASSERT_EQ(autoRes.status, 200) << autoRes.body;
+    const auto autoJson = nlohmann::json::parse(autoRes.body);
+    EXPECT_EQ(autoJson.value("imported", 0), 1);
+    EXPECT_EQ(autoJson["version"].value("sampleCount", 0), 2);
+}
+

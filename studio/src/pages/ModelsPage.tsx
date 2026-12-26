@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Box, FileUp, Gauge, History, RefreshCw, Trash2, Upload } from 'lucide-react'
+import { Box, FileUp, Gauge, GitBranch, History, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/EmptyState'
 import { PageHeader } from '@/components/PageHeader'
@@ -101,7 +101,11 @@ function formatLatencyMs(ms: number): string {
   return `${(ms * 1_000_000).toFixed(0)} ns`
 }
 
-export function ModelsPage() {
+interface ModelsPageProps {
+  onUseInInference?: (modelId: string) => void
+}
+
+export function ModelsPage({ onUseInInference }: ModelsPageProps = {}) {
   const { t } = useI18n()
   const [models, setModels] = useState<ModelInfo[]>([])
   const [loading, setLoading] = useState(true)
@@ -354,9 +358,11 @@ export function ModelsPage() {
                           </Badge>
                         </div>
                         <div className="mt-0.5 text-[10.5px] font-mono text-ink-3">{m.id}</div>
-                        {(m.trainingJobId || m.datasetVersionId) && (
+                        {(m.trainingJobId || m.datasetVersionId || m.packId) && (
                           <div className="mt-0.5 truncate text-[10px] text-ink-3">
-                            {[m.trainingJobId, m.datasetVersionId].filter(Boolean).join(' · ')}
+                            {[m.packId ? `${m.packId}${m.recipeId ? `:${m.recipeId}` : ''}` : '', m.trainingJobId, m.datasetVersionId]
+                              .filter(Boolean)
+                              .join(' · ')}
                           </div>
                         )}
                       </TableCell>
@@ -369,6 +375,11 @@ export function ModelsPage() {
                           <Badge variant="outline" className="uppercase">
                             {m.device || 'cpu'} · {m.precision || 'fp32'}
                           </Badge>
+                          {(m.artifacts ?? []).map((art, aIdx) => (
+                            <Badge key={`${art.id || art.format}-${aIdx}`} variant="outline" className="font-mono text-[9px] uppercase">
+                              {art.format}
+                            </Badge>
+                          ))}
                         </div>
                       </TableCell>
                       <TableCell>
@@ -429,6 +440,17 @@ export function ModelsPage() {
                               onClick={() => void (stage === 'validated' ? handleRollback(m) : handleStage(m, 'production'))}
                             >
                               {t('Set Production')}
+                            </Button>
+                          )}
+                          {onUseInInference && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 gap-1 px-2 text-[11px]"
+                              onClick={() => onUseInInference(m.id)}
+                            >
+                              <GitBranch className="size-3" />
+                              {t('Use in Inference')}
                             </Button>
                           )}
                           <Button
@@ -520,6 +542,43 @@ export function ModelsPage() {
                   </div>
                 </div>
               </div>
+              {(lineage.model.artifacts ?? []).length > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                    {t('Artifacts')}
+                  </div>
+                  <div className="space-y-1.5">
+                    {(lineage.model.artifacts ?? []).map((art, idx) => (
+                      <div
+                        key={`${art.id || art.format}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-inset px-3 py-2 shadow-hairline"
+                      >
+                        <div className="flex items-center gap-2">
+                          <Badge variant="info" className="font-mono text-[9px] uppercase">
+                            {art.format}
+                          </Badge>
+                          <span className="font-mono text-[11px]">{art.id || 'artifact'}</span>
+                          <span className="text-[10px] uppercase text-ink-3">{art.precision || 'fp32'}</span>
+                        </div>
+                        <span className="font-mono text-[10px] text-ink-3 tabular-nums">
+                          {art.sizeBytes ? formatBytes(art.sizeBytes) : ''}
+                          {art.sha256 ? ` · ${art.sha256.slice(0, 10)}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {lineage.model.preprocessContract && Object.keys(lineage.model.preprocessContract).length > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-3">
+                    {t('Preprocess Contract')}
+                  </div>
+                  <div className="rounded-control bg-inset p-3 font-mono text-[11px] whitespace-pre-wrap shadow-hairline">
+                    {JSON.stringify(lineage.model.preprocessContract, null, 2)}
+                  </div>
+                </div>
+              )}
               {(lineage.evaluations ?? []).length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-3">

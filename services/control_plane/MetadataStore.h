@@ -246,6 +246,18 @@ public:
     std::optional<nlohmann::json> findTrainingJob(const std::string& id);
     nlohmann::json listTrainingJobs();
 
+    // Algorithm Packs
+    bool upsertPack(const nlohmann::json& p);
+    std::optional<nlohmann::json> findPack(const std::string& id);
+    nlohmann::json listPacks();
+    bool deletePack(const std::string& id);
+    bool updatePackEnv(const std::string& id,
+                       const std::string& envHash,
+                       const std::string& envStatus,
+                       const std::string& envPython,
+                       const std::string& envError);
+    bool setPackEnabled(const std::string& id, bool enabled);
+
     // Custom Python operator definitions
     bool upsertCustomOperator(const nlohmann::json& op);
     std::optional<nlohmann::json> findCustomOperator(const std::string& id);

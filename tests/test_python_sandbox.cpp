@@ -309,3 +309,108 @@ def custom_contract_py(frame, config):
     EXPECT_EQ(ev["source"].value("operatorType", ""), "custom_contract_py");
     EXPECT_EQ(ev["payload"].value("gain", 0.0), 2.5);
 }
+
+TEST(PythonSandboxTest, BaseOperatorLifecycleAndPackEntryHotPatch) {
+    TempDir packDir("framedag_pack_baseop_hotpatch");
+    ASSERT_TRUE(packDir.valid());
+    std::filesystem::create_directories(packDir.path() / "src");
+    {
+        std::ofstream hfs(packDir.path() / "src" / "helper.py", std::ios::binary);
+        ASSERT_TRUE(static_cast<bool>(hfs));
+        hfs << "LABEL_PREFIX = 'pack_ok'\n";
+    }
+    {
+        std::ofstream ofs(packDir.path() / "src" / "infer.py", std::ios::binary);
+        ASSERT_TRUE(static_cast<bool>(ofs));
+        ofs << R"PY(
+import helper
+from framedag_sdk import BaseOperator, FrameView, OperatorContext, Param, operator
+
+
+@operator("pack_baseop_demo", display_name="Pack BaseOp Demo", category="ai_infer", task="detection")
+class DemoOp(BaseOperator):
+    conf: float = Param(type="Float", default=0.35, min=0.05, max=0.95, hot_patch=True)
+    mode: str = Param(type="String", default="default", hot_patch=False)
+
+    def __init__(self):
+        super().__init__()
+        self.setup_count = 0
+        self.update_count = 0
+
+    def setup(self, ctx: OperatorContext) -> None:
+        self.setup_count += 1
+        self.seen_pack_dir = ctx.pack_dir
+
+    def on_param_update(self, changed, ctx: OperatorContext) -> None:
+        del changed, ctx
+        self.update_count += 1
+
+    def process(self, frame: FrameView):
+        ann = dict(frame.annotations) if isinstance(frame.annotations, dict) else {}
+        ann["baseop"] = {
+            "setup_count": self.setup_count,
+            "update_count": self.update_count,
+            "conf": self.conf,
+            "mode": self.mode,
+            "prefix": helper.LABEL_PREFIX,
+            "pack_dir": self.seen_pack_dir,
+        }
+        return ann
+)PY";
+        ASSERT_TRUE(static_cast<bool>(ofs));
+    }
+
+    framedag_core::PluginLoader loader;
+    std::vector<std::string> errors;
+    const int loaded = loader.loadPluginsFromDir(FRAMEDAG_PLUGINS_DIR, errors);
+    ASSERT_GE(loaded, 1) << (errors.empty() ? "" : errors.front());
+    const auto* op = loader.findOperator("python.custom_op");
+    ASSERT_NE(op, nullptr) << "python.custom_op not loaded";
+
+    PluginHandle handle = PluginHandle::create(op);
+    ASSERT_NE(handle.get(), nullptr);
+
+    cv::Mat frame(64, 64, CV_8UC3, cv::Scalar(10, 20, 30));
+    std::array<char, 512> err{};
+
+    auto runOnce = [&]() -> nlohmann::json {
+        FrameDAGFrameContext ctx = makeFrameContext(makeImageView(frame), 1, 1000, "s1", "{}");
+        ApiOutputGuard outGuard(ctx);
+        EXPECT_EQ(handle.process(ctx, err.data(), err.size()), 0) << err.data();
+        EXPECT_NE(ctx.out_annotations_json, nullptr);
+        return ctx.out_annotations_json
+            ? nlohmann::json::parse(ctx.out_annotations_json, nullptr, false)
+            : nlohmann::json();
+    };
+
+    nlohmann::json cfg1 = {
+        {"operator", "pack_baseop_demo"},
+        {"sandbox_dir", FRAMEDAG_SANDBOX_DIR},
+        {"timeout_ms", 5000},
+        {"params", {
+            {"pack_dir", packDir.string()},
+            {"operator_entry", "src/infer.py:DemoOp"},
+            {"conf", 0.35},
+            {"mode", "default"},
+        }},
+    };
+    ASSERT_EQ(handle.configure(cfg1.dump().c_str(), err.data(), err.size()), 0) << err.data();
+    const auto ann1 = runOnce();
+    ASSERT_FALSE(ann1.is_discarded());
+    ASSERT_TRUE(ann1.contains("baseop")) << ann1.dump();
+    EXPECT_EQ(ann1["baseop"].value("setup_count", 0), 1);
+    EXPECT_EQ(ann1["baseop"].value("update_count", 0), 0);
+    EXPECT_DOUBLE_EQ(ann1["baseop"].value("conf", 0.0), 0.35);
+    EXPECT_EQ(ann1["baseop"].value("prefix", ""), "pack_ok");
+
+    // Hot-patch conf only -> must invoke on_param_update without re-running setup.
+    nlohmann::json cfg2 = cfg1;
+    cfg2["params"]["conf"] = 0.75;
+    ASSERT_EQ(handle.configure(cfg2.dump().c_str(), err.data(), err.size()), 0) << err.data();
+    const auto ann2 = runOnce();
+    ASSERT_FALSE(ann2.is_discarded());
+    ASSERT_TRUE(ann2.contains("baseop")) << ann2.dump();
+    EXPECT_EQ(ann2["baseop"].value("setup_count", 0), 1) << ann2.dump();
+    EXPECT_EQ(ann2["baseop"].value("update_count", 0), 1) << ann2.dump();
+    EXPECT_DOUBLE_EQ(ann2["baseop"].value("conf", 0.0), 0.75);
+}

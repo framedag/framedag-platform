@@ -22,6 +22,7 @@
 #include <regex>
 #include <set>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -98,7 +99,39 @@ struct Transform2D {
     double ty = 0.0;
 };
 
-using Value = std::variant<Frame, FrameList, Mask, double, int64_t, bool, std::string, json, Color, Transform2D>;
+struct CropItemMeta {
+    int detIndex = -1;
+    std::string detId;
+    std::string parentLabel;
+    Transform2D inverseTransform;
+    bool bboxIsXyxy = false;
+};
+
+struct FrameBatch {
+    std::vector<Frame> frames;
+    std::vector<CropItemMeta> meta;
+    SpacePtr parentSpace;
+};
+
+struct VisualData {
+    ValueType kind = ValueType::Detections;
+    json items = json::array();
+    SpacePtr space;
+};
+
+using Value = std::variant<
+    Frame,
+    FrameList,
+    FrameBatch,
+    Mask,
+    VisualData,
+    double,
+    int64_t,
+    bool,
+    std::string,
+    json,
+    Color,
+    Transform2D>;
 
 bool isFinite(double v)
 {
@@ -905,6 +938,75 @@ std::vector<NodeDescriptor> buildDescriptors()
         "Event Dispatch Sink", "none",
         {port("frame", "Frame", ValueType::Frame, true, false)},
         {outPort("frame", "Frame", ValueType::Frame)}));
+
+    // ---- vision cascade primitives ----------------------------------------
+    d.push_back(descriptor(
+        "vision.extract_detections", "Extract Detections", "vision.cascade",
+        "Extract typed Detections from frame annotations with optional score/label filtering", "none",
+        {frameIn(),
+         port("min_score", "Min Score", ValueType::Float, false, true, 0.0,
+              numSchema(0.0, 1.0), sliderUi(0.05)),
+         port("filter_labels", "Filter Labels (comma-separated)", ValueType::String, false, true, "")},
+        {outPort("detections", "Detections", ValueType::Detections),
+         outPort("frame", "Frame", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "vision.filter_detections", "Filter Detections", "vision.cascade",
+        "Filter Detections by confidence, class labels, and top-K limit", "none",
+        {frameIn(),
+         port("detections", "Detections (optional)", ValueType::Detections, false, false),
+         port("min_score", "Min Score", ValueType::Float, false, true, 0.25,
+              numSchema(0.0, 1.0), sliderUi(0.05)),
+         port("filter_labels", "Filter Labels (comma-separated)", ValueType::String, false, true, ""),
+         port("max_detections", "Max Detections", ValueType::Int, false, true, 100,
+              intSchema(1, 1000))},
+        {outPort("frame", "Frame", ValueType::Frame),
+         outPort("detections", "Detections", ValueType::Detections)}));
+
+    d.push_back(descriptor(
+        "vision.crop_by_detections", "Crop By Detections", "vision.cascade",
+        "Crop detection ROIs into a FrameBatch preserving inverse coordinate transforms", "transform",
+        {frameIn(),
+         port("detections", "Detections (optional)", ValueType::Detections, false, false),
+         port("padding", "Padding Ratio", ValueType::Float, false, true, 0.1,
+              numSchema(0.0, 2.0), sliderUi(0.05)),
+         port("filter_labels", "Filter Labels (comma-separated)", ValueType::String, false, true, ""),
+         port("min_score", "Min Score", ValueType::Float, false, true, 0.0,
+              numSchema(0.0, 1.0), sliderUi(0.05)),
+         port("max_crops", "Max Crops", ValueType::Int, false, true, 32,
+              intSchema(1, 256)),
+         port("min_size", "Min Crop Size (px)", ValueType::Int, false, true, 4,
+              intSchema(1, 4096))},
+        {outPort("crops", "Crops", ValueType::FrameBatch),
+         outPort("detections", "Detections", ValueType::Detections),
+         outPort("frame", "Frame", ValueType::Frame)}));
+
+    d.push_back(descriptor(
+        "vision.merge_attributes", "Merge Batch Attributes", "vision.cascade",
+        "Merge secondary inference outputs from a FrameBatch back into parent detections", "none",
+        {frameIn(),
+         port("batch", "Processed Crops", ValueType::FrameBatch, true, false),
+         port("detections", "Detections (optional)", ValueType::Detections, false, false),
+         port("attribute_key", "Attribute Key", ValueType::String, false, true, "sub_attributes"),
+         port("merge_sub_detections", "Merge Sub-Detections", ValueType::Bool, false, true, true),
+         port("replace_label", "Replace Parent Label", ValueType::Bool, false, true, false)},
+        {outPort("frame", "Frame", ValueType::Frame),
+         outPort("detections", "Detections", ValueType::Detections)}));
+
+    d.push_back(descriptor(
+        "flow.async_trigger", "Async Slow-Path Trigger", "logic",
+        "Non-blocking async trigger for slow models (SAM/VLM/3D); fast path never blocks and reuses latest cached result",
+        "none",
+        {frameIn(),
+         port("detections", "Detections (optional)", ValueType::Detections, false, false),
+         port("trigger_condition", "Trigger Condition", ValueType::String, false, true, "interval"),
+         port("min_interval_ms", "Min Interval (ms)", ValueType::Int, false, true, 1000, 0, 3600000),
+         port("ttl_ms", "Result TTL (ms)", ValueType::Int, false, true, 5000, 0, 3600000),
+         port("simulate_delay_ms", "Async Delay (ms)", ValueType::Int, false, true, 0, 0, 60000),
+         port("target_op", "Target Builtin Op", ValueType::String, false, true, "")},
+        {outPort("frame", "Frame", ValueType::Frame),
+         outPort("detections", "Async Detections", ValueType::Detections),
+         outPort("status", "Trigger Status", ValueType::String)}));
 
     return d;
 }
@@ -2105,6 +2207,324 @@ bool executeBuiltin(const std::string& type,
         out["value"] = cond ? t : f;
         return true;
     }
+
+    auto parseLabelFilter = [](const std::string& raw) -> std::unordered_set<std::string> {
+        std::unordered_set<std::string> labels;
+        size_t pos = 0;
+        while (pos <= raw.size()) {
+            const size_t comma = raw.find(',', pos);
+            const size_t end = (comma == std::string::npos) ? raw.size() : comma;
+            std::string item = raw.substr(pos, end - pos);
+            while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front()))) item.erase(item.begin());
+            while (!item.empty() && std::isspace(static_cast<unsigned char>(item.back()))) item.pop_back();
+            if (!item.empty()) labels.insert(item);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return labels;
+    };
+
+    auto readDetectionsInput = [&](const std::unordered_map<std::string, Value>& inputs,
+                                   const Frame& frame) -> json {
+        auto dit = inputs.find("detections");
+        if (dit != inputs.end()) {
+            if (const auto* vd = std::get_if<VisualData>(&dit->second)) {
+                if (vd->items.is_array()) return vd->items;
+            } else if (const auto* jv = std::get_if<json>(&dit->second)) {
+                if (jv->is_array()) return *jv;
+            }
+        }
+        if (frame.annotations.is_object() && frame.annotations.contains("detections") &&
+            frame.annotations["detections"].is_array()) {
+            return frame.annotations["detections"];
+        }
+        return json::array();
+    };
+
+    auto detScore = [](const json& det) -> double {
+        if (!det.is_object()) return 0.0;
+        if (det.contains("score") && det["score"].is_number()) return det["score"].get<double>();
+        if (det.contains("confidence") && det["confidence"].is_number()) return det["confidence"].get<double>();
+        return 1.0;
+    };
+
+    auto detMatches = [&](const json& det, double minScore,
+                          const std::unordered_set<std::string>& allowed) -> bool {
+        if (!det.is_object()) return false;
+        if (detScore(det) < minScore) return false;
+        if (!allowed.empty()) {
+            const std::string lbl = det.value("label", det.value("class_name", std::string()));
+            if (!allowed.contains(lbl)) return false;
+        }
+        return true;
+    };
+
+    if (type == "vision.extract_detections") {
+        Frame f;
+        cv::Mat src;
+        FrameDAGPixelFormat fmt;
+        if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+        double minScore = 0.0;
+        std::string labelStr;
+        getDouble(in, "min_score", minScore);
+        getString(in, "filter_labels", labelStr);
+        const auto allowed = parseLabelFilter(labelStr);
+        const json raw = readDetectionsInput(in, f);
+        json filtered = json::array();
+        for (const auto& det : raw) {
+            if (detMatches(det, minScore, allowed)) filtered.push_back(det);
+        }
+        out["detections"] = VisualData{ValueType::Detections, filtered, f.space};
+        out["frame"] = std::move(f);
+        return true;
+    }
+
+    if (type == "vision.filter_detections") {
+        Frame f;
+        cv::Mat src;
+        FrameDAGPixelFormat fmt;
+        if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+        double minScore = 0.25;
+        std::string labelStr;
+        int64_t maxDet = 100;
+        getDouble(in, "min_score", minScore);
+        getString(in, "filter_labels", labelStr);
+        getInt(in, "max_detections", maxDet);
+        const size_t limit = static_cast<size_t>(std::clamp<int64_t>(maxDet, 1, 10000));
+        const auto allowed = parseLabelFilter(labelStr);
+        const json raw = readDetectionsInput(in, f);
+        json filtered = json::array();
+        for (const auto& det : raw) {
+            if (!detMatches(det, minScore, allowed)) continue;
+            filtered.push_back(det);
+            if (filtered.size() >= limit) break;
+        }
+        Frame outFrame = f;
+        if (!outFrame.annotations.is_object()) outFrame.annotations = json::object();
+        outFrame.annotations["detections"] = filtered;
+        out["detections"] = VisualData{ValueType::Detections, filtered, f.space};
+        out["frame"] = std::move(outFrame);
+        return true;
+    }
+
+    if (type == "vision.crop_by_detections") {
+        Frame f;
+        cv::Mat src;
+        FrameDAGPixelFormat fmt;
+        if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+        double padding = 0.1;
+        double minScore = 0.0;
+        std::string labelStr;
+        int64_t maxCrops = 32;
+        int64_t minSize = 4;
+        getDouble(in, "padding", padding);
+        getDouble(in, "min_score", minScore);
+        getString(in, "filter_labels", labelStr);
+        getInt(in, "max_crops", maxCrops);
+        getInt(in, "min_size", minSize);
+        padding = std::clamp(padding, 0.0, 2.0);
+        const size_t limit = static_cast<size_t>(std::clamp<int64_t>(maxCrops, 1, 256));
+        const int minPx = static_cast<int>(std::clamp<int64_t>(minSize, 1, 4096));
+        const auto allowed = parseLabelFilter(labelStr);
+        const json raw = readDetectionsInput(in, f);
+
+        FrameBatch batch;
+        batch.parentSpace = f.space;
+        const int imgW = src.cols;
+        const int imgH = src.rows;
+        for (size_t idx = 0; idx < raw.size() && batch.frames.size() < limit; ++idx) {
+            const auto& det = raw[idx];
+            if (!detMatches(det, minScore, allowed)) continue;
+            if (!det.contains("bbox") || !det["bbox"].is_array() || det["bbox"].size() != 4) continue;
+            const auto& b = det["bbox"];
+            if (!b[0].is_number() || !b[1].is_number() || !b[2].is_number() || !b[3].is_number()) continue;
+            const double b0 = b[0].get<double>();
+            const double b1 = b[1].get<double>();
+            const double b2 = b[2].get<double>();
+            const double b3 = b[3].get<double>();
+            // Treat explicit bbox_format == "xyxy" or annotations where b2/b3 are right/bottom corners.
+            const std::string bfmt = det.value("bbox_format", std::string());
+            const bool isXyxy = (bfmt == "xyxy");
+            const double x = b0;
+            const double y = b1;
+            const double w = isXyxy ? (b2 - b0) : b2;
+            const double h = isXyxy ? (b3 - b1) : b3;
+            if (w <= 0.0 || h <= 0.0) continue;
+            const double padX = w * padding;
+            const double padY = h * padding;
+            const int x0 = std::clamp(static_cast<int>(std::floor(x - padX)), 0, std::max(0, imgW - 1));
+            const int y0 = std::clamp(static_cast<int>(std::floor(y - padY)), 0, std::max(0, imgH - 1));
+            const int x1 = std::clamp(static_cast<int>(std::ceil(x + w + padX)), x0 + 1, imgW);
+            const int y1 = std::clamp(static_cast<int>(std::ceil(y + h + padY)), y0 + 1, imgH);
+            const int cw = x1 - x0;
+            const int ch = y1 - y0;
+            if (cw < minPx || ch < minPx) continue;
+
+            cv::Mat roi = src(cv::Rect(x0, y0, cw, ch)).clone();
+            auto buf = framedag_core::ImageBuffer::fromCvMatCopy(roi, fmt);
+            if (buf.empty()) continue;
+
+            Transform2D inv;
+            inv.a = 1.0;
+            inv.b = 0.0;
+            inv.tx = static_cast<double>(x0);
+            inv.c = 0.0;
+            inv.d = 1.0;
+            inv.ty = static_cast<double>(y0);
+
+            CropItemMeta meta;
+            meta.detIndex = static_cast<int>(idx);
+            meta.detId = det.value("id", std::to_string(idx));
+            meta.parentLabel = det.value("label", std::string());
+            meta.inverseTransform = inv;
+            meta.bboxIsXyxy = isXyxy;
+
+            Frame crop;
+            crop.image = std::make_shared<framedag_core::ImageBuffer>(std::move(buf));
+            crop.space = makeSpace(cw, ch);
+            crop.frameId = f.frameId;
+            crop.timestampNs = f.timestampNs;
+            crop.streamId = f.streamId;
+            crop.name = "crop_" + std::to_string(idx);
+            crop.annotations = json{
+                {"detections", json::array()},
+                {"events", json::array()},
+                {"crop_meta",
+                 {{"det_index", meta.detIndex},
+                  {"det_id", meta.detId},
+                  {"parent_label", meta.parentLabel},
+                  {"bbox_is_xyxy", meta.bboxIsXyxy},
+                  {"offset", json::array({x0, y0})},
+                  {"size", json::array({cw, ch})}}},
+            };
+            batch.frames.push_back(std::move(crop));
+            batch.meta.push_back(std::move(meta));
+        }
+
+        out["crops"] = std::move(batch);
+        out["detections"] = VisualData{ValueType::Detections, raw, f.space};
+        out["frame"] = std::move(f);
+        return true;
+    }
+
+    if (type == "vision.merge_attributes") {
+        Frame f;
+        cv::Mat src;
+        FrameDAGPixelFormat fmt;
+        if (!unpackFrame(in, "frame", f, src, fmt, err)) return false;
+        auto bit = in.find("batch");
+        if (bit == in.end()) {
+            err = "vision.merge_attributes requires FrameBatch input 'batch'";
+            return false;
+        }
+        FrameBatch batch;
+        if (const auto* fb = std::get_if<FrameBatch>(&bit->second)) {
+            batch = *fb;
+        } else if (const auto* sf = std::get_if<Frame>(&bit->second)) {
+            batch.frames.push_back(*sf);
+            batch.parentSpace = sf->space;
+        } else {
+            err = "vision.merge_attributes input 'batch' is not a FrameBatch";
+            return false;
+        }
+
+        std::string attrKey = "sub_attributes";
+        bool mergeSubDets = true;
+        bool replaceLabel = false;
+        getString(in, "attribute_key", attrKey);
+        if (attrKey.empty()) attrKey = "sub_attributes";
+        getBool(in, "merge_sub_detections", mergeSubDets);
+        getBool(in, "replace_label", replaceLabel);
+
+        json dets = readDetectionsInput(in, f);
+        if (!dets.is_array()) dets = json::array();
+        Frame outFrame = f;
+        if (!outFrame.annotations.is_object()) outFrame.annotations = json::object();
+        if (!outFrame.annotations.contains("events") || !outFrame.annotations["events"].is_array()) {
+            outFrame.annotations["events"] = json::array();
+        }
+        json allSubDets = json::array();
+
+        for (size_t i = 0; i < batch.frames.size(); ++i) {
+            const auto& crop = batch.frames[i];
+            if (!crop.annotations.is_object()) continue;
+            const bool hasMeta = i < batch.meta.size();
+            const CropItemMeta meta = hasMeta ? batch.meta[i] : CropItemMeta{};
+            const int detIdx = hasMeta ? meta.detIndex : static_cast<int>(i);
+            const bool hasParentDet = detIdx >= 0 && static_cast<size_t>(detIdx) < dets.size() &&
+                                      dets[static_cast<size_t>(detIdx)].is_object();
+
+            json attr = json::object();
+            if (crop.annotations.contains("classifications") && crop.annotations["classifications"].is_array()) {
+                attr["classifications"] = crop.annotations["classifications"];
+            }
+            if (crop.annotations.contains("classification")) {
+                attr["classification"] = crop.annotations["classification"];
+            }
+            if (crop.annotations.contains("attributes") && crop.annotations["attributes"].is_object()) {
+                attr["attributes"] = crop.annotations["attributes"];
+            }
+            if (crop.annotations.contains("label") && crop.annotations["label"].is_string()) {
+                attr["label"] = crop.annotations["label"];
+            }
+            if (crop.annotations.contains("score") && crop.annotations["score"].is_number()) {
+                attr["score"] = crop.annotations["score"];
+            }
+            if (hasParentDet && !attr.empty()) {
+                auto& pdet = dets[static_cast<size_t>(detIdx)];
+                pdet[attrKey] = attr;
+                if (replaceLabel && attr.contains("label") && attr["label"].is_string()) {
+                    pdet["label"] = attr["label"];
+                }
+            }
+
+            if (mergeSubDets && crop.annotations.contains("detections") &&
+                crop.annotations["detections"].is_array()) {
+                json mappedSubs = json::array();
+                for (auto sub : crop.annotations["detections"]) {
+                    if (!sub.is_object()) continue;
+                    if (sub.contains("bbox") && sub["bbox"].is_array() && sub["bbox"].size() == 4) {
+                        const auto& b = sub["bbox"];
+                        if (b[0].is_number() && b[1].is_number() && b[2].is_number() && b[3].is_number()) {
+                            const bool subXyxy = (sub.value("bbox_format", std::string()) == "xyxy");
+                            if (subXyxy) {
+                                transformBBox(sub, meta.inverseTransform);
+                            } else {
+                                sub["bbox"] = json::array({
+                                    b[0].get<double>() + meta.inverseTransform.tx,
+                                    b[1].get<double>() + meta.inverseTransform.ty,
+                                    b[2].get<double>(),
+                                    b[3].get<double>(),
+                                });
+                            }
+                        }
+                    }
+                    sub["parent_det_index"] = detIdx;
+                    if (!meta.detId.empty()) sub["parent_det_id"] = meta.detId;
+                    mappedSubs.push_back(sub);
+                    allSubDets.push_back(std::move(sub));
+                }
+                if (hasParentDet && !mappedSubs.empty()) {
+                    dets[static_cast<size_t>(detIdx)]["sub_detections"] = mappedSubs;
+                }
+            }
+
+            if (crop.annotations.contains("events") && crop.annotations["events"].is_array()) {
+                for (const auto& ev : crop.annotations["events"]) {
+                    outFrame.annotations["events"].push_back(ev);
+                }
+            }
+        }
+
+        outFrame.annotations["detections"] = dets;
+        if (!allSubDets.empty()) {
+            outFrame.annotations["sub_detections"] = allSubDets;
+        }
+        out["detections"] = VisualData{ValueType::Detections, dets, outFrame.space};
+        out["frame"] = std::move(outFrame);
+        return true;
+    }
+
     err = "no built-in executor for node type '" + type + "'";
     return false;
 }
@@ -2213,7 +2633,20 @@ bool literalToValue(const PortSpec& port, const json& j, Value& out, std::string
             out = j;
             return true;
         }
+        case ValueType::Detections:
+        case ValueType::Classifications:
+        case ValueType::Keypoints:
+        case ValueType::Polygons:
+        case ValueType::EventList: {
+            if (!j.is_array()) {
+                err = "port '" + port.name + "' expects a JSON array literal";
+                return false;
+            }
+            out = VisualData{port.type, j, nullptr};
+            return true;
+        }
         case ValueType::Frame:
+        case ValueType::FrameBatch:
         case ValueType::Mask:
         case ValueType::Transform2D:
             err = "port '" + port.name + "' cannot be a literal value";
@@ -2230,6 +2663,7 @@ json valueToJson(const Value& v)
     if (const auto* b = std::get_if<bool>(&v)) return *b;
     if (const auto* s = std::get_if<std::string>(&v)) return *s;
     if (const auto* j = std::get_if<json>(&v)) return *j;
+    if (const auto* vd = std::get_if<VisualData>(&v)) return vd->items;
     if (const auto* c = std::get_if<Color>(&v)) return colorToJson(*c);
     if (const auto* t = std::get_if<Transform2D>(&v)) return transformToJson(*t);
     return nullptr;
@@ -2238,13 +2672,22 @@ json valueToJson(const Value& v)
 bool canWiden(ValueType from, ValueType to)
 {
     if (from == to) return true;
-    return from == ValueType::Int && to == ValueType::Float;
+    if (from == ValueType::Int && to == ValueType::Float) return true;
+    if (from == ValueType::FrameBatch && to == ValueType::Frame) return true;
+    if (from == ValueType::Frame && to == ValueType::FrameBatch) return true;
+    return false;
 }
 
 bool valueTypeFromString(const std::string& name, ValueType& out)
 {
     if (name == "Frame") { out = ValueType::Frame; return true; }
+    if (name == "FrameBatch") { out = ValueType::FrameBatch; return true; }
     if (name == "Mask") { out = ValueType::Mask; return true; }
+    if (name == "Detections") { out = ValueType::Detections; return true; }
+    if (name == "Classifications") { out = ValueType::Classifications; return true; }
+    if (name == "Keypoints") { out = ValueType::Keypoints; return true; }
+    if (name == "Polygons") { out = ValueType::Polygons; return true; }
+    if (name == "EventList") { out = ValueType::EventList; return true; }
     if (name == "Float") { out = ValueType::Float; return true; }
     if (name == "Int") { out = ValueType::Int; return true; }
     if (name == "Bool") { out = ValueType::Bool; return true; }
@@ -2350,6 +2793,27 @@ struct IncomingEdge {
     std::string port;
 };
 
+struct AsyncTriggerState {
+    std::mutex mutex;
+    bool inFlight = false;
+    bool stopping = false;
+    int64_t lastTriggerMs = 0;
+    int64_t lastCompleteMs = 0;
+    VisualData cachedDetections{ValueType::Detections, json::array(), {}};
+    std::thread worker;
+
+    ~AsyncTriggerState()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
 struct CompiledNode {
     std::string id;
     NodeDescriptor desc;
@@ -2362,14 +2826,180 @@ struct CompiledNode {
     std::unordered_map<std::string, std::vector<IncomingEdge>> incoming;
     std::unordered_map<std::string, Value> literals;
     std::unique_ptr<PluginOperator> pluginOp;
+    std::shared_ptr<AsyncTriggerState> asyncState;
 };
+
+bool executeAsyncTrigger(CompiledNode& node,
+                         const std::unordered_map<std::string, Value>& inputs,
+                         std::unordered_map<std::string, Value>& outputs,
+                         std::string& err)
+{
+    Frame frame;
+    if (!getFrame(inputs, "frame", frame) || !frame.image) {
+        err = "flow.async_trigger requires valid Frame input 'frame'";
+        return false;
+    }
+    if (!node.asyncState) {
+        node.asyncState = std::make_shared<AsyncTriggerState>();
+    }
+
+    VisualData inDet{ValueType::Detections, json::array(), {}};
+    if (auto dit = inputs.find("detections"); dit != inputs.end()) {
+        if (const auto* vd = std::get_if<VisualData>(&dit->second)) {
+            inDet = *vd;
+        }
+    } else if (frame.annotations.is_object() && frame.annotations.contains("detections") &&
+               frame.annotations["detections"].is_array()) {
+        inDet.items = frame.annotations["detections"];
+    }
+
+    std::string condition = "interval";
+    getString(inputs, "trigger_condition", condition);
+    int64_t rawMinInterval = 1000;
+    getInt(inputs, "min_interval_ms", rawMinInterval);
+    const int64_t minIntervalMs = std::max<int64_t>(0, rawMinInterval);
+    int64_t rawTtl = 5000;
+    getInt(inputs, "ttl_ms", rawTtl);
+    const int64_t ttlMs = std::max<int64_t>(0, rawTtl);
+    int64_t rawSimDelay = 0;
+    getInt(inputs, "simulate_delay_ms", rawSimDelay);
+    const int64_t simDelayMs = std::clamp<int64_t>(rawSimDelay, 0, 60000);
+    std::string targetOp;
+    getString(inputs, "target_op", targetOp);
+
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+
+    VisualData outDet{ValueType::Detections, json::array(), {}};
+    std::string status = "idle";
+    bool shouldTrigger = false;
+    std::thread oldWorker;
+
+    {
+        std::lock_guard<std::mutex> lock(node.asyncState->mutex);
+        const bool hasCompleted = node.asyncState->lastCompleteMs > 0;
+        const bool cacheValid =
+            hasCompleted && (ttlMs == 0 || (nowMs - node.asyncState->lastCompleteMs <= ttlMs));
+        if (cacheValid) {
+            outDet = node.asyncState->cachedDetections;
+        }
+
+        const bool intervalElapsed =
+            (node.asyncState->lastTriggerMs == 0) ||
+            (nowMs - node.asyncState->lastTriggerMs >= minIntervalMs);
+        if (!node.asyncState->inFlight && intervalElapsed) {
+            if (condition == "on_detections") {
+                shouldTrigger = inDet.items.is_array() && !inDet.items.empty();
+            } else {
+                shouldTrigger = true;
+            }
+        }
+
+        if (shouldTrigger) {
+            if (node.asyncState->worker.joinable()) {
+                oldWorker = std::move(node.asyncState->worker);
+            }
+            node.asyncState->inFlight = true;
+            node.asyncState->lastTriggerMs = nowMs;
+            status = "triggered";
+        } else if (node.asyncState->inFlight) {
+            status = cacheValid ? "cached" : "in_flight";
+        } else if (cacheValid) {
+            status = "cached";
+        } else if (hasCompleted) {
+            status = "stale";
+        } else {
+            status = "idle";
+        }
+    }
+
+    if (oldWorker.joinable()) {
+        oldWorker.join();
+    }
+
+    if (shouldTrigger) {
+        // Deep-copy frame pixels & annotations for background slow-path execution.
+        Frame bgFrame = frame;
+        if (frame.image && packedFormat(frame.image->format())) {
+            cv::Mat cloned = frameMat(frame).clone();
+            bgFrame.image = std::make_shared<framedag_core::ImageBuffer>(
+                framedag_core::ImageBuffer::fromCvMatCopy(cloned, frame.image->format()));
+        }
+        auto state = node.asyncState;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->worker = std::thread([state, bgFrame = std::move(bgFrame), inDet = std::move(inDet),
+                                     simDelayMs, targetOp]() mutable {
+            if (simDelayMs > 0) {
+                int64_t slept = 0;
+                while (slept < simDelayMs) {
+                    {
+                        std::lock_guard<std::mutex> lk(state->mutex);
+                        if (state->stopping) return;
+                    }
+                    const int64_t step = std::min<int64_t>(10, simDelayMs - slept);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(step));
+                    slept += step;
+                }
+            }
+
+            VisualData resultDet{ValueType::Detections, json::array(), {}};
+            if (!targetOp.empty()) {
+                std::unordered_map<std::string, Value> bgIn;
+                bgIn["frame"] = bgFrame;
+                bgIn["detections"] = inDet;
+                std::unordered_map<std::string, Value> bgOut;
+                std::string bgErr;
+                if (executeBuiltin(targetOp, bgIn, bgOut, bgErr)) {
+                    auto dit = bgOut.find("detections");
+                    if (dit != bgOut.end()) {
+                        if (const auto* vd = std::get_if<VisualData>(&dit->second)) {
+                            resultDet = *vd;
+                        }
+                    } else if (auto fit = bgOut.find("frame"); fit != bgOut.end()) {
+                        if (const auto* rf = std::get_if<Frame>(&fit->second)) {
+                            if (rf->annotations.is_object() && rf->annotations.contains("detections")) {
+                                resultDet.items = rf->annotations["detections"];
+                            }
+                        }
+                    }
+                }
+            } else {
+                resultDet = inDet;
+                if (resultDet.items.is_array()) {
+                    for (auto& item : resultDet.items) {
+                        if (item.is_object()) {
+                            item["async_processed"] = true;
+                        }
+                    }
+                }
+            }
+
+            const int64_t doneMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+            std::lock_guard<std::mutex> lk(state->mutex);
+            state->cachedDetections = std::move(resultDet);
+            state->lastCompleteMs = doneMs;
+            state->inFlight = false;
+        });
+    }
+
+    outputs["frame"] = std::move(frame);
+    outputs["detections"] = std::move(outDet);
+    outputs["status"] = status;
+    return true;
+}
 
 json buildLiteralConfig(const CompiledNode& node)
 {
     json cfg = json::object();
     for (const auto& p : node.desc.inputs) {
-        if (p.type == ValueType::Frame || p.type == ValueType::Mask ||
-            p.type == ValueType::Transform2D) {
+        if (p.type == ValueType::Frame || p.type == ValueType::FrameBatch ||
+            p.type == ValueType::Mask || p.type == ValueType::Transform2D ||
+            p.type == ValueType::Detections || p.type == ValueType::Classifications ||
+            p.type == ValueType::Keypoints || p.type == ValueType::Polygons ||
+            p.type == ValueType::EventList) {
             continue;
         }
         auto it = node.literals.find(p.name);
@@ -2605,6 +3235,51 @@ bool executePluginNode(CompiledNode& node,
                 fv.transform[5] = t->ty;
                 break;
             }
+            case ValueType::FrameBatch: {
+                const auto* fb = std::get_if<FrameBatch>(&v);
+                if (!fb) { err = "input '" + p.name + "' is not a FrameBatch"; return false; }
+                fv.type = FRAMEDAG_VALUE_FRAME;
+                auto& list = frameLists[i];
+                list.reserve(fb->frames.size());
+                for (const auto& f : fb->frames) {
+                    if (!f.image || f.image->empty()) continue;
+                    annStore.push_back(f.annotations.is_object() ? f.annotations.dump() : "{}");
+                    FrameDAGFrameInput fi{};
+                    fi.name = f.name.empty() ? p.name.c_str() : f.name.c_str();
+                    fi.stream_id = f.streamId.c_str();
+                    fi.frame_id = static_cast<uint64_t>(std::max<int64_t>(0, f.frameId));
+                    fi.timestamp_ns = f.timestampNs;
+                    fi.image = f.image->view();
+                    fi.annotations_json = annStore.back().c_str();
+                    list.push_back(fi);
+                }
+                fv.frames = list.data();
+                fv.frame_count = list.size();
+                if (!list.empty()) {
+                    fv.image = list.front().image;
+                    fv.annotations_json = list.front().annotations_json;
+                    fv.frame_id = list.front().frame_id;
+                    fv.timestamp_ns = list.front().timestamp_ns;
+                    fv.stream_id = list.front().stream_id;
+                }
+                break;
+            }
+            case ValueType::Detections:
+            case ValueType::Classifications:
+            case ValueType::Keypoints:
+            case ValueType::Polygons:
+            case ValueType::EventList: {
+                fv.type = FRAMEDAG_VALUE_JSON;
+                if (const auto* vd = std::get_if<VisualData>(&v)) {
+                    strStore.push_back(vd->items.dump());
+                } else if (const auto* jv = std::get_if<json>(&v)) {
+                    strStore.push_back(jv->dump());
+                } else {
+                    strStore.push_back("[]");
+                }
+                fv.string_value = strStore.back().c_str();
+                break;
+            }
         }
     }
 
@@ -2725,16 +3400,140 @@ bool executePluginNode(CompiledNode& node,
                 outputs[spec.name] = t;
                 break;
             }
+            case ValueType::FrameBatch: {
+                FrameBatch fb;
+                if (primary) {
+                    fb.frames.push_back(*primary);
+                    fb.parentSpace = primary->space;
+                }
+                outputs[spec.name] = std::move(fb);
+                break;
+            }
+            case ValueType::Detections:
+            case ValueType::Classifications:
+            case ValueType::Keypoints:
+            case ValueType::Polygons:
+            case ValueType::EventList: {
+                json parsed = ov.string_value
+                                  ? json::parse(ov.string_value, nullptr, false)
+                                  : json::array();
+                if (parsed.is_discarded() || !parsed.is_array()) parsed = json::array();
+                outputs[spec.name] = VisualData{spec.type, std::move(parsed), primary ? primary->space : nullptr};
+                break;
+            }
         }
     }
     if (desc->release_outputs) desc->release_outputs(outVals.data(), outVals.size());
     return ok;
 }
 
+struct DualHash {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+
+    void mix(const void* data, size_t len)
+    {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h1 ^= bytes[i];
+            h1 *= 1099511628211ULL;
+            h2 ^= static_cast<uint64_t>(bytes[i]) + (h1 >> 32);
+            h2 *= 1099511628211ULL;
+        }
+    }
+
+    void mixStr(std::string_view s)
+    {
+        const uint64_t sz = static_cast<uint64_t>(s.size());
+        mix(&sz, sizeof(sz));
+        if (!s.empty()) mix(s.data(), s.size());
+    }
+
+    std::string hex() const
+    {
+        char buf[33];
+        std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                      static_cast<unsigned long long>(h1),
+                      static_cast<unsigned long long>(h2));
+        return std::string(buf, 32);
+    }
+};
+
+void mixImageBuffer(DualHash& dh, const std::shared_ptr<const framedag_core::ImageBuffer>& img)
+{
+    if (!img || img->empty()) {
+        dh.mixStr("<empty_img>");
+        return;
+    }
+    const int32_t meta[4] = {img->width(), img->height(), static_cast<int32_t>(img->format()),
+                             img->channels()};
+    dh.mix(meta, sizeof(meta));
+    const size_t rowBytes = static_cast<size_t>(img->width()) * static_cast<size_t>(img->channels());
+    const uint8_t* base = img->data();
+    if (!base) return;
+    const size_t stride = img->stride();
+    for (int y = 0; y < img->height(); ++y) {
+        dh.mix(base + static_cast<size_t>(y) * stride, rowBytes);
+    }
+}
+
+std::string computeFrameHash(const Frame& f)
+{
+    DualHash dh;
+    dh.mixStr("Frame");
+    mixImageBuffer(dh, f.image);
+    dh.mixStr(f.annotations.dump());
+    dh.mixStr(f.streamId);
+    dh.mixStr(f.name);
+    return dh.hex();
+}
+
+std::string computeValueHash(const Value& v)
+{
+    DualHash dh;
+    if (const auto* f = std::get_if<Frame>(&v)) {
+        dh.mixStr("Frame");
+        mixImageBuffer(dh, f->image);
+        dh.mixStr(f->annotations.dump());
+    } else if (const auto* fb = std::get_if<FrameBatch>(&v)) {
+        dh.mixStr("FrameBatch");
+        const uint64_t n = fb->frames.size();
+        dh.mix(&n, sizeof(n));
+        for (const auto& f : fb->frames) {
+            mixImageBuffer(dh, f.image);
+            dh.mixStr(f.annotations.dump());
+        }
+    } else if (const auto* fl = std::get_if<FrameList>(&v)) {
+        dh.mixStr("FrameList");
+        const uint64_t n = fl->frames.size();
+        dh.mix(&n, sizeof(n));
+        for (const auto& f : fl->frames) {
+            mixImageBuffer(dh, f.image);
+            dh.mixStr(f.annotations.dump());
+        }
+    } else if (const auto* m = std::get_if<Mask>(&v)) {
+        dh.mixStr("Mask");
+        mixImageBuffer(dh, m->image);
+    } else {
+        dh.mixStr("Literal");
+        dh.mixStr(valueToJson(v).dump());
+    }
+    return dh.hex();
+}
+
+struct MemoEntry {
+    std::unordered_map<std::string, Value> outputs;
+    std::optional<PluginNodeTrace> trace;
+    uint64_t lastUsedSeq = 0;
+};
+
 struct EvalState {
     const Frame* external = nullptr;
     const std::vector<Frame>* externalFrames = nullptr;
+    DebugMemoCache* memoCache = nullptr;
     std::unordered_map<std::string, std::unordered_map<std::string, Value>> values;
+    std::unordered_map<std::string, std::string> nodeHashes;
+    std::unordered_set<std::string> cachedNodes;
     std::unordered_map<std::string, int64_t> timings;
     std::unordered_map<std::string, std::string> errors;
     std::unordered_map<std::string, PluginNodeTrace> traces;
@@ -2743,6 +3542,66 @@ struct EvalState {
 
 
 } // namespace
+
+struct DebugMemoCache::Impl {
+    explicit Impl(size_t cap) : maxEntries(std::max<size_t>(1, cap)) {}
+
+    mutable std::mutex mutex;
+    size_t maxEntries = 64;
+    uint64_t seq = 0;
+    std::unordered_map<std::string, MemoEntry> entries;
+
+    bool lookup(const std::string& key,
+                std::unordered_map<std::string, Value>& outputsOut,
+                std::optional<PluginNodeTrace>& traceOut)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find(key);
+        if (it == entries.end()) return false;
+        it->second.lastUsedSeq = ++seq;
+        outputsOut = it->second.outputs;
+        traceOut = it->second.trace;
+        return true;
+    }
+
+    void store(const std::string& key,
+               const std::unordered_map<std::string, Value>& outputs,
+               const std::optional<PluginNodeTrace>& trace)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (entries.size() >= maxEntries && !entries.contains(key)) {
+            auto victim = entries.begin();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->second.lastUsedSeq < victim->second.lastUsedSeq) victim = it;
+            }
+            entries.erase(victim);
+        }
+        MemoEntry e;
+        e.outputs = outputs;
+        e.trace = trace;
+        e.lastUsedSeq = ++seq;
+        entries[key] = std::move(e);
+    }
+};
+
+DebugMemoCache::DebugMemoCache(size_t maxEntries)
+    : m_impl(std::make_unique<Impl>(maxEntries))
+{
+}
+
+DebugMemoCache::~DebugMemoCache() = default;
+
+void DebugMemoCache::clear()
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    m_impl->entries.clear();
+}
+
+size_t DebugMemoCache::size() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    return m_impl->entries.size();
+}
 
 struct GraphRuntime::Impl {
     std::unordered_map<std::string, CompiledNode> nodes;
@@ -2795,6 +3654,9 @@ struct GraphRuntime::Impl {
                 list.frames.push_back(*state.external);
             }
             state.values[id]["frames"] = std::move(list);
+            if (state.memoCache) {
+                state.nodeHashes[id] = computeFrameHash(*state.external);
+            }
             state.inProgress.erase(id);
             state.timings[id] = std::chrono::duration_cast<std::chrono::microseconds>(
                                     std::chrono::steady_clock::now() - t0)
@@ -2803,11 +3665,12 @@ struct GraphRuntime::Impl {
         }
 
         std::unordered_map<std::string, Value> inputs;
+        std::map<std::string, std::string> inputKeyParts;
         for (const auto& portSpec : node.desc.inputs) {
             auto eit = node.incoming.find(portSpec.name);
             const bool hasIncoming = eit != node.incoming.end() && !eit->second.empty();
             if (hasIncoming) {
-                auto fetchValue = [&](const IncomingEdge& edge, Value& v) -> bool {
+                auto fetchValue = [&](const IncomingEdge& edge, Value& v, std::string& hashOut) -> bool {
                     std::string upErr;
                     if (!evalNode(edge.node, state, upErr)) {
                         fail("upstream dependency failed: " + upErr);
@@ -2841,6 +3704,11 @@ struct GraphRuntime::Impl {
                         return false;
                     }
                     v = vIt->second;
+                    if (state.memoCache) {
+                        auto hit = state.nodeHashes.find(edge.node);
+                        hashOut = (hit != state.nodeHashes.end() ? hit->second : computeValueHash(v)) +
+                                  ":" + edge.port;
+                    }
                     if (upPort->type != portSpec.type) {
                         if (upPort->type == ValueType::Int &&
                             portSpec.type == ValueType::Float) {
@@ -2850,6 +3718,22 @@ struct GraphRuntime::Impl {
                                 return false;
                             }
                             v = static_cast<double>(*iv);
+                        } else if (upPort->type == ValueType::Frame &&
+                                   portSpec.type == ValueType::FrameBatch) {
+                            if (std::holds_alternative<FrameBatch>(v)) {
+                                // Already widened by upstream implicit batch mapping.
+                            } else if (const auto* fv = std::get_if<Frame>(&v)) {
+                                FrameBatch fb;
+                                fb.parentSpace = fv->space;
+                                fb.frames.push_back(*fv);
+                                v = std::move(fb);
+                            } else {
+                                fail("expected Frame or FrameBatch upstream value for FrameBatch widening");
+                                return false;
+                            }
+                        } else if (upPort->type == ValueType::FrameBatch &&
+                                   portSpec.type == ValueType::Frame) {
+                            // Keep as FrameBatch for implicit batch mapping below.
                         } else {
                             fail("internal type mismatch on port '" + portSpec.name + "'");
                             return false;
@@ -2859,32 +3743,91 @@ struct GraphRuntime::Impl {
                 };
                 if (portSpec.variadic && portSpec.type == ValueType::Frame) {
                     FrameList list;
+                    std::string combinedHash;
                     for (const auto& edge : eit->second) {
                         Value v;
-                        if (!fetchValue(edge, v)) return false;
+                        std::string eh;
+                        if (!fetchValue(edge, v, eh)) return false;
+                        if (state.memoCache) combinedHash += eh + ",";
                         if (const auto* f = std::get_if<Frame>(&v)) {
                             list.frames.push_back(*f);
                         } else if (const auto* fl = std::get_if<FrameList>(&v)) {
                             list.frames.insert(list.frames.end(), fl->frames.begin(),
                                                fl->frames.end());
+                        } else if (const auto* fb = std::get_if<FrameBatch>(&v)) {
+                            if (eit->second.size() == 1) {
+                                inputs[portSpec.name] = *fb;
+                                list.frames.clear();
+                                if (state.memoCache) inputKeyParts[portSpec.name] = combinedHash;
+                                break;
+                            }
+                            list.frames.insert(list.frames.end(), fb->frames.begin(),
+                                               fb->frames.end());
                         } else {
                             return fail("variadic Frame input '" + portSpec.name +
                                         "' received a non-Frame value");
                         }
                     }
-                    inputs[portSpec.name] = std::move(list);
+                    if (!inputs.contains(portSpec.name)) {
+                        inputs[portSpec.name] = std::move(list);
+                        if (state.memoCache) inputKeyParts[portSpec.name] = std::move(combinedHash);
+                    }
                 } else {
                     Value v;
-                    if (!fetchValue(eit->second.front(), v)) return false;
+                    std::string eh;
+                    if (!fetchValue(eit->second.front(), v, eh)) return false;
                     inputs[portSpec.name] = std::move(v);
+                    if (state.memoCache) inputKeyParts[portSpec.name] = std::move(eh);
                 }
             } else {
                 auto lit = node.literals.find(portSpec.name);
                 if (lit != node.literals.end()) {
                     inputs[portSpec.name] = lit->second;
+                    if (state.memoCache) inputKeyParts[portSpec.name] = "L:" + computeValueHash(lit->second);
                 } else if (portSpec.required) {
                     return fail("required input '" + portSpec.name + "' is not connected");
                 }
+            }
+        }
+
+        std::string memoKey;
+        const bool memoEligible =
+            state.memoCache && !node.sink && node.desc.typeId != "flow.async_trigger";
+        if (memoEligible) {
+            DualHash kh;
+            kh.mixStr(node.desc.typeId);
+            kh.mixStr(node.rawInputs.dump());
+            for (const auto& [pname, phash] : inputKeyParts) {
+                kh.mixStr(pname);
+                kh.mixStr(phash);
+            }
+            memoKey = kh.hex();
+            std::unordered_map<std::string, Value> cachedOutputs;
+            std::optional<PluginNodeTrace> cachedTrace;
+            if (state.memoCache->impl()->lookup(memoKey, cachedOutputs, cachedTrace)) {
+                state.values[id] = std::move(cachedOutputs);
+                if (cachedTrace.has_value()) {
+                    PluginNodeTrace tr = *cachedTrace;
+                    tr.nodeId = id;
+                    state.traces[id] = std::move(tr);
+                }
+                state.nodeHashes[id] = memoKey;
+                state.cachedNodes.insert(id);
+                state.inProgress.erase(id);
+                state.timings[id] = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+                return true;
+            }
+        }
+
+        std::string batchInputPort;
+        for (const auto& portSpec : node.desc.inputs) {
+            if (portSpec.type != ValueType::Frame) continue;
+            auto iit = inputs.find(portSpec.name);
+            if (iit != inputs.end() && std::holds_alternative<FrameBatch>(iit->second)) {
+                batchInputPort = portSpec.name;
+                break;
             }
         }
 
@@ -2896,7 +3839,54 @@ struct GraphRuntime::Impl {
         Frame pluginAfter;
         bool hasPluginFrames = false;
         try {
-            if (node.sink) {
+            if (!batchInputPort.empty() && !node.sink) {
+                const FrameBatch inBatch = std::get<FrameBatch>(inputs[batchInputPort]);
+                FrameBatch outBatch;
+                outBatch.parentSpace = inBatch.parentSpace;
+                outBatch.meta = inBatch.meta;
+                ok = true;
+                for (size_t bi = 0; bi < inBatch.frames.size() && ok; ++bi) {
+                    auto itemInputs = inputs;
+                    itemInputs[batchInputPort] = inBatch.frames[bi];
+                    std::unordered_map<std::string, Value> itemOutputs;
+                    std::string itemErr;
+                    if (node.builtin) {
+                        ok = executeBuiltin(node.desc.typeId, itemInputs, itemOutputs, itemErr);
+                    } else if (node.plugin) {
+                        ok = executePluginNode(node, itemInputs, itemOutputs, itemErr);
+                    } else {
+                        ok = false;
+                        itemErr = "unsupported node execution kind for batch mapping";
+                    }
+                    if (!ok) {
+                        nodeErr = "batch item " + std::to_string(bi) + ": " + itemErr;
+                        break;
+                    }
+                    bool foundFrame = false;
+                    auto fit = itemOutputs.find("frame");
+                    if (fit != itemOutputs.end()) {
+                        if (const auto* f = std::get_if<Frame>(&fit->second)) {
+                            outBatch.frames.push_back(*f);
+                            foundFrame = true;
+                        }
+                    }
+                    if (!foundFrame) {
+                        for (const auto& [_, ov] : itemOutputs) {
+                            if (const auto* f = std::get_if<Frame>(&ov)) {
+                                outBatch.frames.push_back(*f);
+                                foundFrame = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!foundFrame) {
+                        outBatch.frames.push_back(inBatch.frames[bi]);
+                    }
+                }
+                if (ok) {
+                    outputs["frame"] = std::move(outBatch);
+                }
+            } else if (node.sink) {
                 // Virtual sink: pass through Frame.
                 auto fit = inputs.find("frame");
                 if (fit == inputs.end() || !std::holds_alternative<Frame>(fit->second)) {
@@ -2904,6 +3894,8 @@ struct GraphRuntime::Impl {
                 }
                 outputs["frame"] = fit->second;
                 ok = true;
+            } else if (node.desc.typeId == "flow.async_trigger") {
+                ok = executeAsyncTrigger(node, inputs, outputs, nodeErr);
             } else if (node.builtin) {
                 ok = executeBuiltin(node.desc.typeId, inputs, outputs, nodeErr);
             } else if (node.plugin) {
@@ -2966,12 +3958,16 @@ struct GraphRuntime::Impl {
                 }
             }
         }
+        std::optional<PluginNodeTrace> savedTrace;
         if (wasPlugin && hasPluginFrames) {
             PluginNodeTrace tr;
             tr.nodeId = id;
             tr.nodeType = node.desc.typeId;
             for (const auto& p : node.desc.inputs) {
-                if (p.type == ValueType::Frame || p.type == ValueType::Mask) continue;
+                if (p.type == ValueType::Frame || p.type == ValueType::FrameBatch ||
+                    p.type == ValueType::Mask) {
+                    continue;
+                }
                 auto it = inputs.find(p.name);
                 if (it == inputs.end()) continue;
                 json vj = valueToJson(it->second);
@@ -2987,7 +3983,12 @@ struct GraphRuntime::Impl {
             tr.timestampNs = pluginAfter.timestampNs;
             tr.streamId = pluginAfter.streamId;
             tr.durationUs = durUs;
+            savedTrace = tr;
             state.traces[id] = std::move(tr);
+        }
+        if (state.memoCache && !memoKey.empty()) {
+            state.memoCache->impl()->store(memoKey, outputs, savedTrace);
+            state.nodeHashes[id] = std::move(memoKey);
         }
         state.values[id] = std::move(outputs);
         return true;
@@ -3006,6 +4007,7 @@ struct GraphRuntime::Impl {
             r.nodeId = id;
             r.nodeType = node.desc.typeId;
             r.durationUs = tit == state.timings.end() ? 0 : tit->second;
+            r.cached = state.cachedNodes.contains(id);
             if (eit != state.errors.end()) r.error = eit->second;
             auto vit = state.values.find(id);
             if (vit != state.values.end()) {
@@ -3029,6 +4031,19 @@ struct GraphRuntime::Impl {
                         if (r.previewJpeg.empty() && !pr.previewJpeg.empty()) {
                             r.previewJpeg = pr.previewJpeg;
                             r.annotationsJson = f->annotations.dump();
+                        }
+                    } else if (const auto* fb = std::get_if<FrameBatch>(&v)) {
+                        if (!fb->frames.empty() && fb->frames[0].image) {
+                            pr.previewJpeg = fb->frames[0].image->encodeJpeg(78);
+                        }
+                        pr.summaryJson = json{{"kind", "FrameBatch"},
+                                              {"count", fb->frames.size()}}
+                                             .dump();
+                        if (r.previewJpeg.empty() && !pr.previewJpeg.empty()) {
+                            r.previewJpeg = pr.previewJpeg;
+                            if (!fb->frames.empty()) {
+                                r.annotationsJson = fb->frames[0].annotations.dump();
+                            }
                         }
                     } else if (const auto* fl = std::get_if<FrameList>(&v)) {
                         if (!fl->frames.empty() && fl->frames[0].image) {
@@ -3058,6 +4073,17 @@ struct GraphRuntime::Impl {
                         if (r.previewJpeg.empty() && !pr.previewJpeg.empty()) {
                             r.previewJpeg = pr.previewJpeg;
                         }
+                    } else if (const auto* vd = std::get_if<VisualData>(&v)) {
+                        json preview = json::array();
+                        if (vd->items.is_array()) {
+                            for (size_t k = 0; k < vd->items.size() && k < 20; ++k) {
+                                preview.push_back(vd->items[k]);
+                            }
+                        }
+                        pr.summaryJson = json{{"kind", typeName(vd->kind)},
+                                              {"count", vd->items.is_array() ? vd->items.size() : 0},
+                                              {"items", std::move(preview)}}
+                                             .dump();
                     } else if (const auto* d = std::get_if<double>(&v)) {
                         pr.summaryJson = json{{"kind", "Float"}, {"value", *d}}.dump();
                     } else if (const auto* i = std::get_if<int64_t>(&v)) {
@@ -3088,7 +4114,13 @@ const char* typeName(ValueType type)
 {
     switch (type) {
         case ValueType::Frame: return "Frame";
+        case ValueType::FrameBatch: return "FrameBatch";
         case ValueType::Mask: return "Mask";
+        case ValueType::Detections: return "Detections";
+        case ValueType::Classifications: return "Classifications";
+        case ValueType::Keypoints: return "Keypoints";
+        case ValueType::Polygons: return "Polygons";
+        case ValueType::EventList: return "EventList";
         case ValueType::Float: return "Float";
         case ValueType::Int: return "Int";
         case ValueType::Bool: return "Bool";
@@ -3646,9 +4678,10 @@ bool GraphRuntime::compile(const json& dag,
                        typeName(dstPort->type) + ")";
             return false;
         }
-        if (dstPort->variadic && srcPort->type != ValueType::Frame) {
+        if (dstPort->variadic && srcPort->type != ValueType::Frame &&
+            srcPort->type != ValueType::FrameBatch) {
             errorOut = "variadic input '" + toNode + ":" + toPort +
-                       "' currently supports Frame values only";
+                       "' currently supports Frame/FrameBatch values only";
             return false;
         }
         if (srcPort->variadic && !dstPort->variadic) {
@@ -3757,12 +4790,21 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
                            std::vector<DebugNodeResult>* debugOut,
                            std::string& errorOut)
 {
-    return execute(packet, debugOut, nullptr, errorOut);
+    return execute(packet, debugOut, nullptr, nullptr, errorOut);
 }
 
 bool GraphRuntime::execute(framedag_core::FramePacket& packet,
                            std::vector<DebugNodeResult>* debugOut,
                            std::vector<PluginNodeTrace>* pluginTracesOut,
+                           std::string& errorOut)
+{
+    return execute(packet, debugOut, pluginTracesOut, nullptr, errorOut);
+}
+
+bool GraphRuntime::execute(framedag_core::FramePacket& packet,
+                           std::vector<DebugNodeResult>* debugOut,
+                           std::vector<PluginNodeTrace>* pluginTracesOut,
+                           DebugMemoCache* memoCache,
                            std::string& errorOut)
 {
     std::lock_guard<std::mutex> lock(m_impl->execMutex);
@@ -3812,6 +4854,7 @@ bool GraphRuntime::execute(framedag_core::FramePacket& packet,
     EvalState state;
     state.external = &externalFrames.front();
     state.externalFrames = &externalFrames;
+    state.memoCache = memoCache;
     for (const auto& root : m_impl->roots) {
         std::string e;
         if (!m_impl->evalNode(root, state, e)) {

@@ -25,6 +25,8 @@ import type {
   EvaluationInfo,
   OperatorDescriptor,
   OverviewStats,
+  PackInfo,
+  PackRecipeInfo,
   PipelineInfo,
   CustomOperatorInfo,
   PolicySimResult,
@@ -37,6 +39,7 @@ import type {
   FrameDAGEventInfo,
   TrainingAlgorithmInfo,
   TrainingJobInfo,
+  TrainingMetricsHistory,
   EventFilters,
   EventStats,
   EventSubscriptionInfo,
@@ -271,6 +274,81 @@ export async function importEventsToDatasetVersion(
   )
 }
 
+export async function importDatasetArchive(payload: {
+  id?: string
+  name: string
+  description?: string
+  task?: string
+  format?: string
+  archiveBase64?: string
+  localPath?: string
+  note?: string
+}): Promise<{ dataset: DatasetInfo; version: DatasetVersionInfo; stats: Record<string, unknown> } & DatasetInfo> {
+  return requestJson('/v1/datasets/import-archive', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchDatasetSampleImageBlobUrl(
+  datasetId: string,
+  versionId: string,
+  sampleId: string,
+): Promise<string> {
+  const res = await rawFetch(
+    `/v1/datasets/${encodeURIComponent(datasetId)}/versions/${encodeURIComponent(versionId)}/samples/${encodeURIComponent(sampleId)}/image`,
+  )
+  if (!res.ok) {
+    throw new Error(`${res.status} ${res.statusText}`)
+  }
+  const blob = await res.blob()
+  return URL.createObjectURL(blob)
+}
+
+export async function fetchPacks(): Promise<PackInfo[]> {
+  const d = await requestJson<{ packs: PackInfo[] }>('/v1/packs')
+  return d.packs
+}
+
+export async function fetchPack(id: string): Promise<PackInfo> {
+  return requestJson(`/v1/packs/${encodeURIComponent(id)}`)
+}
+
+export async function fetchPackRecipes(): Promise<PackRecipeInfo[]> {
+  const d = await requestJson<{ recipes: PackRecipeInfo[] }>('/v1/packs/recipes')
+  return d.recipes
+}
+
+export async function installPack(payload: {
+  localPath?: string
+  archiveBase64?: string
+  link?: boolean
+  syncEnv?: boolean
+}): Promise<PackInfo> {
+  return requestJson('/v1/packs/install', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function syncPackEnv(id: string): Promise<PackInfo> {
+  return requestJson(`/v1/packs/${encodeURIComponent(id)}/sync-env`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+}
+
+export async function setPackEnabled(id: string, enabled: boolean): Promise<PackInfo> {
+  return requestJson(`/v1/packs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+  })
+}
+
+export async function deletePack(id: string): Promise<void> {
+  await requestJson(`/v1/packs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
 export async function fetchTrainingJobs(): Promise<TrainingJobInfo[]> {
   const d = await requestJson<{ jobs: TrainingJobInfo[] }>('/v1/training-jobs')
   return d.jobs
@@ -284,6 +362,10 @@ export async function fetchTrainingArtifacts(
   id: string,
 ): Promise<{ id: string; outputDir: string; artifacts: Array<{ name: string; sizeBytes: number }> }> {
   return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}/artifacts`)
+}
+
+export async function fetchTrainingMetricsHistory(id: string): Promise<TrainingMetricsHistory> {
+  return requestJson(`/v1/training-jobs/${encodeURIComponent(id)}/metrics-history`)
 }
 
 export async function fetchTrainingAlgorithms(): Promise<TrainingAlgorithmInfo[]> {
@@ -317,6 +399,10 @@ export async function createTrainingJob(payload: {
   datasetId: string
   datasetVersionId?: string
   experimentId?: string
+  packId?: string
+  recipeId?: string
+  exportTargets?: string[]
+  autoExport?: boolean
   algorithmId?: string
   config: Record<string, unknown>
   workflow?: Record<string, unknown>
@@ -439,10 +525,14 @@ export async function debugPipelineFrame(
   pipelineId: string,
   dag: DagSpec,
   imageBase64?: string,
+  executionProfile?: string,
 ): Promise<DebugFrameResponse> {
+  const payload: Record<string, unknown> = { dag }
+  if (imageBase64) payload.imageBase64 = imageBase64
+  if (executionProfile) payload.executionProfile = executionProfile
   return requestJson(`/v1/pipelines/${encodeURIComponent(pipelineId)}/debug-frame`, {
     method: 'POST',
-    body: JSON.stringify(imageBase64 ? { dag, imageBase64 } : { dag }),
+    body: JSON.stringify(payload),
   })
 }
 
@@ -523,6 +613,7 @@ export async function createDeployment(payload: {
   streamId?: string
   inputs?: { name: string; streamId: string }[]
   policyId?: string
+  executionProfile?: string
   autoStart?: boolean
 }): Promise<DeploymentInfo> {
   return requestJson('/v1/deployments', {
@@ -876,6 +967,49 @@ export async function exportHardExamples(format: 'yolo' | 'coco'): Promise<Blob>
   })
   if (!res.ok) throw new Error(`Export failed: HTTP ${res.status}`)
   return res.blob()
+}
+
+export async function autoCollectHardExamples(payload: {
+  datasetId: string
+  versionId?: string
+  hardExampleIds?: string[]
+  minConfidence?: number
+  maxConfidence?: number
+  status?: string
+  autoLabel?: boolean
+}): Promise<{
+  datasetId: string
+  versionId: string
+  imported: number
+  skipped: number
+  version: DatasetVersionInfo
+}> {
+  return requestJson('/v1/hard-examples/auto-collect', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function sendDebugFrameToDataset(payload: {
+  datasetId: string
+  imageBase64: string
+  label?: string
+  annotations?: Record<string, unknown>[]
+  pipelineId?: string
+  confidence?: number
+  width?: number
+  height?: number
+}): Promise<{
+  hardExampleId: string
+  datasetId: string
+  versionId: string
+  imported: number
+  version: DatasetVersionInfo
+}> {
+  return requestJson('/v1/hard-examples/from-debug', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 export async function fetchApiKeys(): Promise<ApiKeyInfo[]> {

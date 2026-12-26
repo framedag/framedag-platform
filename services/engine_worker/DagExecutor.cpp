@@ -932,16 +932,32 @@ NodeInstance& DagExecutor::eventNodeFor(const typed_graph::PluginNodeTrace& trac
     return ni;
 }
 
+namespace {
+
+framedag_engine::typed_graph::DebugMemoCache& globalDebugMemoCache()
+{
+    static framedag_engine::typed_graph::DebugMemoCache cache(64);
+    return cache;
+}
+
+} // namespace
+
+void DagExecutor::clearDebugMemoCache()
+{
+    globalDebugMemoCache().clear();
+}
+
 void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
                                 std::vector<framedag::common::NodeDebugOutput>* debugOut,
-                                std::vector<framedag::common::FrameDAGEvent>* eventsOut)
+                                std::vector<framedag::common::FrameDAGEvent>* eventsOut,
+                                typed_graph::DebugMemoCache* debugCache)
 {
     m_lastGraphError.clear();
     std::vector<typed_graph::DebugNodeResult> debug;
     std::vector<typed_graph::PluginNodeTrace> traces;
     std::string err;
     const bool ok = m_graph &&
-                    m_graph->execute(pkt, debugOut ? &debug : nullptr, &traces, err);
+                    m_graph->execute(pkt, debugOut ? &debug : nullptr, &traces, debugCache, err);
     if (debugOut) {
         for (const auto& d : debug) {
             framedag::common::NodeDebugOutput out;
@@ -951,7 +967,16 @@ void DagExecutor::executePacket(framedag_core::FramePacket& pkt,
             if (!d.previewJpeg.empty()) {
                 out.set_preview_jpeg(d.previewJpeg.data(), d.previewJpeg.size());
             }
-            out.set_annotations_json(d.annotationsJson.empty() ? "{}" : d.annotationsJson);
+            if (d.cached) {
+                auto parsed = d.annotationsJson.empty()
+                                  ? json::object()
+                                  : json::parse(d.annotationsJson, nullptr, false);
+                if (parsed.is_discarded() || !parsed.is_object()) parsed = json::object();
+                parsed["__debug_cached"] = true;
+                out.set_annotations_json(parsed.dump());
+            } else {
+                out.set_annotations_json(d.annotationsJson.empty() ? "{}" : d.annotationsJson);
+            }
             if (!d.error.empty()) out.set_error(d.error);
             for (const auto& p : d.ports) {
                 auto* pp = out.add_ports();
@@ -1188,7 +1213,7 @@ bool DagExecutor::debugSingleFrame(const std::string& pipelineJson,
 
     std::vector<framedag::common::NodeDebugOutput> nodeOutputs;
     std::vector<framedag::common::FrameDAGEvent> events;
-    exec.executePacket(pkt, &nodeOutputs, &events);
+    exec.executePacket(pkt, &nodeOutputs, &events, &globalDebugMemoCache());
 
     if (!exec.m_lastGraphError.empty()) {
         replyOut.set_ok(false);

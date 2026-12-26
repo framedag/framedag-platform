@@ -62,7 +62,20 @@ export interface OperatorPort {
     widget?: string
     step?: number
     unit?: string
+    task?: string
+    packId?: string
+    group?: string
+    hotPatch?: boolean
+    description?: string
   }
+}
+
+export interface OperatorImplementationSummary {
+  backend: string
+  kind: string
+  symbol?: string
+  profiles?: string[]
+  acceptsFormats?: string[]
 }
 
 export interface OperatorDescriptor {
@@ -74,6 +87,11 @@ export interface OperatorDescriptor {
   inputPorts: OperatorPort[]
   outputPorts: OperatorPort[]
   spatialEffect?: string
+  packId?: string
+  packName?: string
+  packVersion?: string
+  task?: string
+  implementations?: OperatorImplementationSummary[]
 }
 
 export interface DagNodeSpec {
@@ -110,12 +128,14 @@ export interface DagSpec {
   id?: string
   name?: string
   execution_mode?: 'realtime_stream' | 'strict_deterministic'
+  executionProfile?: string
   queue_capacity?: number
   nodes: DagNodeSpec[]
   edges: DagEdgeSpec[]
   groups?: Record<string, NodeGroupDef>
   ui?: {
     positions?: Record<string, { x: number; y: number }>
+    exposedPorts?: Record<string, string[]>
   }
 }
 
@@ -128,6 +148,7 @@ export interface DatasetVersionInfo {
   labels: string[]
   sampleCount: number
   samples?: Record<string, unknown>[]
+  metadata?: Record<string, unknown>
   source: string
   note: string
   manifestSha256: string
@@ -150,6 +171,111 @@ export interface DatasetInfo {
   updatedAt: number
 }
 
+export interface PackRecipeMetricSpec {
+  key: string
+  label?: string
+  group?: string
+}
+
+export interface PackRecipePrimaryMetric {
+  key: string
+  label?: string
+  direction?: 'max' | 'min' | string
+}
+
+export interface PackRecipeField {
+  key: string
+  label?: string
+  type: 'int' | 'float' | 'string' | 'bool' | 'select' | string
+  default?: unknown
+  min?: number
+  max?: number
+  step?: number
+  options?: string[]
+  required?: boolean
+  group?: 'basic' | 'advanced' | string
+  description?: string
+}
+
+export interface PackExporterInfo {
+  id: string
+  name?: string
+  description?: string
+  fromFormat: string
+  toFormat: string
+  entry: string
+  emitsContract?: boolean
+}
+
+export interface PackRecipeInfo {
+  packId: string
+  packName?: string
+  packVersion?: string
+  envStatus?: string
+  id: string
+  name: string
+  description?: string
+  task: string
+  datasetFormats?: string[]
+  entry?: string
+  binary?: string
+  runtime?: string
+  framework?: string
+  primaryMetric?: PackRecipePrimaryMetric
+  metricSpecs?: PackRecipeMetricSpec[]
+  configSchema?: PackRecipeField[]
+  defaultConfig?: Record<string, unknown> | string
+  exporters?: string[]
+  exporterDetails?: PackExporterInfo[]
+}
+
+export interface PackOperatorSummary {
+  id: string
+  name?: string
+  description: string
+  entry?: string
+  native?: boolean
+  builtin?: boolean
+  task?: string
+  capabilities?: string[]
+}
+
+export interface PackTemplateInfo {
+  id: string
+  name: string
+  description?: string
+  path: string
+}
+
+export interface PackInfo {
+  id: string
+  name: string
+  version: string
+  description: string
+  license: string
+  sourceType: string
+  sourceRef?: string
+  installDir?: string
+  envHash?: string
+  envStatus: 'ready' | 'not_built' | 'error' | 'none' | string
+  envPython?: string
+  envError?: string
+  enabled: boolean
+  readOnly: boolean
+  manifest: {
+    schema?: string
+    usageRestrictions?: string[]
+    runtimeEnv?: Record<string, unknown>
+    recipes?: PackRecipeInfo[]
+    exporters?: PackExporterInfo[]
+    operators?: PackOperatorSummary[]
+    templates?: PackTemplateInfo[]
+    [key: string]: unknown
+  }
+  createdAt: number
+  updatedAt: number
+}
+
 export interface TrainingAlgorithmFieldSchema {
   key: string
   label?: string
@@ -160,6 +286,8 @@ export interface TrainingAlgorithmFieldSchema {
   step?: number
   options?: string[]
   required?: boolean
+  group?: 'basic' | 'advanced' | string
+  description?: string
 }
 
 export interface TrainingAlgorithmInfo {
@@ -185,6 +313,34 @@ export interface TrainingProgress {
   trainLoss?: number
   valLoss?: number
   valAccuracy?: number
+  [key: string]: unknown
+}
+
+export interface TrainingCheckpointInfo {
+  path: string
+  name: string
+  step?: number
+  epoch?: number
+  sizeBytes?: number
+  sha256?: string
+  metrics?: Record<string, unknown>
+  isBest?: boolean
+  createdAt?: number
+}
+
+export interface MetricHistoryPoint {
+  ts: number
+  step?: number
+  epoch?: number
+  split?: string
+  metrics: Record<string, number>
+}
+
+export interface TrainingMetricsHistory {
+  id: string
+  task?: string
+  primaryMetric?: PackRecipePrimaryMetric
+  history: MetricHistoryPoint[]
 }
 
 export interface TrainingJobInfo {
@@ -194,6 +350,12 @@ export interface TrainingJobInfo {
   datasetId: string
   datasetVersionId?: string
   experimentId?: string
+  packId?: string
+  recipeId?: string
+  task?: string
+  primaryMetric?: PackRecipePrimaryMetric
+  exportTargets?: string[]
+  checkpoints?: TrainingCheckpointInfo[]
   trainerRuntime?: string
   algorithmId?: string
   algorithmVersion?: string
@@ -259,6 +421,28 @@ export interface ModelBenchmark {
   createdAt: number
 }
 
+export interface ModelArtifactInfo {
+  id?: string
+  format: string
+  path?: string
+  sha256?: string
+  sizeBytes?: number
+  precision?: string
+  primary?: boolean
+}
+
+export interface PreprocessContractInfo {
+  colorSpace?: string
+  resizeMode?: string
+  inputSize?: number[]
+  normalize?: {
+    scale?: number
+    mean?: number[]
+    std?: number[]
+  }
+  [key: string]: unknown
+}
+
 export interface ModelInfo {
   id: string
   name: string
@@ -284,6 +468,10 @@ export interface ModelInfo {
   trainingJobId?: string
   datasetId?: string
   datasetVersionId?: string
+  packId?: string
+  recipeId?: string
+  artifacts?: ModelArtifactInfo[]
+  preprocessContract?: PreprocessContractInfo
   benchmarks: ModelBenchmark[]
 }
 
@@ -390,10 +578,20 @@ export interface NodeDebugPortOutput {
   summary: Record<string, unknown>
 }
 
+export interface ResolvedRouteInfo {
+  nodeId: string
+  logicalType: string
+  resolvedType: string
+  backend: string
+  profile: string
+  artifactFormat?: string
+}
+
 export interface NodeDebugOutput {
   nodeId: string
   nodeType: string
   durationUs: number
+  cached?: boolean
   previewJpegBase64: string
   annotations: FrameAnnotations
   ports?: NodeDebugPortOutput[]
@@ -405,6 +603,9 @@ export interface DebugFrameResponse {
   totalDurationUs: number
   imageWidth: number
   imageHeight: number
+  cacheHits?: number
+  executionProfile?: string
+  resolvedRoutes?: ResolvedRouteInfo[]
   nodes: NodeDebugOutput[]
   events?: FrameDAGEventInfo[]
   finalAnnotations: FrameAnnotations

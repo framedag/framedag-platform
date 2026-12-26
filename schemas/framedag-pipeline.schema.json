@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://framedag.com/schemas/framedag-pipeline.schema.json",
+  "title": "FrameDAG Inference Pipeline Specification",
+  "description": "Canonical specification for FrameDAG inference pipelines shared between Studio canvas and YAML Pipeline-as-Code.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "nodes",
+    "edges"
+  ],
+  "properties": {
+    "schema": {
+      "const": "framedag.pipeline"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160
+    },
+    "version": {
+      "type": "string"
+    },
+    "executionMode": {
+      "enum": [
+        "realtime_stream",
+        "strict_deterministic"
+      ]
+    },
+    "executionProfile": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target execution profile for multi-backend operator routing (e.g. auto_best, nvidia_trt_fp16, intel_ov, cpu_ort, python_debug)."
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type": {
+            "type": "string",
+            "minLength": 1
+          },
+          "op": {
+            "type": "string",
+            "minLength": 1
+          },
+          "inputs": {
+            "type": "object"
+          },
+          "with": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 3
+          },
+          {
+            "type": "object",
+            "required": [
+              "from",
+              "to"
+            ],
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      }
+    },
+    "groups": {
+      "type": "object"
+    },
+    "ui": {
+      "type": "object",
+      "properties": {
+        "positions": {
+          "type": "object"
+        },
+        "exposedPorts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

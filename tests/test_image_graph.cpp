@@ -497,3 +497,237 @@ TEST(ImageGraphTest, ExtraFiltersAndAffineTransform) {
     EXPECT_FALSE(rt.execute(pkt, nullptr, err));
     EXPECT_NE(err.find("256"), std::string::npos) << err;
 }
+
+TEST(ImageGraphTest, VisualTypesAndCascadeCropBatchMerge) {
+    // 1. Cascade: extract_detections -> crop_by_detections -> implicit batch exposure -> merge_attributes
+    cv::Mat m(120, 160, CV_8UC3, cv::Scalar(20, 30, 40));
+    cv::rectangle(m, cv::Rect(20, 10, 40, 30), cv::Scalar(200, 100, 50), -1);
+    const auto img = framedag_core::ImageBuffer::fromCvMatCopy(m, FRAMEDAG_PIX_BGR8);
+
+    const json dag = baseGraph(
+        json::array({
+            makeSrc(),
+            {{"id", "ext"}, {"type", "vision.extract_detections"},
+             {"inputs", {{"min_score", 0.5}}}},
+            {{"id", "crop"}, {"type", "vision.crop_by_detections"},
+             {"inputs", {{"padding", 0.0}, {"filter_labels", "person"}, {"min_size", 4}}}},
+            {{"id", "exp"}, {"type", "image.exposure"},
+             {"inputs", {{"ev", 0.5}}}},
+            {{"id", "merge"}, {"type", "vision.merge_attributes"},
+             {"inputs", {{"attribute_key", "sub_attributes"}, {"merge_sub_detections", true}}}},
+            makeSink("out"),
+        }),
+        json::array({
+            {{"from", "src:frame"}, {"to", "ext:frame"}},
+            {{"from", "ext:frame"}, {"to", "crop:frame"}},
+            {{"from", "ext:detections"}, {"to", "crop:detections"}},
+            {{"from", "crop:crops"}, {"to", "exp:frame"}},
+            {{"from", "src:frame"}, {"to", "merge:frame"}},
+            {{"from", "exp:frame"}, {"to", "merge:batch"}},
+            {{"from", "ext:detections"}, {"to", "merge:detections"}},
+            {{"from", "merge:frame"}, {"to", "out:frame"}},
+        }));
+
+    framedag_engine::typed_graph::GraphRuntime rt;
+    ASSERT_TRUE(compileGraph(dag, rt));
+
+    auto pkt = makePacket(img);
+    pkt.annotations["detections"] = json::array({
+        {{"id", "d0"}, {"label", "person"}, {"score", 0.9}, {"bbox", {20, 10, 40, 30}}},
+        {{"id", "d1"}, {"label", "car"}, {"score", 0.8}, {"bbox", {80, 60, 40, 30}}},
+        {{"id", "d2"}, {"label", "person"}, {"score", 0.2}, {"bbox", {5, 5, 20, 20}}},
+    });
+
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> dbg;
+    std::string err;
+    ASSERT_TRUE(rt.execute(pkt, &dbg, err)) << err;
+    ASSERT_TRUE(pkt.annotations.contains("detections"));
+    // extract_detections filtered out d2 (score 0.2 < 0.5) -> 2 detections remain.
+    ASSERT_EQ(pkt.annotations["detections"].size(), 2u);
+    EXPECT_EQ(pkt.annotations["detections"][0].value("id", ""), "d0");
+
+    // Verify crop_by_detections emitted exactly 1 crop (for "person") and exposure processed it.
+    bool sawCropCount = false;
+    for (const auto& dn : dbg) {
+        if (dn.nodeId == "crop") {
+            for (const auto& p : dn.ports) {
+                if (p.port == "crops") {
+                    EXPECT_EQ(p.type, "FrameBatch");
+                    const auto sum = json::parse(p.summaryJson);
+                    EXPECT_EQ(sum.value("count", 0), 1);
+                    sawCropCount = true;
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(sawCropCount);
+
+    // 2. Empty detections frame must run cleanly through batch mapping.
+    auto emptyPkt = makePacket(img);
+    emptyPkt.annotations["detections"] = json::array();
+    ASSERT_TRUE(rt.execute(emptyPkt, nullptr, err)) << err;
+    ASSERT_TRUE(emptyPkt.annotations.contains("detections"));
+    EXPECT_TRUE(emptyPkt.annotations["detections"].empty());
+
+    // 3. Type mismatch: connecting Detections port into Mask input must fail compilation.
+    const json badDag = baseGraph(
+        json::array({
+            makeSrc(),
+            {{"id", "ext"}, {"type", "vision.extract_detections"}, {"inputs", json::object()}},
+            {{"id", "apply"}, {"type", "mask.apply"}, {"inputs", json::object()}},
+            makeSink("out"),
+        }),
+        json::array({
+            {{"from", "src:frame"}, {"to", "ext:frame"}},
+            {{"from", "src:frame"}, {"to", "apply:frame"}},
+            {{"from", "ext:detections"}, {"to", "apply:mask"}},
+            {{"from", "apply:frame"}, {"to", "out:frame"}},
+        }));
+    framedag_engine::typed_graph::GraphRuntime badRt;
+    std::string badErr;
+    EXPECT_FALSE(badRt.compile(badDag, {}, nullptr, badErr));
+    EXPECT_NE(badErr.find("type mismatch"), std::string::npos) << badErr;
+}
+
+TEST(ImageGraphTest, DebugMemoizationReusesUpstreamNodesOnDownstreamChange) {
+    cv::Mat m(64, 64, CV_8UC3, cv::Scalar(100, 120, 140));
+    const auto img1 = framedag_core::ImageBuffer::fromCvMatCopy(m, FRAMEDAG_PIX_BGR8);
+    cv::Mat m2(64, 64, CV_8UC3, cv::Scalar(20, 40, 60));
+    const auto img2 = framedag_core::ImageBuffer::fromCvMatCopy(m2, FRAMEDAG_PIX_BGR8);
+
+    auto makeDag = [](double minScore) {
+        return baseGraph(
+            json::array({
+                makeSrc(),
+                {{"id", "blur"}, {"type", "image.gaussian_blur"}, {"inputs", {{"sigma", 2.0}}}},
+                {{"id", "filt"}, {"type", "vision.filter_detections"},
+                 {"inputs", {{"min_score", minScore}}}},
+                makeSink("out"),
+            }),
+            json::array({
+                {{"from", "src:frame"}, {"to", "blur:frame"}},
+                {{"from", "blur:frame"}, {"to", "filt:frame"}},
+                {{"from", "filt:frame"}, {"to", "out:frame"}},
+            }));
+    };
+
+    framedag_engine::typed_graph::DebugMemoCache cache(16);
+    std::string err;
+
+    // Run 1: cold cache
+    framedag_engine::typed_graph::GraphRuntime rt1;
+    ASSERT_TRUE(compileGraph(makeDag(0.3), rt1));
+    auto pkt1 = makePacket(img1);
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> dbg1;
+    ASSERT_TRUE(rt1.execute(pkt1, &dbg1, nullptr, &cache, err)) << err;
+    EXPECT_GT(cache.size(), 0u);
+    for (const auto& dn : dbg1) {
+        EXPECT_FALSE(dn.cached) << dn.nodeId;
+    }
+
+    // Run 2: change ONLY downstream min_score -> upstream 'blur' MUST hit cache, 'filt' MUST miss
+    framedag_engine::typed_graph::GraphRuntime rt2;
+    ASSERT_TRUE(compileGraph(makeDag(0.7), rt2));
+    auto pkt2 = makePacket(img1);
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> dbg2;
+    ASSERT_TRUE(rt2.execute(pkt2, &dbg2, nullptr, &cache, err)) << err;
+    bool blurCached = false;
+    bool filtCached = true;
+    for (const auto& dn : dbg2) {
+        if (dn.nodeId == "blur") blurCached = dn.cached;
+        if (dn.nodeId == "filt") filtCached = dn.cached;
+    }
+    EXPECT_TRUE(blurCached);
+    EXPECT_FALSE(filtCached);
+
+    // Run 3: change input image pixels -> 'blur' MUST invalidate and recompute
+    auto pkt3 = makePacket(img2);
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> dbg3;
+    ASSERT_TRUE(rt2.execute(pkt3, &dbg3, nullptr, &cache, err)) << err;
+    bool blurCachedAfterPixelChange = true;
+    for (const auto& dn : dbg3) {
+        if (dn.nodeId == "blur") blurCachedAfterPixelChange = dn.cached;
+    }
+    EXPECT_FALSE(blurCachedAfterPixelChange);
+}
+
+TEST(ImageGraphTest, AsyncTriggerDoesNotBlockFastPathAndCachesResult) {
+    cv::Mat m(64, 64, CV_8UC3, cv::Scalar(15, 25, 35));
+    const auto img = framedag_core::ImageBuffer::fromCvMatCopy(m, FRAMEDAG_PIX_BGR8);
+
+    const json dag = baseGraph(
+        json::array({
+            makeSrc(),
+            {{"id", "async"},
+             {"type", "flow.async_trigger"},
+             {"inputs",
+              {{"trigger_condition", "interval"},
+               {"min_interval_ms", 2000},
+               {"ttl_ms", 5000},
+               {"simulate_delay_ms", 120}}}},
+            makeSink("out"),
+        }),
+        json::array({
+            {{"from", "src:frame"}, {"to", "async:frame"}},
+            {{"from", "async:frame"}, {"to", "out:frame"}},
+        }));
+
+    framedag_engine::typed_graph::GraphRuntime rt;
+    ASSERT_TRUE(compileGraph(dag, rt));
+
+    auto pkt1 = makePacket(img);
+    pkt1.annotations["detections"] = json::array({
+        {{"id", "d1"}, {"label", "person"}, {"score", 0.92}, {"bbox", {5, 5, 20, 20}}},
+    });
+
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> dbg1;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(rt.execute(pkt1, &dbg1, err)) << err;
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    EXPECT_LT(elapsedMs, 80) << "Fast path must not block on 120ms slow path";
+
+    std::string status1;
+    for (const auto& dn : dbg1) {
+        if (dn.nodeId == "async") {
+            for (const auto& p : dn.ports) {
+                if (p.port == "status") {
+                    const auto j = json::parse(p.summaryJson);
+                    status1 = j.value("value", "");
+                }
+            }
+        }
+    }
+    EXPECT_EQ(status1, "triggered");
+
+    // Wait for background slow path to complete, then run frame 2 within min_interval_ms.
+    std::this_thread::sleep_for(std::chrono::milliseconds(170));
+    auto pkt2 = makePacket(img);
+    std::vector<framedag_engine::typed_graph::DebugNodeResult> dbg2;
+    ASSERT_TRUE(rt.execute(pkt2, &dbg2, err)) << err;
+
+    std::string status2;
+    int asyncDetCount = 0;
+    bool sawAsyncFlag = false;
+    for (const auto& dn : dbg2) {
+        if (dn.nodeId == "async") {
+            for (const auto& p : dn.ports) {
+                if (p.port == "status") {
+                    status2 = json::parse(p.summaryJson).value("value", "");
+                } else if (p.port == "detections") {
+                    const auto j = json::parse(p.summaryJson);
+                    asyncDetCount = j.value("count", 0);
+                    if (j.contains("items") && j["items"].is_array() && !j["items"].empty()) {
+                        sawAsyncFlag = j["items"][0].value("async_processed", false);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(status2, "cached");
+    EXPECT_EQ(asyncDetCount, 1);
+    EXPECT_TRUE(sawAsyncFlag);
+}
+

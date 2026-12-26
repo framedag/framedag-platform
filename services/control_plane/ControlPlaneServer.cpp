@@ -17,8 +17,11 @@
 #include <string_view>
 #include <sstream>
 #include <stop_token>
+#include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -137,6 +140,32 @@ nlohmann::json buildDefaultTrainingWorkflow(const nlohmann::json& cfg) {
     };
 }
 
+bool isPathContainedIn(const std::filesystem::path& candidate,
+                       const std::filesystem::path& base) {
+    std::error_code ec;
+    const auto canonBase = std::filesystem::weakly_canonical(base, ec);
+    if (ec || canonBase.empty()) return false;
+    const auto canonCand = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec || canonCand.empty()) return false;
+    const auto rel = canonCand.lexically_relative(canonBase);
+    if (rel.empty()) return false;
+    auto it = rel.begin();
+    if (it == rel.end() || *it == "..") return false;
+    return true;
+}
+
+bool isValidTaskName(const std::string& task) {
+    static const std::regex kTaskRe("^[a-z][a-z0-9_.-]{0,31}$");
+    return std::regex_match(task, kTaskRe);
+}
+
+nlohmann::json readJsonArrayFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path);
+    if (!ifs) return nlohmann::json::array();
+    auto j = nlohmann::json::parse(ifs, nullptr, false);
+    return (j.is_discarded() || !j.is_array()) ? nlohmann::json::array() : j;
+}
+
 nlohmann::json enrichTrainingJob(nlohmann::json job) {
     if (!job.is_object()) return job;
     const std::filesystem::path dir = job.value("outputDir", "");
@@ -145,9 +174,15 @@ nlohmann::json enrichTrainingJob(nlohmann::json job) {
         if (!progress.empty()) job["progress"] = progress;
         const auto metrics = readJsonObjectFile(dir / "metrics.json");
         if (!metrics.empty()) job["metrics"] = metrics;
+        const auto ckpts = readJsonArrayFile(dir / "checkpoints.json");
+        if (!ckpts.empty()) job["checkpoints"] = ckpts;
         const auto result = readJsonObjectFile(dir / "result.json");
         if (!result.empty()) {
             if (result.contains("metrics")) job["metrics"] = result["metrics"];
+            if (result.contains("checkpoints") && result["checkpoints"].is_array() &&
+                !result["checkpoints"].empty()) {
+                job["checkpoints"] = result["checkpoints"];
+            }
             if (result.contains("error") && job.value("error", "").empty()) {
                 job["error"] = result["error"];
             }
@@ -516,6 +551,26 @@ std::optional<nlohmann::json> resolveModelBindingToken(const std::string& expr,
         }
         return static_cast<int64_t>(mdl["labels"].size());
     }
+    if (token == "preprocessContract") {
+        if (!mdl.contains("preprocessContract") || !mdl["preprocessContract"].is_object() ||
+            mdl["preprocessContract"].empty()) {
+            return std::nullopt;
+        }
+        return nlohmann::json(mdl["preprocessContract"]);
+    }
+    if (token.rfind("artifact.", 0) == 0) {
+        const std::string fmt = token.substr(std::string("artifact.").size());
+        if (!fmt.empty() && mdl.contains("artifacts") && mdl["artifacts"].is_array()) {
+            for (const auto& art : mdl["artifacts"]) {
+                if (!art.is_object()) continue;
+                if (art.value("format", "") == fmt) {
+                    const std::string p = art.value("path", "");
+                    if (!p.empty()) return nlohmann::json(p);
+                }
+            }
+        }
+        return nonEmptyString("filePath");
+    }
     if (token == "backendOptions") {
         if (!mdl.contains("backendOptions") || !mdl["backendOptions"].is_object() ||
             mdl["backendOptions"].empty()) {
@@ -538,12 +593,14 @@ std::optional<nlohmann::json> resolveModelBindingToken(const std::string& expr,
 
 nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
     if (!dag.is_object() || !dag.contains("nodes") || !dag["nodes"].is_array()) return dag;
-    const auto manifests = loadPackManifestDocs();
-    if (manifests.empty()) return dag;
     std::unordered_map<std::string, std::pair<nlohmann::json, std::string>> bindings;
-    for (const auto& doc : manifests) {
-        if (!doc.json.contains("operators") || !doc.json["operators"].is_array()) continue;
-        for (const auto& op : doc.json["operators"]) {
+    std::unordered_set<std::string> seenPackIds;
+    auto collectBindings = [&](const nlohmann::json& manifest) {
+        if (!manifest.is_object() || !manifest.contains("operators") ||
+            !manifest["operators"].is_array()) {
+            return;
+        }
+        for (const auto& op : manifest["operators"]) {
             if (!op.is_object() || !op.contains("modelBinding") ||
                 !op["modelBinding"].is_object()) {
                 continue;
@@ -553,6 +610,18 @@ nlohmann::json applyModelMetadata(nlohmann::json dag, MetadataStore& store) {
             bindings[id] = {op["modelBinding"],
                             op["modelBinding"].value("runtime", std::string())};
         }
+    };
+    for (const auto& pack : store.listPacks()) {
+        if (!pack.is_object()) continue;
+        const std::string pid = pack.value("id", "");
+        if (!pid.empty()) seenPackIds.insert(pid);
+        if (!pack.value("enabled", true)) continue;
+        if (pack.contains("manifest")) collectBindings(pack["manifest"]);
+    }
+    for (const auto& doc : loadPackManifestDocs()) {
+        const std::string pid = doc.json.value("id", "");
+        if (!pid.empty() && seenPackIds.count(pid)) continue;
+        collectBindings(doc.json);
     }
     if (bindings.empty()) return dag;
     for (auto& n : dag["nodes"]) {
@@ -611,6 +680,671 @@ nlohmann::json injectCustomOperators(nlohmann::json dag, MetadataStore& store) {
         dag.erase("custom_operators");
     }
     return dag;
+}
+
+bool venvSupportsNumpy(const std::string& envPython) {
+    if (envPython.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path pyPath(envPython);
+    if (!std::filesystem::exists(pyPath, ec)) return false;
+
+    const auto venvDir = pyPath.parent_path().parent_path();
+    const auto libDir = venvDir / "lib";
+    if (std::filesystem::is_directory(libDir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(libDir, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const auto npDir = entry.path() / "site-packages" / "numpy";
+            if (std::filesystem::is_directory(npDir, ec)) return true;
+        }
+    }
+
+    int64_t mtimeKey = 0;
+    const auto cfgPath = venvDir / "pyvenv.cfg";
+    if (std::filesystem::is_regular_file(cfgPath, ec)) {
+        const auto ft = std::filesystem::last_write_time(cfgPath, ec);
+        if (!ec) {
+            mtimeKey = static_cast<int64_t>(ft.time_since_epoch().count());
+        }
+    }
+    const std::string cacheKey = envPython + "@" + std::to_string(mtimeKey);
+    static std::mutex s_cacheMu;
+    static std::unordered_map<std::string, bool> s_cache;
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMu);
+        auto it = s_cache.find(cacheKey);
+        if (it != s_cache.end()) return it->second;
+    }
+
+    bool ok = false;
+    posix_spawn_file_actions_t actions;
+    if (::posix_spawn_file_actions_init(&actions) == 0) {
+        ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        std::string arg0 = envPython;
+        std::string arg1 = "-c";
+        std::string arg2 = "import numpy";
+        char* argv[] = {arg0.data(), arg1.data(), arg2.data(), nullptr};
+        pid_t pid = -1;
+        if (::posix_spawnp(&pid, arg0.c_str(), &actions, nullptr, argv, environ) == 0 && pid > 0) {
+            int status = 0;
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        ::posix_spawn_file_actions_destroy(&actions);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMu);
+        s_cache[cacheKey] = ok;
+    }
+    return ok;
+}
+
+std::string normalizeOperatorPortType(const std::string& rawType, bool hasOptions) {
+    std::string tl = rawType;
+    std::transform(tl.begin(), tl.end(), tl.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (hasOptions || tl == "enum" || tl == "select") return "Enum";
+    if (tl == "int" || tl == "integer") return "Int";
+    if (tl == "float" || tl == "double" || tl == "number") return "Float";
+    if (tl == "bool" || tl == "boolean") return "Bool";
+    if (tl == "json" || tl == "object" || tl == "dict" || tl == "list" || tl == "array") {
+        return "Json";
+    }
+    if (tl == "modelref" || tl == "model" || tl == "model_ref") return "ModelRef";
+    return rawType.empty() ? "String" : rawType;
+}
+
+nlohmann::json buildPackOperatorDescriptor(const nlohmann::json& pack,
+                                           const nlohmann::json& op) {
+    const std::string opId = op.value("id", "");
+    const std::string packId = pack.value("id", "");
+    const std::string packName = pack.value("name", packId);
+    const std::string packVersion = pack.value("version", "");
+    const std::string opTask = op.value("task", "");
+    const bool isNative = op.value("native", false);
+
+    nlohmann::json inputPorts = nlohmann::json::array();
+    if (op.contains("inputs") && op["inputs"].is_array() && !op["inputs"].empty()) {
+        for (const auto& inp : op["inputs"]) {
+            if (!inp.is_object()) continue;
+            nlohmann::json port = inp;
+            if (!port.contains("name")) continue;
+            if (!port.contains("type")) port["type"] = "Frame";
+            if (!port.contains("label")) port["label"] = port["name"];
+            if (!port.contains("literal")) port["literal"] = false;
+            inputPorts.push_back(std::move(port));
+        }
+    }
+    if (inputPorts.empty()) {
+        inputPorts.push_back({
+            {"name", "frame"},
+            {"type", "Frame"},
+            {"label", "Frame"},
+            {"required", true},
+            {"literal", false},
+        });
+    }
+
+    bool hasModelPort = false;
+    if (op.contains("params") && op["params"].is_array()) {
+        for (const auto& param : op["params"]) {
+            if (!param.is_object()) continue;
+            const std::string pname = param.value("name", param.value("key", std::string()));
+            if (pname.empty()) continue;
+            if (pname == "model_id" || pname == "model") hasModelPort = true;
+            const bool hasOptions =
+                (param.contains("options") && param["options"].is_array()) ||
+                (param.contains("enum") && param["enum"].is_array());
+            const std::string normType =
+                normalizeOperatorPortType(param.value("type", "String"), hasOptions);
+            nlohmann::json ui = param.contains("ui") && param["ui"].is_object()
+                                    ? param["ui"]
+                                    : nlohmann::json::object();
+            if (param.contains("group") && param["group"].is_string()) {
+                ui["group"] = param["group"];
+            } else if (!ui.contains("group")) {
+                ui["group"] = "basic";
+            }
+            if (param.contains("step") && param["step"].is_number()) ui["step"] = param["step"];
+            if (param.contains("widget") && param["widget"].is_string()) {
+                ui["widget"] = param["widget"];
+            }
+            if (param.value("hotPatch", param.value("hot_patch", false))) {
+                ui["hotPatch"] = true;
+            }
+            if (param.contains("description") && param["description"].is_string()) {
+                ui["description"] = param["description"];
+            }
+            nlohmann::json valueSchema =
+                param.contains("valueSchema") && param["valueSchema"].is_object()
+                    ? param["valueSchema"]
+                    : nlohmann::json::object();
+            if (param.contains("min") && param["min"].is_number()) {
+                valueSchema["minimum"] = param["min"];
+            }
+            if (param.contains("minimum") && param["minimum"].is_number()) {
+                valueSchema["minimum"] = param["minimum"];
+            }
+            if (param.contains("max") && param["max"].is_number()) {
+                valueSchema["maximum"] = param["max"];
+            }
+            if (param.contains("maximum") && param["maximum"].is_number()) {
+                valueSchema["maximum"] = param["maximum"];
+            }
+            if (param.contains("options") && param["options"].is_array()) {
+                valueSchema["enum"] = param["options"];
+            } else if (param.contains("enum") && param["enum"].is_array()) {
+                valueSchema["enum"] = param["enum"];
+            }
+            std::string portType = normType;
+            if (normType == "ModelRef") {
+                portType = "String";
+                ui["widget"] = "model_select";
+                const std::string pTask = param.value("task", opTask);
+                if (!pTask.empty()) ui["task"] = pTask;
+                const std::string pPack =
+                    param.value("packId", param.value("pack_id", packId));
+                if (!pPack.empty()) ui["packId"] = pPack;
+            }
+            nlohmann::json port = {
+                {"name", pname},
+                {"type", portType},
+                {"label", param.value("label", pname)},
+                {"required", param.value("required", false)},
+                {"literal", true},
+            };
+            if (param.contains("defaultValue")) {
+                port["defaultValue"] = param["defaultValue"];
+            } else if (param.contains("default")) {
+                port["defaultValue"] = param["default"];
+            }
+            if (!valueSchema.empty()) port["valueSchema"] = std::move(valueSchema);
+            if (!ui.empty()) port["ui"] = std::move(ui);
+            inputPorts.push_back(std::move(port));
+        }
+    }
+
+    const auto manifest = pack.value("manifest", nlohmann::json::object());
+    const bool hasRecipes =
+        manifest.contains("recipes") && manifest["recipes"].is_array() &&
+        !manifest["recipes"].empty();
+    if (!hasModelPort && (op.contains("modelBinding") || hasRecipes)) {
+        nlohmann::json ui = {{"widget", "model_select"}, {"group", "basic"}};
+        if (!opTask.empty()) ui["task"] = opTask;
+        if (!packId.empty()) ui["packId"] = packId;
+        inputPorts.push_back({
+            {"name", "model_id"},
+            {"type", "String"},
+            {"label", "Model"},
+            {"required", false},
+            {"literal", true},
+            {"defaultValue", ""},
+            {"ui", std::move(ui)},
+        });
+    }
+
+    nlohmann::json outputPorts = nlohmann::json::array();
+    if (op.contains("outputs") && op["outputs"].is_array() && !op["outputs"].empty()) {
+        for (const auto& outp : op["outputs"]) {
+            if (!outp.is_object() || !outp.contains("name")) continue;
+            nlohmann::json port = outp;
+            if (!port.contains("type")) port["type"] = "Frame";
+            if (!port.contains("label")) port["label"] = port["name"];
+            outputPorts.push_back(std::move(port));
+        }
+    }
+    if (outputPorts.empty()) {
+        outputPorts.push_back({{"name", "frame"}, {"type", "Frame"}, {"label", "Frame"}});
+    }
+
+    nlohmann::json implSummary = nlohmann::json::array();
+    if (op.contains("implementations") && op["implementations"].is_array()) {
+        for (const auto& impl : op["implementations"]) {
+            if (!impl.is_object()) continue;
+            nlohmann::json item = {
+                {"backend", impl.value("backend", "")},
+                {"kind", impl.value("kind", "")},
+            };
+            if (impl.contains("symbol") && impl["symbol"].is_string()) {
+                item["symbol"] = impl["symbol"];
+            }
+            if (impl.contains("profiles") && impl["profiles"].is_array()) {
+                item["profiles"] = impl["profiles"];
+            }
+            if (impl.contains("acceptsFormats") && impl["acceptsFormats"].is_array()) {
+                item["acceptsFormats"] = impl["acceptsFormats"];
+            }
+            implSummary.push_back(std::move(item));
+        }
+    }
+
+    nlohmann::json out = {
+        {"typeId", opId},
+        {"displayName", op.value("name", opId)},
+        {"category", op.value("category", "ai_infer")},
+        {"runtime", isNative ? "cpp" : "python"},
+        {"description", op.value("description", "")},
+        {"spatialEffect", "none"},
+        {"packId", packId},
+        {"packName", packName},
+        {"packVersion", packVersion},
+        {"task", opTask},
+        {"inputPorts", std::move(inputPorts)},
+        {"outputPorts", std::move(outputPorts)},
+    };
+    if (!implSummary.empty()) {
+        out["implementations"] = std::move(implSummary);
+    }
+    return out;
+}
+
+void resolveModelIntoParams(const std::string& modelId,
+                            const nlohmann::json* binding,
+                            MetadataStore& store,
+                            nlohmann::json& execParams) {
+    if (modelId.empty()) return;
+    auto mdl = store.findModel(modelId);
+    if (!mdl) return;
+    execParams["model_id"] = modelId;
+    const std::string bindingRuntime =
+        (binding && binding->is_object()) ? binding->value("runtime", std::string()) : "";
+    std::string modelPath = mdl->value("filePath", "");
+    if (binding && binding->is_object() && binding->contains("inputs") &&
+        (*binding)["inputs"].is_object()) {
+        const auto& bInputs = (*binding)["inputs"];
+        if (bInputs.contains("model_path") && bInputs["model_path"].is_string()) {
+            auto val = resolveModelBindingToken(
+                bInputs["model_path"].get<std::string>(), *mdl, bindingRuntime);
+            if (val && val->is_string() && !val->get<std::string>().empty()) {
+                modelPath = val->get<std::string>();
+            }
+        }
+        for (const auto& [k, expr] : bInputs.items()) {
+            if (k == "model_path" || execParams.contains(k) || !expr.is_string()) continue;
+            auto val =
+                resolveModelBindingToken(expr.get<std::string>(), *mdl, bindingRuntime);
+            if (val) execParams[k] = *val;
+        }
+    }
+    execParams["model_path"] = modelPath;
+    execParams["model_labels"] = mdl->value("labels", nlohmann::json::array());
+    execParams["preprocess_contract"] = mdl->value("preprocessContract", nlohmann::json::object());
+    execParams["model_artifacts"] = mdl->value("artifacts", nlohmann::json::array());
+    execParams["model_task"] = mdl->value("task", "");
+    execParams["model_pack_id"] = mdl->value("packId", "");
+}
+
+std::string normalizeExecutionProfileBackend(const std::string& rawProfile) {
+    std::string p = rawProfile;
+    std::transform(p.begin(), p.end(), p.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (p == "nvidia_trt_fp16" || p == "nvidia_trt" || p == "trt" || p == "tensorrt") return "tensorrt";
+    if (p == "intel_ov" || p == "intel_ov_gpu" || p == "ov" || p == "openvino") return "openvino";
+    if (p == "cpu_ort" || p == "ort" || p == "onnxruntime") return "onnxruntime";
+    if (p == "python_debug" || p == "python" || p == "python_pytorch") return "python";
+    if (p == "auto_best" || p == "auto" || p.empty()) return "auto_best";
+    return p;
+}
+
+int defaultBackendPriority(const std::string& backend) {
+    std::string b = backend;
+    std::transform(b.begin(), b.end(), b.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (b.find("tensorrt") != std::string::npos || b == "trt") return 100;
+    if (b.find("openvino") != std::string::npos || b == "ov") return 90;
+    if (b.find("onnxruntime") != std::string::npos || b == "ort") return 80;
+    if (b.find("libtorch") != std::string::npos) return 70;
+    if (b.find("cpp") != std::string::npos || b.find("native") != std::string::npos) return 60;
+    if (b.find("python") != std::string::npos) return 40;
+    return 50;
+}
+
+struct SelectedImpl {
+    bool valid = false;
+    bool isNative = false;
+    std::string backend;
+    std::string symbol;
+    std::string entry;
+    std::string matchedArtifactFormat;
+    std::string matchedArtifactPath;
+    std::string defaultDevice;
+    std::string defaultPrecision;
+};
+
+SelectedImpl selectPackImplementation(
+    const nlohmann::json& opManifest,
+    const nlohmann::json* modelDoc,
+    const std::unordered_map<std::string, nlohmann::json>& workerOpsByTypeId,
+    const std::string& rawProfile) {
+    const std::string profile = rawProfile.empty() ? "auto_best" : rawProfile;
+    const std::string normProfile = normalizeExecutionProfileBackend(profile);
+    const bool explicitProfile = (normProfile != "auto_best");
+
+    std::unordered_map<std::string, std::string> artifactsByFormat;
+    if (modelDoc && modelDoc->contains("artifacts") && (*modelDoc)["artifacts"].is_array()) {
+        for (const auto& art : (*modelDoc)["artifacts"]) {
+            if (!art.is_object()) continue;
+            const std::string fmt = art.value("format", "");
+            const std::string path = art.value("path", "");
+            if (!fmt.empty() && !path.empty()) artifactsByFormat[fmt] = path;
+        }
+    }
+
+    auto formatMatchFor = [&](const nlohmann::json& impl) -> std::pair<std::string, std::string> {
+        if (!impl.contains("acceptsFormats") || !impl["acceptsFormats"].is_array()) {
+            return {"", ""};
+        }
+        for (const auto& fmtJ : impl["acceptsFormats"]) {
+            if (!fmtJ.is_string()) continue;
+            const std::string fmt = fmtJ.get<std::string>();
+            auto it = artifactsByFormat.find(fmt);
+            if (it != artifactsByFormat.end()) return {fmt, it->second};
+        }
+        return {"", ""};
+    };
+
+    SelectedImpl best;
+    int bestScore = -1000000;
+
+    if (opManifest.contains("implementations") && opManifest["implementations"].is_array()) {
+        for (const auto& impl : opManifest["implementations"]) {
+            if (!impl.is_object()) continue;
+            const std::string backend = impl.value("backend", "");
+            const std::string kind = impl.value("kind", "");
+            const std::string symbol = impl.value("symbol", "");
+            const std::string entry = impl.value("entry", "");
+            const bool isNative = (kind == "native_plugin");
+            if (isNative) {
+                if (symbol.empty()) continue;
+                if (!workerOpsByTypeId.empty() && !workerOpsByTypeId.contains(symbol)) continue;
+            } else if (kind == "python") {
+                if (entry.empty() && opManifest.value("entry", "").empty()) continue;
+            } else {
+                continue;
+            }
+
+            bool profileMatches = false;
+            const std::string normBackend = normalizeExecutionProfileBackend(backend);
+            if (explicitProfile) {
+                if (backend == profile || normBackend == normProfile) {
+                    profileMatches = true;
+                } else if (impl.contains("profiles") && impl["profiles"].is_array()) {
+                    for (const auto& pf : impl["profiles"]) {
+                        if (pf.is_string() && (pf.get<std::string>() == profile ||
+                                               normalizeExecutionProfileBackend(pf.get<std::string>()) == normProfile)) {
+                            profileMatches = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            const auto [matchedFmt, matchedPath] = formatMatchFor(impl);
+            int score = impl.value("priority", defaultBackendPriority(backend));
+            if (profileMatches) score += 10000;
+            if (!matchedFmt.empty()) score += 1000;
+
+            if (!best.valid || score > bestScore) {
+                bestScore = score;
+                best.valid = true;
+                best.isNative = isNative;
+                best.backend = backend.empty() ? (isNative ? "native" : "python") : backend;
+                best.symbol = symbol;
+                best.entry = entry.empty() ? opManifest.value("entry", "") : entry;
+                best.matchedArtifactFormat = matchedFmt;
+                best.matchedArtifactPath = matchedPath;
+                best.defaultDevice = impl.value("defaultDevice", "");
+                best.defaultPrecision = impl.value("defaultPrecision", "");
+            }
+        }
+    }
+
+    if (!best.valid) {
+        const std::string topEntry = opManifest.value("entry", "");
+        if (!topEntry.empty() && !opManifest.value("native", false) && !opManifest.value("builtin", false)) {
+            best.valid = true;
+            best.isNative = false;
+            best.backend = "python";
+            best.entry = topEntry;
+        }
+    }
+    return best;
+}
+
+nlohmann::json prepareDagForExecution(nlohmann::json dag,
+                                      MetadataStore& store,
+                                      const WorkerRecord* targetWorker = nullptr,
+                                      const std::string& executionProfile = "",
+                                      nlohmann::json* resolvedRoutesOut = nullptr) {
+    if (!dag.is_object()) return dag;
+    dag = applyModelMetadata(std::move(dag), store);
+
+    const std::string effectiveProfile =
+        !executionProfile.empty()
+            ? executionProfile
+            : dag.value("executionProfile", std::string("auto_best"));
+
+    std::unordered_map<std::string, nlohmann::json> workerOpsByTypeId;
+    if (targetWorker && targetWorker->operators.is_array()) {
+        for (const auto& wop : targetWorker->operators) {
+            if (!wop.is_object()) continue;
+            const std::string tid = wop.value("typeId", "");
+            if (!tid.empty()) workerOpsByTypeId[tid] = wop;
+        }
+    }
+
+    if (resolvedRoutesOut) *resolvedRoutesOut = nlohmann::json::array();
+
+    struct PackOpRef {
+        nlohmann::json pack;
+        nlohmann::json op;
+    };
+    std::unordered_map<std::string, PackOpRef> packOps;
+    for (const auto& pack : store.listPacks()) {
+        if (!pack.is_object() || !pack.value("enabled", true)) continue;
+        const auto manifest = pack.value("manifest", nlohmann::json::object());
+        if (!manifest.contains("operators") || !manifest["operators"].is_array()) continue;
+        for (const auto& op : manifest["operators"]) {
+            if (!op.is_object()) continue;
+            if (op.value("builtin", false)) continue;
+            const std::string opId = op.value("id", "");
+            if (opId.empty()) continue;
+            const bool hasEntry = !op.value("entry", "").empty() && !op.value("native", false);
+            const bool hasImpls = op.contains("implementations") &&
+                                  op["implementations"].is_array() &&
+                                  !op["implementations"].empty();
+            if (!hasEntry && !hasImpls) continue;
+            packOps[opId] = {pack, op};
+        }
+    }
+
+    auto compileNodeArray = [&](nlohmann::json& nodes) {
+        if (!nodes.is_array()) return;
+        for (auto& n : nodes) {
+            if (!n.is_object()) continue;
+            const std::string nodeId = n.value("id", "");
+            const std::string type = n.value("type", "");
+            auto it = packOps.find(type);
+            if (it != packOps.end()) {
+                const auto& packDoc = it->second.pack;
+                const auto& opManifest = it->second.op;
+                nlohmann::json execParams =
+                    (n.contains("inputs") && n["inputs"].is_object())
+                        ? n["inputs"]
+                        : nlohmann::json::object();
+                if (opManifest.contains("params") && opManifest["params"].is_array()) {
+                    for (const auto& param : opManifest["params"]) {
+                        if (!param.is_object()) continue;
+                        const std::string pname =
+                            param.value("name", param.value("key", std::string()));
+                        if (pname.empty() || execParams.contains(pname)) continue;
+                        if (param.contains("defaultValue")) {
+                            execParams[pname] = param["defaultValue"];
+                        } else if (param.contains("default")) {
+                            execParams[pname] = param["default"];
+                        }
+                    }
+                }
+                std::string modelId;
+                if (execParams.contains("model_id") && execParams["model_id"].is_string()) {
+                    modelId = execParams["model_id"].get<std::string>();
+                } else if (execParams.contains("model") && execParams["model"].is_string()) {
+                    modelId = execParams["model"].get<std::string>();
+                }
+                std::optional<nlohmann::json> modelOpt =
+                    modelId.empty() ? std::nullopt : store.findModel(modelId);
+                const nlohmann::json* modelPtr = modelOpt ? &(*modelOpt) : nullptr;
+
+                const SelectedImpl sel =
+                    selectPackImplementation(opManifest, modelPtr, workerOpsByTypeId, effectiveProfile);
+                if (!sel.valid) continue;
+
+                if (sel.isNative) {
+                    nlohmann::json nativeInputs = nlohmann::json::object();
+                    std::unordered_set<std::string> allowedPorts;
+                    auto wopIt = workerOpsByTypeId.find(sel.symbol);
+                    if (wopIt != workerOpsByTypeId.end() &&
+                        wopIt->second.contains("inputPorts") &&
+                        wopIt->second["inputPorts"].is_array()) {
+                        for (const auto& wp : wopIt->second["inputPorts"]) {
+                            if (wp.is_object() && wp.contains("name") && wp["name"].is_string()) {
+                                allowedPorts.insert(wp["name"].get<std::string>());
+                            }
+                        }
+                    }
+                    auto putIfAllowed = [&](const std::string& k, const nlohmann::json& v) {
+                        if (allowedPorts.empty() || allowedPorts.contains(k)) {
+                            nativeInputs[k] = v;
+                        }
+                    };
+                    for (const auto& [k, v] : execParams.items()) {
+                        putIfAllowed(k, v);
+                    }
+                    if (!sel.matchedArtifactPath.empty()) {
+                        putIfAllowed("model_path", sel.matchedArtifactPath);
+                    } else if (modelPtr && !modelPtr->value("filePath", "").empty()) {
+                        putIfAllowed("model_path", modelPtr->value("filePath", ""));
+                    }
+                    if (!sel.defaultDevice.empty() && !nativeInputs.contains("device")) {
+                        putIfAllowed("device", sel.defaultDevice);
+                    }
+                    if (!sel.defaultPrecision.empty() && !nativeInputs.contains("precision")) {
+                        putIfAllowed("precision", sel.defaultPrecision);
+                    }
+                    n["type"] = sel.symbol;
+                    n["inputs"] = std::move(nativeInputs);
+                    if (resolvedRoutesOut) {
+                        resolvedRoutesOut->push_back({
+                            {"nodeId", nodeId},
+                            {"logicalType", type},
+                            {"resolvedType", sel.symbol},
+                            {"backend", sel.backend},
+                            {"profile", effectiveProfile},
+                            {"artifactFormat", sel.matchedArtifactFormat},
+                        });
+                    }
+                    continue;
+                }
+
+                // Python implementation path (compile to python.custom_op)
+                const std::string installDir = packDoc.value("installDir", "");
+                const std::string entryRel = sel.entry;
+                std::string filePart = entryRel;
+                std::string symbolSuffix;
+                const size_t colon = entryRel.rfind(':');
+                if (colon != std::string::npos && colon + 1 < entryRel.size()) {
+                    const std::string maybeSym = entryRel.substr(colon + 1);
+                    static const std::regex kIdentRe("^[A-Za-z_][A-Za-z0-9_]*$");
+                    if (std::regex_match(maybeSym, kIdentRe)) {
+                        filePart = entryRel.substr(0, colon);
+                        symbolSuffix = ":" + maybeSym;
+                    }
+                }
+                std::string absEntry = entryRel;
+                if (!installDir.empty() && !filePart.empty()) {
+                    const std::filesystem::path candidate =
+                        std::filesystem::path(installDir) / filePart;
+                    if (isPathContainedIn(candidate, installDir)) {
+                        std::error_code ec;
+                        const auto canon = std::filesystem::weakly_canonical(candidate, ec);
+                        absEntry = (ec ? candidate : canon).string() + symbolSuffix;
+                    }
+                }
+                const nlohmann::json* bindingPtr =
+                    (opManifest.contains("modelBinding") && opManifest["modelBinding"].is_object())
+                        ? &opManifest["modelBinding"]
+                        : nullptr;
+                if (!modelId.empty()) {
+                    resolveModelIntoParams(modelId, bindingPtr, store, execParams);
+                }
+                if (!sel.matchedArtifactPath.empty()) {
+                    execParams["model_path"] = sel.matchedArtifactPath;
+                }
+                if (!installDir.empty()) execParams["pack_dir"] = installDir;
+                execParams["operator_entry"] = absEntry;
+
+                const std::string envStatus = packDoc.value("envStatus", "");
+                const std::string envPython = packDoc.value("envPython", "");
+                if (envStatus == "ready" && !envPython.empty() && venvSupportsNumpy(envPython)) {
+                    execParams["python_bin"] = envPython;
+                }
+
+                const auto defaults = opManifest.value("defaults", nlohmann::json::object());
+                int timeoutMs = defaults.value("timeout_ms", 5000);
+                if (execParams.contains("timeout_ms") && execParams["timeout_ms"].is_number()) {
+                    timeoutMs = execParams["timeout_ms"].get<int>();
+                }
+                int maxInputs = defaults.value("max_inputs", 1);
+                if (execParams.contains("max_inputs") && execParams["max_inputs"].is_number()) {
+                    maxInputs = execParams["max_inputs"].get<int>();
+                }
+                n["type"] = "python.custom_op";
+                n["inputs"] = {
+                    {"operator", type},
+                    {"timeout_ms", timeoutMs},
+                    {"max_inputs", maxInputs},
+                    {"params", std::move(execParams)},
+                };
+                if (resolvedRoutesOut) {
+                    resolvedRoutesOut->push_back({
+                        {"nodeId", nodeId},
+                        {"logicalType", type},
+                        {"resolvedType", "python.custom_op"},
+                        {"backend", sel.backend},
+                        {"profile", effectiveProfile},
+                        {"artifactFormat", sel.matchedArtifactFormat},
+                    });
+                }
+            } else if (type == "python.custom_op" || type == "python.sandbox_op") {
+                if (!n.contains("inputs") || !n["inputs"].is_object()) continue;
+                auto& in = n["inputs"];
+                nlohmann::json params =
+                    (in.contains("params") && in["params"].is_object())
+                        ? in["params"]
+                        : nlohmann::json::object();
+                std::string modelId;
+                if (params.contains("model_id") && params["model_id"].is_string()) {
+                    modelId = params["model_id"].get<std::string>();
+                } else if (in.contains("model_id") && in["model_id"].is_string()) {
+                    modelId = in["model_id"].get<std::string>();
+                }
+                if (!modelId.empty()) {
+                    resolveModelIntoParams(modelId, nullptr, store, params);
+                    in["params"] = std::move(params);
+                }
+            }
+        }
+    };
+
+    if (dag.contains("nodes")) compileNodeArray(dag["nodes"]);
+    if (dag.contains("groups") && dag["groups"].is_object()) {
+        for (auto& [_, def] : dag["groups"].items()) {
+            if (def.is_object() && def.contains("nodes")) compileNodeArray(def["nodes"]);
+        }
+    }
+    return injectCustomOperators(std::move(dag), store);
 }
 
 // Backward compatibility for datasets created before dataset versions existed:
@@ -800,6 +1534,8 @@ bool ControlPlaneServer::start(std::string& errorOut) {
                             (std::filesystem::path(m_cfg.dataDir) / "hard_examples").string(),
                             (std::filesystem::path(m_cfg.dataDir) / "datasets").string(),
                             (std::filesystem::path(m_cfg.dataDir) / "training_jobs").string(),
+                            (std::filesystem::path(m_cfg.dataDir) / "packs").string(),
+                            (std::filesystem::path(m_cfg.dataDir) / "venvs").string(),
                             m_cfg.mediaStorageDir}) {
         std::filesystem::create_directories(dir, dirEc);
         if (dirEc) {
@@ -811,6 +1547,7 @@ bool ControlPlaneServer::start(std::string& errorOut) {
     if (!m_store.init(m_cfg.adminUser, m_cfg.adminPassword, errorOut, m_cfg.credentialKeyPath)) {
         return false;
     }
+    syncEnvPacks();
     loadFramedagRuntimeConfig();
     m_jwtKey = framedag_auth::Ed25519KeyPair::loadOrGenerate(m_cfg.jwtKeyPath);
     if (m_mediaUrlSecret.empty()) m_mediaUrlSecret = framedag_auth::randomHex(24);
@@ -1096,7 +1833,7 @@ void ControlPlaneServer::stop() {
     m_ioc.reset();
 }
 
-std::string ControlPlaneServer::trainerBinaryPath(const std::string& requestedRuntime) const {
+std::string ControlPlaneServer::trainerBinaryPath(const std::string& requestedRuntime) {
     const char* env = std::getenv("FRAMEDAG_TRAINER_BIN");
     if (env && *env) return env;
     struct TrainerEntry {
@@ -1105,16 +1842,51 @@ std::string ControlPlaneServer::trainerBinaryPath(const std::string& requestedRu
         std::string binary;
     };
     std::vector<TrainerEntry> trainers;
+    std::unordered_set<std::string> seenPackIds;
+    auto collectFromManifest = [&](const std::filesystem::path& packDir,
+                                   const nlohmann::json& manifest) {
+        if (packDir.empty() || !manifest.is_object()) return;
+        if (manifest.contains("trainer") && manifest["trainer"].is_object()) {
+            const auto& trainer = manifest["trainer"];
+            const std::string binaryRel = trainer.value("binary", std::string());
+            if (!binaryRel.empty()) {
+                const std::filesystem::path binary =
+                    packDir / "build" / std::filesystem::path(binaryRel);
+                if (isPathContainedIn(binary, packDir)) {
+                    trainers.push_back({trainer.value("runtime", std::string()),
+                                        trainer.value("framework", std::string()),
+                                        binary.string()});
+                }
+            }
+        }
+        if (manifest.contains("recipes") && manifest["recipes"].is_array()) {
+            for (const auto& rec : manifest["recipes"]) {
+                if (!rec.is_object()) continue;
+                const std::string binaryRel = rec.value("binary", std::string());
+                if (binaryRel.empty()) continue;
+                const std::filesystem::path binary =
+                    packDir / "build" / std::filesystem::path(binaryRel);
+                if (isPathContainedIn(binary, packDir)) {
+                    trainers.push_back({rec.value("runtime", std::string()),
+                                        rec.value("framework", std::string()),
+                                        binary.string()});
+                }
+            }
+        }
+    };
+    for (const auto& pack : m_store.listPacks()) {
+        if (!pack.is_object()) continue;
+        const std::string pid = pack.value("id", "");
+        if (!pid.empty()) seenPackIds.insert(pid);
+        if (!pack.value("enabled", true)) continue;
+        if (pack.contains("manifest")) {
+            collectFromManifest(pack.value("installDir", ""), pack["manifest"]);
+        }
+    }
     for (const auto& doc : loadPackManifestDocs()) {
-        if (!doc.json.contains("trainer") || !doc.json["trainer"].is_object()) continue;
-        const auto& trainer = doc.json["trainer"];
-        const std::string binaryRel = trainer.value("binary", std::string());
-        if (binaryRel.empty()) continue;
-        const std::filesystem::path binary =
-            doc.packDir / "build" / std::filesystem::path(binaryRel);
-        trainers.push_back({trainer.value("runtime", std::string()),
-                            trainer.value("framework", std::string()),
-                            binary.string()});
+        const std::string pid = doc.json.value("id", "");
+        if (!pid.empty() && seenPackIds.count(pid)) continue;
+        collectFromManifest(doc.packDir, doc.json);
     }
     if (!trainers.empty()) {
         const TrainerEntry* chosen = nullptr;
@@ -1178,16 +1950,327 @@ std::string resolvePythonTrainerRunner() {
                                "FRAMEDAG_PYTHON_TRAINER_RUNNER");
 }
 
+std::string resolvePythonEnvManager() {
+    return findRepoFileUpwards("python_sandbox/framedag_sandbox/env_manager.py",
+                               "FRAMEDAG_ENV_MANAGER");
+}
+
+std::string resolveDatasetImporter() {
+    return findRepoFileUpwards("python_sandbox/framedag_sandbox/dataset_importer.py",
+                               "FRAMEDAG_DATASET_IMPORTER");
+}
+
+std::string resolvePythonSdkDir() {
+    return findRepoFileUpwards("sdk/python", "FRAMEDAG_PYTHON_SDK_DIR");
+}
+
+std::string resolvePythonSandboxDir() {
+    return findRepoFileUpwards("python_sandbox", "FRAMEDAG_PYTHON_SANDBOX_DIR");
+}
+
 std::string resolvePythonInterpreter() {
     const char* env = std::getenv("FRAMEDAG_PYTHON_BIN");
     if (env && *env) return env;
-    std::error_code ec;
-    if (std::filesystem::exists("/opt/framedag-python/bin/python", ec)) {
+    if (::access("/opt/framedag-python/bin/python", X_OK) == 0) {
         return "/opt/framedag-python/bin/python";
     }
-    return "python3";
+    const char* pathEnv = std::getenv("PATH");
+    if (pathEnv && *pathEnv) {
+        std::string_view remaining(pathEnv);
+        while (!remaining.empty()) {
+            const size_t sep = remaining.find(':');
+            const std::string_view dir =
+                remaining.substr(0, sep == std::string_view::npos ? remaining.size() : sep);
+            if (!dir.empty()) {
+                const auto candidate = std::filesystem::path(dir) / "python3";
+                if (::access(candidate.c_str(), X_OK) == 0) {
+                    return candidate.string();
+                }
+            }
+            if (sep == std::string_view::npos) break;
+            remaining.remove_prefix(sep + 1);
+        }
+    }
+    return "/usr/bin/python3";
+}
+
+bool runCommandCapture(const std::vector<std::string>& argvStorage,
+                       std::string& stdoutOut,
+                       std::string& stderrOut,
+                       int& exitCodeOut) {
+    stdoutOut.clear();
+    stderrOut.clear();
+    exitCodeOut = -1;
+    if (argvStorage.empty()) {
+        stderrOut = "empty command";
+        return false;
+    }
+    int outPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    if (::pipe(outPipe) != 0) {
+        stderrOut = std::string("pipe failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (::pipe(errPipe) != 0) {
+        const int saved = errno;
+        ::close(outPipe[0]);
+        ::close(outPipe[1]);
+        stderrOut = std::string("pipe failed: ") + std::strerror(saved);
+        return false;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
+    posix_spawn_file_actions_addclose(&actions, outPipe[1]);
+    posix_spawn_file_actions_addclose(&actions, errPipe[0]);
+    posix_spawn_file_actions_addclose(&actions, errPipe[1]);
+    std::vector<char*> argv;
+    argv.reserve(argvStorage.size() + 1);
+    for (const auto& arg : argvStorage) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = -1;
+    const int rc = ::posix_spawnp(&pid, argvStorage[0].c_str(), &actions, nullptr,
+                                  argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(outPipe[1]);
+    ::close(errPipe[1]);
+    if (rc != 0) {
+        ::close(outPipe[0]);
+        ::close(errPipe[0]);
+        stderrOut = std::string("posix_spawnp failed: ") + std::strerror(rc);
+        return false;
+    }
+
+    struct pollfd fds[2];
+    fds[0].fd = outPipe[0];
+    fds[0].events = POLLIN;
+    fds[1].fd = errPipe[0];
+    fds[1].events = POLLIN;
+    int openFds = 2;
+    char buf[8192];
+    while (openFds > 0) {
+        const int pr = ::poll(fds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (fds[i].fd < 0) continue;
+            if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+                if (n > 0) {
+                    if (i == 0) {
+                        stdoutOut.append(buf, static_cast<size_t>(n));
+                    } else {
+                        stderrOut.append(buf, static_cast<size_t>(n));
+                    }
+                } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                    ::close(fds[i].fd);
+                    fds[i].fd = -1;
+                    --openFds;
+                }
+            }
+        }
+    }
+    if (fds[0].fd >= 0) ::close(fds[0].fd);
+    if (fds[1].fd >= 0) ::close(fds[1].fd);
+
+    int status = 0;
+    pid_t wr = -1;
+    do {
+        wr = ::waitpid(pid, &status, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr == pid) {
+        if (WIFEXITED(status)) {
+            exitCodeOut = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            exitCodeOut = 128 + WTERMSIG(status);
+        }
+    }
+    return true;
+}
+
+bool packHasPythonRuntime(const nlohmann::json& manifest) {
+    if (!manifest.is_object()) return false;
+    if (manifest.contains("runtimeEnv") && manifest["runtimeEnv"].is_object() &&
+        manifest["runtimeEnv"].contains("python") && manifest["runtimeEnv"]["python"].is_object()) {
+        return true;
+    }
+    if (manifest.contains("python") && manifest["python"].is_object()) {
+        return true;
+    }
+    if (manifest.contains("recipes") && manifest["recipes"].is_array()) {
+        for (const auto& rec : manifest["recipes"]) {
+            if (rec.is_object() && !rec.value("entry", "").empty()) return true;
+        }
+    }
+    return false;
+}
+
+void probePackEnvStatus(const std::filesystem::path& packDir,
+                        const std::filesystem::path& venvRoot,
+                        std::string& envHashOut,
+                        std::string& envStatusOut,
+                        std::string& envPythonOut) {
+    envHashOut.clear();
+    envStatusOut = "not_built";
+    envPythonOut.clear();
+    const std::string envMgr = resolvePythonEnvManager();
+    if (envMgr.empty()) return;
+    const std::string pyBin = resolvePythonInterpreter();
+    std::string stdoutStr;
+    std::string stderrStr;
+    int exitCode = -1;
+    if (!runCommandCapture({pyBin, envMgr, "status", "--pack-dir", packDir.string(),
+                            "--venv-root", venvRoot.string(), "--base-python", pyBin},
+                           stdoutStr, stderrStr, exitCode)) {
+        return;
+    }
+    if (exitCode != 0) return;
+    auto res = nlohmann::json::parse(stdoutStr, nullptr, false);
+    if (res.is_discarded() || !res.is_object() || !res.value("ok", false)) return;
+    envHashOut = res.value("envHash", "");
+    envStatusOut = res.value("status", "not_built");
+    envPythonOut = res.value("pythonPath", "");
+}
+
+std::string lastJsonObjectLine(const std::string& text) {
+    size_t end = text.size();
+    while (end > 0) {
+        while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r' ||
+                           text[end - 1] == ' ' || text[end - 1] == '\t')) {
+            --end;
+        }
+        if (end == 0) break;
+        size_t start = text.rfind('\n', end - 1);
+        start = (start == std::string::npos) ? 0 : start + 1;
+        std::string line = text.substr(start, end - start);
+        if (!line.empty() && line.front() == '{') return line;
+        if (start == 0) break;
+        end = start - 1;
+    }
+    return text;
 }
 } // namespace
+
+void ControlPlaneServer::syncEnvPacks() {
+    const auto docs = loadPackManifestDocs();
+    if (docs.empty()) return;
+    const auto venvRoot = std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "venvs");
+    for (const auto& doc : docs) {
+        const std::string id = doc.json.value("id", "");
+        if (id.empty()) continue;
+        auto existing = m_store.findPack(id);
+        bool enabled = existing ? existing->value("enabled", true) : true;
+        int64_t createdAt = existing ? existing->value<int64_t>("createdAt", nowMs()) : nowMs();
+        std::string envHash;
+        std::string envStatus = "none";
+        std::string envPython;
+        if (packHasPythonRuntime(doc.json)) {
+            probePackEnvStatus(doc.packDir, venvRoot, envHash, envStatus, envPython);
+        }
+        nlohmann::json packDoc = {
+            {"id", id},
+            {"name", doc.json.value("name", id)},
+            {"version", doc.json.value("version", "0.1.0")},
+            {"description", doc.json.value("description", "")},
+            {"license", doc.json.value("license", "")},
+            {"sourceType", "env"},
+            {"sourceRef", doc.path.string()},
+            {"installDir", doc.packDir.string()},
+            {"manifest", doc.json},
+            {"envHash", envHash},
+            {"envStatus", envStatus},
+            {"envPython", envPython},
+            {"envError", ""},
+            {"enabled", enabled},
+            {"readOnly", true},
+            {"createdAt", createdAt},
+        };
+        if (!m_store.upsertPack(packDoc)) {
+            spdlog::warn("Failed to sync env pack {}", id);
+        }
+    }
+}
+
+bool ControlPlaneServer::syncPackEnvironment(const std::string& packId,
+                                             bool force,
+                                             nlohmann::json& packOut,
+                                             std::string& errorOut) {
+    errorOut.clear();
+    auto packOpt = m_store.findPack(packId);
+    if (!packOpt) {
+        errorOut = "pack_not_found";
+        return false;
+    }
+    const auto manifest = (*packOpt).value("manifest", nlohmann::json::object());
+    if (!packHasPythonRuntime(manifest)) {
+        (void)m_store.updatePackEnv(packId, "", "none", "", "");
+        auto refreshed = m_store.findPack(packId);
+        packOut = refreshed ? *refreshed : *packOpt;
+        return true;
+    }
+    const std::string envMgr = resolvePythonEnvManager();
+    if (envMgr.empty()) {
+        errorOut = "env_manager.py not found (set FRAMEDAG_ENV_MANAGER)";
+        (void)m_store.updatePackEnv(packId, packOpt->value("envHash", ""), "error", "", errorOut);
+        auto refreshed = m_store.findPack(packId);
+        packOut = refreshed ? *refreshed : *packOpt;
+        return false;
+    }
+    const std::string pyBin = resolvePythonInterpreter();
+    const std::string sdkDir = resolvePythonSdkDir();
+    const std::string sandboxDir = resolvePythonSandboxDir();
+    const std::filesystem::path installDir = packOpt->value("installDir", "");
+    const auto venvRoot = std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "venvs");
+    std::vector<std::string> argv = {
+        pyBin,         envMgr,          "ensure",
+        "--pack-dir",  installDir.string(),
+        "--venv-root", venvRoot.string(),
+        "--sdk-dir",   sdkDir,
+        "--sandbox-dir", sandboxDir,
+        "--base-python", pyBin,
+    };
+    if (force) argv.push_back("--force");
+    std::string stdoutStr;
+    std::string stderrStr;
+    int exitCode = -1;
+    if (!runCommandCapture(argv, stdoutStr, stderrStr, exitCode)) {
+        errorOut = stderrStr.empty() ? "failed to run env_manager.py" : stderrStr;
+        (void)m_store.updatePackEnv(packId, packOpt->value("envHash", ""), "error", "", errorOut);
+        auto refreshed = m_store.findPack(packId);
+        packOut = refreshed ? *refreshed : *packOpt;
+        return false;
+    }
+    auto res = nlohmann::json::parse(lastJsonObjectLine(stdoutStr), nullptr, false);
+    if (exitCode == 0 && !res.is_discarded() && res.is_object() && res.value("ok", false)) {
+        const std::string envHash = res.value("envHash", "");
+        const std::string envPython = res.value("pythonPath", "");
+        (void)m_store.updatePackEnv(packId, envHash, "ready", envPython, "");
+        auto refreshed = m_store.findPack(packId);
+        packOut = refreshed ? *refreshed : *packOpt;
+        return true;
+    }
+    if (!res.is_discarded() && res.is_object() && res.contains("error") &&
+        res["error"].is_string()) {
+        errorOut = res["error"].get<std::string>();
+    } else if (!stderrStr.empty()) {
+        errorOut = stderrStr;
+    } else if (!stdoutStr.empty()) {
+        errorOut = stdoutStr;
+    } else {
+        errorOut = "env_manager exited with code " + std::to_string(exitCode);
+    }
+    const std::string envHash = (!res.is_discarded() && res.is_object())
+                                    ? res.value("envHash", packOpt->value("envHash", ""))
+                                    : packOpt->value("envHash", "");
+    (void)m_store.updatePackEnv(packId, envHash, "error", "", errorOut);
+    auto refreshed = m_store.findPack(packId);
+    packOut = refreshed ? *refreshed : *packOpt;
+    return false;
+}
 
 bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
                                               pid_t& pidOut,
@@ -1204,9 +2287,64 @@ bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
         errorOut = "job.json is missing";
         return false;
     }
+    const auto jobFileJson = readJsonObjectFile(jobFile);
+    const std::string packId = jobFileJson.value("packId", job.value("packId", std::string()));
+    const std::string packDir = jobFileJson.value("packDir", std::string());
+    const std::string recipeEntry = jobFileJson.value("recipeEntry", std::string());
+    const std::string recipeBinary = jobFileJson.value("recipeBinary", std::string());
     const bool pythonAlgorithm = !job.value("algorithmId", "").empty();
     std::vector<std::string> argvStorage;
-    if (pythonAlgorithm) {
+    if (!recipeEntry.empty()) {
+        const std::string runner = resolvePythonTrainerRunner();
+        if (runner.empty()) {
+            errorOut =
+                "python trainer runner not found (set FRAMEDAG_PYTHON_TRAINER_RUNNER)";
+            return false;
+        }
+        std::string pythonBin;
+        if (!packId.empty()) {
+            auto packOpt = m_store.findPack(packId);
+            if (packOpt) {
+                const std::string envStatus = packOpt->value("envStatus", "");
+                const std::string envPython = packOpt->value("envPython", "");
+                if (envStatus == "ready" && !envPython.empty() &&
+                    std::filesystem::exists(envPython, ec)) {
+                    pythonBin = envPython;
+                } else {
+                    nlohmann::json syncedPack;
+                    std::string envErr;
+                    if (!syncPackEnvironment(packId, false, syncedPack, envErr)) {
+                        errorOut = "pack environment sync failed: " + envErr;
+                        return false;
+                    }
+                    const std::string syncedPy = syncedPack.value("envPython", "");
+                    if (!syncedPy.empty() && std::filesystem::exists(syncedPy, ec)) {
+                        pythonBin = syncedPy;
+                    }
+                }
+            }
+        }
+        if (pythonBin.empty()) pythonBin = resolvePythonInterpreter();
+        argvStorage = {pythonBin, runner, "--job-file", jobFile.string()};
+    } else if (!recipeBinary.empty()) {
+        std::string trainer;
+        if (!packDir.empty()) {
+            const std::filesystem::path candidate =
+                std::filesystem::path(packDir) / "build" / std::filesystem::path(recipeBinary);
+            if (isPathContainedIn(candidate, packDir) && std::filesystem::exists(candidate, ec)) {
+                trainer = candidate.string();
+            }
+        }
+        if (trainer.empty()) {
+            std::string requestedRuntime = job.value("trainerRuntime", std::string());
+            trainer = trainerBinaryPath(requestedRuntime);
+        }
+        if (trainer.empty() || !std::filesystem::exists(trainer, ec)) {
+            errorOut = "recipe trainer binary not found: " + recipeBinary;
+            return false;
+        }
+        argvStorage = {trainer, "--job-file", jobFile.string()};
+    } else if (pythonAlgorithm) {
         const std::string runner = resolvePythonTrainerRunner();
         if (runner.empty()) {
             errorOut =
@@ -1246,8 +2384,8 @@ bool ControlPlaneServer::startTrainingProcess(const nlohmann::json& job,
     for (auto& arg : argvStorage) argv.push_back(arg.data());
     argv.push_back(nullptr);
     pid_t pid = -1;
-    const int rc = ::posix_spawn(&pid, argvStorage[0].c_str(), &actions, nullptr,
-                                 argv.data(), environ);
+    const int rc = ::posix_spawnp(&pid, argvStorage[0].c_str(), &actions, nullptr,
+                                  argv.data(), environ);
     posix_spawn_file_actions_destroy(&actions);
     ::close(logFd);
     if (rc != 0) {
@@ -1288,6 +2426,12 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
             const auto result = readJsonObjectFile(dir / "result.json");
             const auto progress = readJsonObjectFile(dir / "progress.json");
             if (!progress.empty()) job["progress"] = progress;
+            if (result.contains("checkpoints") && result["checkpoints"].is_array()) {
+                job["checkpoints"] = result["checkpoints"];
+            } else {
+                const auto ckpts = readJsonArrayFile(dir / "checkpoints.json");
+                if (!ckpts.empty()) job["checkpoints"] = ckpts;
+            }
             const bool ok = result.value("ok", false);
             bool cancelled = cancelRequested || result.value("cancelled", false);
             if (WIFEXITED(waitStatus) && WEXITSTATUS(waitStatus) == 3) cancelled = true;
@@ -1306,6 +2450,12 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                         bytes.assign(std::istreambuf_iterator<char>(ifs),
                                      std::istreambuf_iterator<char>());
                     }
+                    const std::string task =
+                        model.value("task", job.value("task", std::string("classification")));
+                    const std::string packId =
+                        model.value("packId", job.value("packId", std::string()));
+                    const std::string recipeId =
+                        model.value("recipeId", job.value("recipeId", std::string()));
                     const std::string runtime = model.value("runtime", "libtorch");
                     const std::string framework = model.value("framework", runtime);
                     const std::string precision = model.value("precision", "fp32");
@@ -1315,34 +2465,68 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                     std::string familyId = model.value("familyId", modelName);
                     if (familyId.empty()) familyId = modelName.empty() ? modelId : modelName;
                     const int versionSeq = m_store.nextModelVersionSeq(familyId);
+                    nlohmann::json inputShapes = nlohmann::json::array();
+                    if (model.contains("inputShapes") && model["inputShapes"].is_array()) {
+                        inputShapes = model["inputShapes"];
+                    } else if (model.contains("inputSize") && model["inputSize"].is_number()) {
+                        const int sz = model.value("inputSize", 32);
+                        inputShapes = nlohmann::json::array({nlohmann::json::array({1, 3, sz, sz})});
+                    } else if (task == "classification") {
+                        inputShapes = nlohmann::json::array({nlohmann::json::array({1, 3, 32, 32})});
+                    }
+                    nlohmann::json outputShapes = nlohmann::json::array();
+                    if (model.contains("outputShapes") && model["outputShapes"].is_array()) {
+                        outputShapes = model["outputShapes"];
+                    } else if (model.contains("numClasses") && model["numClasses"].is_number()) {
+                        const int nc = model.value("numClasses", 2);
+                        outputShapes = nlohmann::json::array({nlohmann::json::array({1, nc})});
+                    } else if (task == "classification") {
+                        outputShapes = nlohmann::json::array({nlohmann::json::array({1, 2})});
+                    }
+                    const std::string defaultArch =
+                        !recipeId.empty()
+                            ? recipeId
+                            : (!job.value("algorithmId", "").empty()
+                                   ? job.value("algorithmId", "")
+                                   : std::string("small_cnn_classifier"));
+                    nlohmann::json artifacts =
+                        (model.contains("artifacts") && model["artifacts"].is_array())
+                            ? model["artifacts"]
+                            : nlohmann::json::array();
+                    nlohmann::json preprocessContract =
+                        (model.contains("preprocessContract") &&
+                         model["preprocessContract"].is_object())
+                            ? model["preprocessContract"]
+                            : nlohmann::json::object();
+                    nlohmann::json backendOptions = {
+                        {"architecture", model.value("architecture", defaultArch)},
+                        {"manifestPath", model.value("manifestPath", "")},
+                        {"trainingJobId", jobId},
+                        {"datasetId", job.value("datasetId", "")},
+                        {"datasetVersionId", job.value("datasetVersionId", "")},
+                        {"algorithmId", job.value("algorithmId", "")},
+                        {"algorithmVersion", job.value("algorithmVersion", "")},
+                        {"packId", packId},
+                        {"recipeId", recipeId},
+                    };
+                    if (model.contains("inputSize")) backendOptions["inputSize"] = model["inputSize"];
+                    if (model.contains("numClasses")) backendOptions["numClasses"] = model["numClasses"];
                     nlohmann::json modelDoc = {
                         {"id", modelId},
                         {"name", modelName},
                         {"version", "v" + std::to_string(versionSeq)},
-                        {"task", model.value("task", "classification")},
+                        {"task", task},
                         {"framework", framework},
                         {"filePath", modelPath},
                         {"sha256", sha},
                         {"sizeBytes", bytes.size()},
-                        {"inputShapes", nlohmann::json::array({nlohmann::json::array(
-                             {1, 3, model.value("inputSize", 32), model.value("inputSize", 32)})})},
-                        {"outputShapes", nlohmann::json::array({nlohmann::json::array(
-                             {1, model.value("numClasses", 2)})})},
+                        {"inputShapes", inputShapes},
+                        {"outputShapes", outputShapes},
                         {"labels", model.value("labels", nlohmann::json::array())},
                         {"runtime", runtime},
                         {"device", model.value("device", "cpu")},
                         {"precision", precision},
-                        {"backendOptions", {
-                            {"architecture", model.value("architecture", "small_cnn_classifier")},
-                            {"inputSize", model.value("inputSize", 32)},
-                            {"numClasses", model.value("numClasses", 2)},
-                            {"manifestPath", model.value("manifestPath", "")},
-                            {"trainingJobId", jobId},
-                            {"datasetId", job.value("datasetId", "")},
-                            {"datasetVersionId", job.value("datasetVersionId", "")},
-                            {"algorithmId", job.value("algorithmId", "")},
-                            {"algorithmVersion", job.value("algorithmVersion", "")},
-                        }},
+                        {"backendOptions", backendOptions},
                         {"cacheKey", runtime + ":" + sha.substr(0, 16)},
                         {"createdAt", finishedAt},
                         {"familyId", familyId},
@@ -1352,6 +2536,10 @@ void ControlPlaneServer::trainingMonitorLoop(std::stop_token st) {
                         {"trainingJobId", jobId},
                         {"datasetId", job.value("datasetId", "")},
                         {"datasetVersionId", job.value("datasetVersionId", "")},
+                        {"packId", packId},
+                        {"recipeId", recipeId},
+                        {"artifacts", artifacts},
+                        {"preprocessContract", preprocessContract},
                     };
                     if (!m_store.insertModel(modelDoc)) {
                         job["status"] = "failed";
@@ -1775,7 +2963,9 @@ void ControlPlaneServer::runEvaluation(const std::string& evalId) {
             dag = (*pipe)["dag"];
         }
         const std::string dagJson =
-            injectCustomOperators(applyModelMetadata(dag, m_store), m_store).dump();
+            prepareDagForExecution(dag, m_store, p ? &(*p) : nullptr,
+                                   dag.value("executionProfile", std::string("auto_best")))
+                .dump();
         const auto labelsJson = dsVersion->value("labels", nlohmann::json::array());
         std::vector<std::string> labels;
         for (const auto& l : labelsJson) {
@@ -3649,6 +4839,7 @@ void ControlPlaneServer::handleConnection(tcp::socket socket) {
 
         if (handleAccountAdminRoutes(ctx)) return;
         if (handleSettingsRoutes(ctx)) return;
+        if (handlePackRoutes(ctx)) return;
         if (handleModelRoutes(ctx)) return;
         if (handlePipelineRoutes(ctx)) return;
         if (handleDatasetRoutes(ctx)) return;
@@ -4101,19 +5292,76 @@ bool ControlPlaneServer::handleAccountAdminRoutes(RequestContext& rc) {
     if (rc.req.method() == http::verb::get && rc.path == "/v1/operators") {
         if (!rc.requireScope("pipelines:read")) return true;
         nlohmann::json ops = nlohmann::json::array();
-        std::unordered_map<std::string, bool> seen;
+        std::unordered_map<std::string, size_t> indexByTypeId;
+        auto markModelSelectPorts = [](nlohmann::json& op, const std::string& taskHint) {
+            if (!op.is_object() || !op.contains("inputPorts") || !op["inputPorts"].is_array()) {
+                return;
+            }
+            for (auto& port : op["inputPorts"]) {
+                if (!port.is_object()) continue;
+                const std::string pname = port.value("name", "");
+                if (pname == "model_id" || pname == "model") {
+                    nlohmann::json ui = (port.contains("ui") && port["ui"].is_object())
+                                            ? port["ui"]
+                                            : nlohmann::json::object();
+                    if (!ui.contains("widget")) ui["widget"] = "model_select";
+                    if (!taskHint.empty() && !ui.contains("task")) ui["task"] = taskHint;
+                    port["ui"] = std::move(ui);
+                }
+            }
+        };
         for (const auto& w : m_store.listWorkers()) {
             if (w.operators.is_array()) {
                 for (const auto& op : w.operators) {
                     const std::string tid = op.value("typeId", "");
-                    if (!tid.empty() && !seen.count(tid)) {
-                        seen[tid] = true;
-                        ops.push_back(op);
+                    if (!tid.empty() && !indexByTypeId.count(tid)) {
+                        nlohmann::json copy = op;
+                        markModelSelectPorts(copy, "");
+                        indexByTypeId[tid] = ops.size();
+                        ops.push_back(std::move(copy));
                     }
                 }
             }
         }
-        rc.send(makeJsonResp(http::status::ok, {{"operators", ops}}, rc.cors));
+        for (const auto& pack : m_store.listPacks()) {
+            if (!pack.is_object() || !pack.value("enabled", true)) continue;
+            const auto manifest = pack.value("manifest", nlohmann::json::object());
+            if (!manifest.contains("operators") || !manifest["operators"].is_array()) continue;
+            const std::string packId = pack.value("id", "");
+            const std::string packName = pack.value("name", packId);
+            const std::string packVersion = pack.value("version", "");
+            for (const auto& op : manifest["operators"]) {
+                if (!op.is_object()) continue;
+                const std::string opId = op.value("id", "");
+                if (opId.empty()) continue;
+                const std::string opTask = op.value("task", "");
+                auto idxIt = indexByTypeId.find(opId);
+                if (idxIt != indexByTypeId.end()) {
+                    auto& existing = ops[idxIt->second];
+                    existing["packId"] = packId;
+                    existing["packName"] = packName;
+                    existing["packVersion"] = packVersion;
+                    if (!opTask.empty()) existing["task"] = opTask;
+                    markModelSelectPorts(existing, opTask);
+                } else if (!op.value("entry", "").empty() ||
+                           (op.contains("implementations") && op["implementations"].is_array() &&
+                            !op["implementations"].empty())) {
+                    nlohmann::json desc = buildPackOperatorDescriptor(pack, op);
+                    indexByTypeId[opId] = ops.size();
+                    ops.push_back(std::move(desc));
+                }
+            }
+        }
+        const nlohmann::json executionProfiles = nlohmann::json::array({
+            {{"id", "auto_best"}, {"label", "Auto Best"}, {"description", "Selects the highest-priority backend available on the target worker matching the model format."}},
+            {{"id", "nvidia_trt_fp16"}, {"label", "TensorRT FP16"}, {"description", "Prefers TensorRT native plugins and engine artifacts."}},
+            {{"id", "intel_ov"}, {"label", "OpenVINO"}, {"description", "Prefers OpenVINO native plugins and IR/ONNX artifacts."}},
+            {{"id", "cpu_ort"}, {"label", "ONNX Runtime (CPU)"}, {"description", "Prefers ONNX Runtime native plugins."}},
+            {{"id", "python_debug"}, {"label", "Python Sandbox"}, {"description", "Prefers Python operator implementations for rapid prototyping and debugging."}},
+        });
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"operators", ops}, {"executionProfiles", executionProfiles}},
+                             rc.cors));
         return true;
     }
 
@@ -4362,6 +5610,520 @@ bool ControlPlaneServer::handleSettingsRoutes(RequestContext& rc) {
                 rc.cors));
             return true;
         }
+    }
+
+    return false;
+}
+
+bool ControlPlaneServer::handlePackRoutes(RequestContext& rc) {
+    // 1. Literal subpaths BEFORE regex item routes.
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/packs/recipes") {
+        if (!rc.requireScope("pipelines:read")) return true;
+        nlohmann::json recipes = nlohmann::json::array();
+        for (const auto& pack : m_store.listPacks()) {
+            if (!pack.is_object() || !pack.value("enabled", true)) continue;
+            const std::string packId = pack.value("id", "");
+            const std::string packName = pack.value("name", packId);
+            const std::string packVersion = pack.value("version", "0.1.0");
+            const std::string envStatus = pack.value("envStatus", "none");
+            const std::string installDir = pack.value("installDir", "");
+            const auto manifest = pack.value("manifest", nlohmann::json::object());
+            std::unordered_map<std::string, nlohmann::json> exporterMap;
+            if (manifest.contains("exporters") && manifest["exporters"].is_array()) {
+                for (const auto& exp : manifest["exporters"]) {
+                    if (exp.is_object() && !exp.value("id", "").empty()) {
+                        exporterMap[exp.value("id", "")] = exp;
+                    }
+                }
+            }
+            if (manifest.contains("recipes") && manifest["recipes"].is_array() &&
+                !manifest["recipes"].empty()) {
+                for (const auto& rec : manifest["recipes"]) {
+                    if (!rec.is_object()) continue;
+                    nlohmann::json item = rec;
+                    item["packId"] = packId;
+                    item["packName"] = packName;
+                    item["packVersion"] = packVersion;
+                    item["envStatus"] = envStatus;
+                    if (item.contains("defaultConfig") && item["defaultConfig"].is_string() &&
+                        !installDir.empty()) {
+                        const std::string relCfg = item["defaultConfig"].get<std::string>();
+                        const std::filesystem::path cfgPath =
+                            std::filesystem::path(installDir) / relCfg;
+                        if (isPathContainedIn(cfgPath, installDir)) {
+                            const auto loaded = readJsonObjectFile(cfgPath);
+                            if (!loaded.empty()) item["defaultConfig"] = loaded;
+                        }
+                    }
+                    nlohmann::json exporterDetails = nlohmann::json::array();
+                    if (rec.contains("exporters") && rec["exporters"].is_array()) {
+                        for (const auto& eidVal : rec["exporters"]) {
+                            if (!eidVal.is_string()) continue;
+                            auto eit = exporterMap.find(eidVal.get<std::string>());
+                            if (eit != exporterMap.end()) exporterDetails.push_back(eit->second);
+                        }
+                    }
+                    item["exporterDetails"] = std::move(exporterDetails);
+                    recipes.push_back(std::move(item));
+                }
+            } else if (manifest.contains("trainer") && manifest["trainer"].is_object()) {
+                const auto& tr = manifest["trainer"];
+                recipes.push_back({
+                    {"packId", packId},
+                    {"packName", packName},
+                    {"packVersion", packVersion},
+                    {"envStatus", envStatus},
+                    {"id", "default_classifier"},
+                    {"name", packName + " Classifier"},
+                    {"task", "classification"},
+                    {"datasetFormats", nlohmann::json::array({"folder"})},
+                    {"binary", tr.value("binary", "")},
+                    {"runtime", tr.value("runtime", "libtorch")},
+                    {"framework", tr.value("framework", tr.value("runtime", "libtorch"))},
+                    {"primaryMetric",
+                     {{"key", "valAccuracy"}, {"label", "Val Accuracy"}, {"direction", "max"}}},
+                    {"configSchema", nlohmann::json::array()},
+                    {"exporterDetails", nlohmann::json::array()},
+                });
+            }
+        }
+        rc.send(makeJsonResp(http::status::ok, {{"recipes", std::move(recipes)}}, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/packs/install") {
+        if (!rc.requireScope("pipelines:write")) return true;
+        const std::string ct = [&] {
+            auto it = rc.req.find(http::field::content_type);
+            if (it == rc.req.end()) return std::string();
+            std::string v(it->value());
+            std::transform(v.begin(), v.end(), v.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return v;
+        }();
+        const bool rawZip = ct.find("application/zip") != std::string::npos ||
+                            ct.find("application/octet-stream") != std::string::npos;
+
+        std::string localPath;
+        std::string archiveBase64;
+        bool linkLocal = false;
+        bool syncEnv = false;
+        if (rawZip) {
+            const std::string qSync = queryValue(rc.query, "syncEnv");
+            syncEnv = (qSync == "1" || qSync == "true");
+        } else {
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            localPath = body.value("localPath", "");
+            archiveBase64 = body.value("archiveBase64", "");
+            linkLocal = body.value("link", false);
+            syncEnv = body.value("syncEnv", false);
+        }
+
+        const auto packsRoot =
+            std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "packs");
+        std::error_code ec;
+        std::filesystem::create_directories(packsRoot, ec);
+        if (ec) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "packs_dir_failed"}, {"detail", ec.message()}},
+                                 rc.cors));
+            return true;
+        }
+
+        struct CleanupPaths {
+            std::vector<std::filesystem::path> paths;
+            ~CleanupPaths() {
+                std::error_code rmEc;
+                for (const auto& p : paths) {
+                    if (!p.empty()) std::filesystem::remove_all(p, rmEc);
+                }
+            }
+        } cleanup;
+
+        std::filesystem::path sourceDir;
+        bool isZip = false;
+        std::string sourceRef;
+        if (rawZip || !archiveBase64.empty()) {
+            isZip = true;
+            sourceRef = "upload.zip";
+            const auto stagingDir = packsRoot / (".tmp_" + framedag_auth::randomHex(6));
+            const auto tmpZip = stagingDir.string() + ".zip";
+            cleanup.paths.push_back(tmpZip);
+            cleanup.paths.push_back(stagingDir);
+            if (rawZip) {
+                if (rc.req.body().empty()) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "empty_archive"}}, rc.cors));
+                    return true;
+                }
+                if (!writeFileBytes(tmpZip, rc.req.body().data(), rc.req.body().size())) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "write_archive_failed"}}, rc.cors));
+                    return true;
+                }
+            } else {
+                std::string b64 = archiveBase64;
+                const size_t comma = b64.find(',');
+                if (b64.rfind("data:", 0) == 0 && comma != std::string::npos) {
+                    b64 = b64.substr(comma + 1);
+                }
+                auto decoded = framedag_auth::base64Decode(b64);
+                if (!decoded || decoded->empty() || decoded->size() > 64 * 1024 * 1024) {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "invalid_archive_base64"}}, rc.cors));
+                    return true;
+                }
+                if (!writeFileBytes(tmpZip, decoded->data(), decoded->size())) {
+                    rc.send(makeJsonResp(http::status::internal_server_error,
+                                         {{"error", "write_archive_failed"}}, rc.cors));
+                    return true;
+                }
+            }
+            std::filesystem::create_directories(stagingDir, ec);
+            static const char* kSafeUnzipPy = R"PY(
+import os, stat, sys, zipfile
+from pathlib import Path, PurePosixPath
+zip_path = sys.argv[1]
+dest = Path(sys.argv[2]).resolve()
+max_files = 5000
+max_bytes = 512 * 1024 * 1024
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    if len(infos) > max_files:
+        raise ValueError("archive exceeds max file count (5000)")
+    total = 0
+    for info in infos:
+        name = info.filename.replace("\\", "/")
+        if not name or name.startswith("/") or name.startswith("\\"):
+            raise ValueError(f"invalid archive path: {info.filename}")
+        parts = PurePosixPath(name).parts
+        if any(p == ".." for p in parts):
+            raise ValueError(f"archive path traversal detected: {info.filename}")
+        if (info.external_attr >> 16) & 0o170000 == stat.S_IFLNK:
+            raise ValueError(f"symlinks are not allowed in pack archive: {info.filename}")
+        total += int(info.file_size or 0)
+        if total > max_bytes:
+            raise ValueError("archive exceeds max uncompressed size (512 MiB)")
+    for info in infos:
+        if info.is_dir():
+            continue
+        name = info.filename.replace("\\", "/")
+        target = (dest / PurePosixPath(name)).resolve()
+        target.relative_to(dest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(target, "wb") as out:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+)PY";
+            std::string stdoutStr;
+            std::string stderrStr;
+            int exitCode = -1;
+            const std::string pyBin = resolvePythonInterpreter();
+            if (!runCommandCapture({pyBin, "-c", kSafeUnzipPy, tmpZip, stagingDir.string()},
+                                   stdoutStr, stderrStr, exitCode) ||
+                exitCode != 0) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "invalid_pack_archive"},
+                                      {"detail", stderrStr.empty() ? stdoutStr : stderrStr}},
+                                     rc.cors));
+                return true;
+            }
+            // Strip a single common top-level directory if framedag-pack.json lives inside it.
+            if (std::filesystem::is_regular_file(stagingDir / "framedag-pack.json", ec)) {
+                sourceDir = stagingDir;
+            } else {
+                std::vector<std::filesystem::path> entries;
+                for (const auto& entry : std::filesystem::directory_iterator(stagingDir, ec)) {
+                    const auto fname = entry.path().filename().string();
+                    if (fname == "__MACOSX" || fname == ".DS_Store") continue;
+                    entries.push_back(entry.path());
+                }
+                if (entries.size() == 1 && std::filesystem::is_directory(entries[0], ec) &&
+                    std::filesystem::is_regular_file(entries[0] / "framedag-pack.json", ec)) {
+                    sourceDir = entries[0];
+                } else {
+                    rc.send(makeJsonResp(http::status::bad_request,
+                                         {{"error", "missing_pack_manifest"}}, rc.cors));
+                    return true;
+                }
+            }
+        } else if (!localPath.empty()) {
+            const auto canon = std::filesystem::weakly_canonical(localPath, ec);
+            if (ec || !std::filesystem::is_directory(canon, ec)) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "local_pack_path_not_found"}}, rc.cors));
+                return true;
+            }
+            sourceDir = canon;
+            sourceRef = canon.string();
+        } else {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "missing_pack_source"}}, rc.cors));
+            return true;
+        }
+
+        const auto manifestPath = sourceDir / "framedag-pack.json";
+        if (!std::filesystem::is_regular_file(manifestPath, ec)) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "missing_pack_manifest"}}, rc.cors));
+            return true;
+        }
+        const auto manifest = readJsonObjectFile(manifestPath);
+        if (manifest.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_pack_manifest"}}, rc.cors));
+            return true;
+        }
+        const std::string packId = manifest.value("id", "");
+        static const std::regex kPackIdRe("^[a-z0-9][a-z0-9_.-]{1,63}$");
+        if (packId.empty() || !std::regex_match(packId, kPackIdRe)) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_pack_id"}, {"detail", packId}}, rc.cors));
+            return true;
+        }
+        const std::string version = manifest.value("version", "");
+        if (version.empty() || version.find('/') != std::string::npos ||
+            version.find("..") != std::string::npos) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "invalid_pack_version"}, {"detail", version}},
+                                 rc.cors));
+            return true;
+        }
+        const std::string schema = manifest.value("schema", "");
+        if (!schema.empty() && schema != "framedag.pack" && schema != "framedag.pack.v1") {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_pack_schema"}, {"detail", schema}},
+                                 rc.cors));
+            return true;
+        }
+
+        auto existing = m_store.findPack(packId);
+        if (existing && existing->value("readOnly", false)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "pack_read_only"}}, rc.cors));
+            return true;
+        }
+
+        std::filesystem::path installDir;
+        std::string sourceType;
+        if (!isZip && linkLocal) {
+            installDir = sourceDir;
+            sourceType = "local_link";
+        } else {
+            installDir = packsRoot / packId / version;
+            std::filesystem::remove_all(installDir, ec);
+            ec.clear();
+            std::filesystem::create_directories(installDir, ec);
+            if (ec) {
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "install_dir_failed"}, {"detail", ec.message()}},
+                                     rc.cors));
+                return true;
+            }
+            static const std::unordered_set<std::string> kSkipDirs = {
+                ".git", "__pycache__", ".venv", "node_modules"};
+            bool copyFailed = false;
+            std::string copyErr;
+            for (std::filesystem::recursive_directory_iterator it(sourceDir, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                const auto entryPath = it->path();
+                const auto fname = entryPath.filename().string();
+                if (it->is_symlink(ec)) {
+                    if (it->is_directory(ec)) it.disable_recursion_pending();
+                    continue;
+                }
+                if (it->is_directory(ec) && kSkipDirs.count(fname)) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                const auto rel = std::filesystem::relative(entryPath, sourceDir, ec);
+                if (ec) {
+                    copyFailed = true;
+                    copyErr = ec.message();
+                    break;
+                }
+                const auto dst = installDir / rel;
+                if (it->is_directory(ec)) {
+                    std::filesystem::create_directories(dst, ec);
+                } else if (it->is_regular_file(ec)) {
+                    std::filesystem::create_directories(dst.parent_path(), ec);
+                    std::filesystem::copy_file(entryPath, dst,
+                                               std::filesystem::copy_options::overwrite_existing,
+                                               ec);
+                }
+                if (ec) {
+                    copyFailed = true;
+                    copyErr = ec.message();
+                    break;
+                }
+            }
+            if (copyFailed || ec) {
+                std::filesystem::remove_all(installDir, ec);
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "copy_pack_failed"},
+                                      {"detail", copyErr.empty() ? ec.message() : copyErr}},
+                                     rc.cors));
+                return true;
+            }
+            sourceType = isZip ? "archive" : "local_copy";
+        }
+
+        const bool hasPy = packHasPythonRuntime(manifest);
+        const int64_t createdAt =
+            existing ? existing->value<int64_t>("createdAt", nowMs()) : nowMs();
+        const bool enabled = existing ? existing->value("enabled", true) : true;
+        nlohmann::json packDoc = {
+            {"id", packId},
+            {"name", manifest.value("name", packId)},
+            {"version", version},
+            {"description", manifest.value("description", "")},
+            {"license", manifest.value("license", "")},
+            {"sourceType", sourceType},
+            {"sourceRef", sourceRef},
+            {"installDir", std::filesystem::absolute(installDir).string()},
+            {"manifest", manifest},
+            {"envHash", ""},
+            {"envStatus", hasPy ? "not_built" : "none"},
+            {"envPython", ""},
+            {"envError", ""},
+            {"enabled", enabled},
+            {"readOnly", false},
+            {"createdAt", createdAt},
+        };
+        if (!m_store.upsertPack(packDoc)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        if (hasPy) {
+            if (syncEnv) {
+                nlohmann::json syncedPack;
+                std::string envErr;
+                if (!syncPackEnvironment(packId, false, syncedPack, envErr)) {
+                    spdlog::warn("Pack {} installed but env sync failed: {}", packId, envErr);
+                }
+            } else {
+                const auto venvRoot =
+                    std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "venvs");
+                std::string envHash;
+                std::string envStatus;
+                std::string envPython;
+                probePackEnvStatus(installDir, venvRoot, envHash, envStatus, envPython);
+                if (!envHash.empty()) {
+                    (void)m_store.updatePackEnv(packId, envHash, envStatus, envPython, "");
+                }
+            }
+        }
+        (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "pack.install",
+                                     packId, "ok");
+        auto saved = m_store.findPack(packId);
+        rc.send(makeJsonResp(existing ? http::status::ok : http::status::created,
+                             saved ? *saved : packDoc, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::get && rc.path == "/v1/packs") {
+        if (!rc.requireScope("pipelines:read")) return true;
+        rc.send(makeJsonResp(http::status::ok, {{"packs", m_store.listPacks()}}, rc.cors));
+        return true;
+    }
+
+    // 2. Regex item routes.
+    static const std::regex packRe("^/v1/packs/([^/]+)(?:/(sync-env))?$");
+    std::smatch m;
+    if (!std::regex_match(rc.path, m, packRe)) return false;
+    const std::string packId = m[1].str();
+    const std::string action = m[2].matched ? m[2].str() : "";
+
+    if (rc.req.method() == http::verb::get && action.empty()) {
+        if (!rc.requireScope("pipelines:read")) return true;
+        auto pack = m_store.findPack(packId);
+        if (!pack) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "pack_not_found"}}, rc.cors));
+            return true;
+        }
+        rc.send(makeJsonResp(http::status::ok, *pack, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::post && action == "sync-env") {
+        if (!rc.requireScope("pipelines:write")) return true;
+        auto pack = m_store.findPack(packId);
+        if (!pack) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "pack_not_found"}}, rc.cors));
+            return true;
+        }
+        bool force = false;
+        if (!rc.req.body().empty()) {
+            auto parsed = nlohmann::json::parse(rc.req.body(), nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object()) {
+                force = parsed.value("force", false);
+            }
+        }
+        nlohmann::json packOut;
+        std::string envErr;
+        if (!syncPackEnvironment(packId, force, packOut, envErr)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "env_sync_failed"},
+                                  {"detail", envErr},
+                                  {"pack", packOut}},
+                                 rc.cors));
+            return true;
+        }
+        (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                     "pack.sync_env", packId, "ok");
+        rc.send(makeJsonResp(http::status::ok, packOut, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::patch && action.empty()) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        auto pack = m_store.findPack(packId);
+        if (!pack) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "pack_not_found"}}, rc.cors));
+            return true;
+        }
+        if (!body.contains("enabled") || !body["enabled"].is_boolean()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "enabled_bool_required"}},
+                                 rc.cors));
+            return true;
+        }
+        (void)m_store.setPackEnabled(packId, body["enabled"].get<bool>());
+        auto updated = m_store.findPack(packId);
+        rc.send(makeJsonResp(http::status::ok, updated ? *updated : *pack, rc.cors));
+        return true;
+    }
+
+    if (rc.req.method() == http::verb::delete_ && action.empty()) {
+        if (!rc.requireScope("pipelines:write")) return true;
+        auto pack = m_store.findPack(packId);
+        if (!pack) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "pack_not_found"}}, rc.cors));
+            return true;
+        }
+        if (pack->value("readOnly", false)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "pack_read_only"}}, rc.cors));
+            return true;
+        }
+        (void)m_store.deletePack(packId);
+        if (pack->value("sourceType", "") != "local_link") {
+            const auto packsRoot =
+                std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "packs");
+            const auto packDir = packsRoot / packId;
+            if (isPathContainedIn(packDir, packsRoot)) {
+                std::error_code ec;
+                std::filesystem::remove_all(packDir, ec);
+            }
+        }
+        (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType, "pack.delete",
+                                     packId, "ok");
+        rc.send(makeJsonResp(http::status::ok, {{"ok", true}}, rc.cors));
+        return true;
     }
 
     return false;
@@ -4984,9 +6746,25 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                 auto dec = framedag_auth::base64Decode(body["imageBase64"].get<std::string>());
                 if (dec) imageBytes = std::move(*dec);
             }
-            auto dagJson = injectCustomOperators(
-                applyModelMetadata(body.contains("dag") ? body["dag"] : (*p)["dag"], m_store),
-                m_store);
+            const nlohmann::json rawDag = body.contains("dag") ? body["dag"] : (*p)["dag"];
+            std::unordered_map<std::string, std::string> origNodeTypes;
+            if (rawDag.is_object() && rawDag.contains("nodes") && rawDag["nodes"].is_array()) {
+                for (const auto& node : rawDag["nodes"]) {
+                    if (node.is_object()) {
+                        const std::string nid = node.value("id", "");
+                        const std::string ntype = node.value("type", "");
+                        if (!nid.empty() && !ntype.empty()) {
+                            origNodeTypes[nid] = ntype;
+                        }
+                    }
+                }
+            }
+            const std::string requestedProfile =
+                body.value("executionProfile",
+                           rawDag.value("executionProfile", std::string("auto_best")));
+            nlohmann::json resolvedRoutes = nlohmann::json::array();
+            auto dagJson = prepareDagForExecution(rawDag, m_store, w ? &(*w) : nullptr,
+                                                  requestedProfile, &resolvedRoutes);
             auto stub = getWorkerStub(w->host + ":" + std::to_string(w->grpcPort));
             grpc::ClientContext ctx;
             setRpcDeadline(ctx, std::chrono::seconds(30));
@@ -5008,6 +6786,7 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                     rc.cors));
                 return true;
             }
+            int cacheHits = 0;
             nlohmann::json nodesArr = nlohmann::json::array();
             for (const auto& n : drep.nodes()) {
                 nlohmann::json portsArr = nlohmann::json::array();
@@ -5019,13 +6798,24 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                         {"summary", parseJsonSafe(p.summary_json(), nlohmann::json::object())},
                     });
                 }
+                const auto origIt = origNodeTypes.find(n.node_id());
+                const std::string logicalType =
+                    (origIt != origNodeTypes.end()) ? origIt->second : n.node_type();
+                nlohmann::json nodeAnn = parseJsonSafe(n.annotations_json(), nlohmann::json::object());
+                bool isCached = false;
+                if (nodeAnn.is_object() && nodeAnn.contains("__debug_cached")) {
+                    isCached = nodeAnn["__debug_cached"].is_boolean() &&
+                               nodeAnn["__debug_cached"].get<bool>();
+                    nodeAnn.erase("__debug_cached");
+                }
+                if (isCached) ++cacheHits;
                 nodesArr.push_back({
                     {"nodeId", n.node_id()},
-                    {"nodeType", n.node_type()},
+                    {"nodeType", logicalType},
                     {"durationUs", n.duration_us()},
+                    {"cached", isCached},
                     {"previewJpegBase64", framedag_auth::base64Encode(n.preview_jpeg())},
-                    {"annotations",
-                     parseJsonSafe(n.annotations_json(), nlohmann::json::object())},
+                    {"annotations", std::move(nodeAnn)},
                     {"ports", std::move(portsArr)},
                     {"error", n.error()},
                 });
@@ -5040,6 +6830,9 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
                  {"totalDurationUs", drep.total_duration_us()},
                  {"imageWidth", drep.image_width()},
                  {"imageHeight", drep.image_height()},
+                 {"cacheHits", cacheHits},
+                 {"executionProfile", requestedProfile},
+                 {"resolvedRoutes", std::move(resolvedRoutes)},
                  {"nodes", std::move(nodesArr)},
                  {"events", std::move(eventsArr)},
                  {"finalAnnotations",
@@ -5052,6 +6845,297 @@ bool ControlPlaneServer::handlePipelineRoutes(RequestContext& rc) {
 }
 
 bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
+    // 1. Archive import route MUST run before /v1/datasets/:id regex.
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/datasets/import-archive") {
+        if (!rc.requireScope("pipelines:write")) return true;
+        const std::string ct = [&] {
+            auto it = rc.req.find(http::field::content_type);
+            if (it == rc.req.end()) return std::string();
+            std::string v(it->value());
+            std::transform(v.begin(), v.end(), v.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return v;
+        }();
+        const bool rawZip = ct.find("application/zip") != std::string::npos ||
+                            ct.find("application/octet-stream") != std::string::npos;
+
+        std::string id;
+        std::string name;
+        std::string description;
+        std::string task = "auto";
+        std::string format = "auto";
+        std::string note = "archive import";
+        std::string archiveBase64;
+        std::string localPath;
+        if (rawZip) {
+            id = queryValue(rc.query, "id");
+            name = queryValue(rc.query, "name", "Imported Dataset");
+            description = queryValue(rc.query, "description");
+            task = queryValue(rc.query, "task", "auto");
+            format = queryValue(rc.query, "format", "auto");
+            note = queryValue(rc.query, "note", "archive import");
+        } else {
+            nlohmann::json body;
+            if (!rc.parseBody(body)) return true;
+            id = body.value("id", "");
+            name = body.value("name", "");
+            description = body.value("description", "");
+            task = body.value("task", "auto");
+            format = body.value("format", "auto");
+            note = body.value("note", "archive import");
+            archiveBase64 = body.value("archiveBase64", "");
+            localPath = body.value("localPath", "");
+        }
+        if (name.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "missing_name"}}, rc.cors));
+            return true;
+        }
+        if (id.empty()) id = "ds_" + framedag_auth::randomHex(6);
+        if (!std::regex_match(id, std::regex("^[A-Za-z0-9_.-]{1,80}$"))) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_dataset_id"}},
+                                 rc.cors));
+            return true;
+        }
+        if (m_store.findDataset(id)) {
+            rc.send(makeJsonResp(http::status::conflict, {{"error", "dataset_exists"}}, rc.cors));
+            return true;
+        }
+        if (task != "auto" && !isValidTaskName(task)) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_task"}, {"detail", task}}, rc.cors));
+            return true;
+        }
+        if (format != "auto" && format != "folder" && format != "yolo" && format != "coco") {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "unsupported_dataset_format"}, {"detail", format}},
+                                 rc.cors));
+            return true;
+        }
+
+        const std::string importer = resolveDatasetImporter();
+        if (importer.empty()) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "dataset_importer_not_found"}}, rc.cors));
+            return true;
+        }
+        const std::string versionId = "dsv_" + framedag_auth::randomHex(6);
+        const std::filesystem::path dsDir =
+            std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "datasets" / id);
+        const std::filesystem::path versionDir = dsDir / versionId;
+        std::error_code ec;
+        std::filesystem::create_directories(versionDir, ec);
+        if (ec) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "dataset_dir_failed"}, {"detail", ec.message()}},
+                                 rc.cors));
+            return true;
+        }
+
+        std::filesystem::path zipPath;
+        bool removeZip = false;
+        if (rawZip) {
+            if (rc.req.body().empty()) {
+                std::filesystem::remove_all(dsDir, ec);
+                rc.send(makeJsonResp(http::status::bad_request, {{"error", "empty_archive"}},
+                                     rc.cors));
+                return true;
+            }
+            zipPath = versionDir / "upload.zip";
+            removeZip = true;
+            if (!writeFileBytes(zipPath.string(), rc.req.body().data(), rc.req.body().size())) {
+                std::filesystem::remove_all(dsDir, ec);
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "write_archive_failed"}}, rc.cors));
+                return true;
+            }
+        } else if (!archiveBase64.empty()) {
+            std::string b64 = archiveBase64;
+            const size_t comma = b64.find(',');
+            if (b64.rfind("data:", 0) == 0 && comma != std::string::npos) {
+                b64 = b64.substr(comma + 1);
+            }
+            auto decoded = framedag_auth::base64Decode(b64);
+            if (!decoded || decoded->empty() || decoded->size() > 64 * 1024 * 1024) {
+                std::filesystem::remove_all(dsDir, ec);
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "invalid_archive_base64"}}, rc.cors));
+                return true;
+            }
+            zipPath = versionDir / "upload.zip";
+            removeZip = true;
+            if (!writeFileBytes(zipPath.string(), decoded->data(), decoded->size())) {
+                std::filesystem::remove_all(dsDir, ec);
+                rc.send(makeJsonResp(http::status::internal_server_error,
+                                     {{"error", "write_archive_failed"}}, rc.cors));
+                return true;
+            }
+        } else if (!localPath.empty()) {
+            const auto canon = std::filesystem::weakly_canonical(localPath, ec);
+            if (ec || !std::filesystem::is_regular_file(canon, ec)) {
+                std::filesystem::remove_all(dsDir, ec);
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "archive_not_found"}}, rc.cors));
+                return true;
+            }
+            zipPath = canon;
+        } else {
+            std::filesystem::remove_all(dsDir, ec);
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "missing_archive"}},
+                                 rc.cors));
+            return true;
+        }
+
+        const std::string pyBin = resolvePythonInterpreter();
+        std::string stdoutStr;
+        std::string stderrStr;
+        int exitCode = -1;
+        const bool ran = runCommandCapture(
+            {pyBin, importer, "--archive", zipPath.string(), "--output-dir", versionDir.string(),
+             "--task", task, "--format", format},
+            stdoutStr, stderrStr, exitCode);
+        if (removeZip) std::filesystem::remove(zipPath, ec);
+        auto res = nlohmann::json::parse(lastJsonObjectLine(stdoutStr), nullptr, false);
+        if (!ran || exitCode != 0 || res.is_discarded() || !res.is_object() ||
+            !res.value("ok", false)) {
+            std::filesystem::remove_all(dsDir, ec);
+            std::string detail;
+            if (!res.is_discarded() && res.is_object() && res.contains("error") &&
+                res["error"].is_string()) {
+                detail = res["error"].get<std::string>();
+            } else if (!stderrStr.empty()) {
+                detail = stderrStr;
+            } else if (!stdoutStr.empty()) {
+                detail = stdoutStr;
+            } else {
+                detail = "importer exited with code " + std::to_string(exitCode);
+            }
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "dataset_import_failed"}, {"detail", detail}},
+                                 rc.cors));
+            return true;
+        }
+
+        const std::string importedTask = res.value("task", task == "auto" ? "classification" : task);
+        const std::string importedFormat = res.value("format", format);
+        const auto labels = res.value("labels", nlohmann::json::array());
+        const auto samples = res.value("samples", nlohmann::json::array());
+        const auto stats = res.value("stats", nlohmann::json::object());
+        const int64_t ts = nowMs();
+        nlohmann::json ds = {
+            {"id", id},
+            {"name", name},
+            {"description", description},
+            {"task", importedTask},
+            {"labels", labels},
+            {"samples", samples},
+            {"createdAt", ts},
+            {"updatedAt", ts},
+        };
+        if (!m_store.upsertDataset(ds)) {
+            std::filesystem::remove_all(dsDir, ec);
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        const std::string manifestSha =
+            framedag_auth::sha256Hex(labels.dump() + samples.dump());
+        nlohmann::json versionDoc = {
+            {"id", versionId},
+            {"datasetId", id},
+            {"version", 1},
+            {"status", "frozen"},
+            {"task", importedTask},
+            {"labels", labels},
+            {"samples", samples},
+            {"source", "archive_" + importedFormat},
+            {"note", note},
+            {"manifestSha256", manifestSha},
+            {"createdAt", ts},
+            {"frozenAt", ts},
+            {"metadata", {{"format", importedFormat}, {"stats", stats}}},
+        };
+        if (!m_store.upsertDatasetVersion(versionDoc)) {
+            std::filesystem::remove_all(dsDir, ec);
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        (void)m_store.appendAuditLog(rc.principal.subject, rc.principal.actorType,
+                                     "dataset.import_archive", id, "ok");
+        auto enriched = m_store.findDataset(id);
+        auto savedVer = m_store.findDatasetVersion(versionId, false);
+        nlohmann::json resp = enriched ? *enriched : ds;
+        resp["dataset"] = enriched ? *enriched : ds;
+        resp["version"] = savedVer ? *savedVer : versionDoc;
+        resp["stats"] = stats;
+        rc.send(makeJsonResp(http::status::created, resp, rc.cors));
+        return true;
+    }
+
+    // 2. Sample image preview route: /v1/datasets/:id/versions/:versionId/samples/:sampleId/image
+    {
+        static const std::regex sampleImgRe(
+            "^/v1/datasets/([^/]+)/versions/([^/]+)/samples/([^/]+)/image$");
+        std::smatch sm;
+        if (std::regex_match(rc.path, sm, sampleImgRe)) {
+            if (rc.req.method() != http::verb::get) return false;
+            if (!rc.requireScope("pipelines:read")) return true;
+            const std::string datasetId = sm[1].str();
+            const std::string versionId = sm[2].str();
+            const std::string sampleId = sm[3].str();
+            auto versionOpt = m_store.findDatasetVersion(versionId, true);
+            if (!versionOpt || versionOpt->value("datasetId", "") != datasetId) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "version_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            std::string imagePath;
+            for (const auto& s : versionOpt->value("samples", nlohmann::json::array())) {
+                if (s.is_object() && s.value("id", "") == sampleId) {
+                    imagePath = s.value("imagePath", "");
+                    break;
+                }
+            }
+            if (imagePath.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "sample_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            if (!isPathContainedIn(imagePath, m_cfg.dataDir)) {
+                rc.send(makeJsonResp(http::status::forbidden, {{"error", "invalid_sample_path"}},
+                                     rc.cors));
+                return true;
+            }
+            std::string bytes = readFileBytes(imagePath);
+            if (bytes.empty()) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "sample_image_missing"}},
+                                     rc.cors));
+                return true;
+            }
+            std::string mime = "application/octet-stream";
+            if (bytes.size() >= 8 &&
+                static_cast<unsigned char>(bytes[0]) == 0x89 && bytes[1] == 'P' &&
+                bytes[2] == 'N' && bytes[3] == 'G') {
+                mime = "image/png";
+            } else if (bytes.size() >= 3 &&
+                       static_cast<unsigned char>(bytes[0]) == 0xFF &&
+                       static_cast<unsigned char>(bytes[1]) == 0xD8 &&
+                       static_cast<unsigned char>(bytes[2]) == 0xFF) {
+                mime = "image/jpeg";
+            } else if (bytes.size() >= 12 &&
+                       bytes.compare(0, 4, "RIFF") == 0 &&
+                       bytes.compare(8, 4, "WEBP") == 0) {
+                mime = "image/webp";
+            } else if (bytes.size() >= 2 && bytes[0] == 'B' && bytes[1] == 'M') {
+                mime = "image/bmp";
+            } else if (bytes.size() >= 4 && bytes.compare(0, 4, "GIF8") == 0) {
+                mime = "image/gif";
+            }
+            rc.send(makeBinaryResp(http::status::ok, mime, std::move(bytes), "", rc.cors));
+            return true;
+        }
+    }
+
     // Dataset versions: /v1/datasets/:id/versions[/:versionId[/samples|freeze|import-events]]
     {
         static const std::regex dsVerRe(
@@ -5164,6 +7248,8 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                 }
                 auto labels = version.value("labels", nlohmann::json::array());
                 auto samples = version.value("samples", nlohmann::json::array());
+                const std::string verTask = version.value("task", ds->value("task", "classification"));
+                const bool requireLabel = (verTask == "classification");
                 const std::filesystem::path samplesDir =
                     std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "datasets" /
                                               datasetId / versionId / "samples");
@@ -5199,7 +7285,7 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                             }
                         }
                     }
-                    if (labelIdx < 0) {
+                    if (requireLabel && labelIdx < 0) {
                         failDetail = "sample label must be in labels";
                         break;
                     }
@@ -5219,12 +7305,29 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                         failDetail = "failed to write sample image";
                         break;
                     }
-                    samples.push_back({
+                    nlohmann::json sampleDoc = {
                         {"id", "s_" + std::to_string(idx)},
                         {"imagePath", samplePath.string()},
-                        {"label", label},
-                        {"labelIndex", labelIdx},
-                    });
+                    };
+                    if (labelIdx >= 0) {
+                        sampleDoc["label"] = label;
+                        sampleDoc["labelIndex"] = labelIdx;
+                    } else if (!label.empty()) {
+                        sampleDoc["label"] = label;
+                    }
+                    if (itemSample.contains("annotations") && itemSample["annotations"].is_array()) {
+                        sampleDoc["annotations"] = itemSample["annotations"];
+                    }
+                    if (itemSample.contains("split") && itemSample["split"].is_string()) {
+                        sampleDoc["split"] = itemSample["split"];
+                    }
+                    if (itemSample.contains("width") && itemSample["width"].is_number()) {
+                        sampleDoc["width"] = itemSample["width"];
+                    }
+                    if (itemSample.contains("height") && itemSample["height"].is_number()) {
+                        sampleDoc["height"] = itemSample["height"];
+                    }
+                    samples.push_back(std::move(sampleDoc));
                 }
                 if (!failDetail.empty()) {
                     rc.send(makeJsonResp(http::status::bad_request,
@@ -5452,18 +7555,19 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
             return true;
         }
         const std::string task = body.value("task", "classification");
-        if (task != "classification") {
+        if (!isValidTaskName(task)) {
             rc.send(makeJsonResp(http::status::bad_request,
                                  {{"error", "unsupported_task"}, {"detail", task}}, rc.cors));
             return true;
         }
+        const bool requireClassificationLabels = (task == "classification");
         std::vector<std::string> labels;
         if (body.contains("labels") && body["labels"].is_array()) {
             for (const auto& l : body["labels"]) {
                 if (l.is_string()) labels.push_back(l.get<std::string>());
             }
         }
-        if (labels.size() < 2) {
+        if (requireClassificationLabels && labels.size() < 2) {
             rc.send(makeJsonResp(http::status::bad_request,
                                  {{"error", "at_least_two_labels_required"}}, rc.cors));
             return true;
@@ -5507,17 +7611,21 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                 break;
             }
             int labelIdx = -1;
+            std::string label;
             if (itemSample.contains("label")) {
                 if (itemSample["label"].is_string()) {
-                    const std::string lbl = itemSample["label"].get<std::string>();
-                    auto it = std::find(labels.begin(), labels.end(), lbl);
+                    label = itemSample["label"].get<std::string>();
+                    auto it = std::find(labels.begin(), labels.end(), label);
                     if (it != labels.end()) labelIdx = static_cast<int>(it - labels.begin());
                 } else if (itemSample["label"].is_number_integer()) {
                     const int v = itemSample["label"].get<int>();
-                    if (v >= 0 && v < static_cast<int>(labels.size())) labelIdx = v;
+                    if (v >= 0 && v < static_cast<int>(labels.size())) {
+                        labelIdx = v;
+                        label = labels[static_cast<size_t>(v)];
+                    }
                 }
             }
-            if (labelIdx < 0) {
+            if (requireClassificationLabels && labelIdx < 0) {
                 failed = true;
                 failDetail = "sample label must be in labels";
                 break;
@@ -5544,12 +7652,29 @@ bool ControlPlaneServer::handleDatasetRoutes(RequestContext& rc) {
                     break;
                 }
             }
-            samples.push_back({
+            nlohmann::json sampleDoc = {
                 {"id", "s_" + std::to_string(idx)},
                 {"imagePath", samplePath.string()},
-                {"label", labels[static_cast<size_t>(labelIdx)]},
-                {"labelIndex", labelIdx},
-            });
+            };
+            if (labelIdx >= 0) {
+                sampleDoc["label"] = labels[static_cast<size_t>(labelIdx)];
+                sampleDoc["labelIndex"] = labelIdx;
+            } else if (!label.empty()) {
+                sampleDoc["label"] = label;
+            }
+            if (itemSample.contains("annotations") && itemSample["annotations"].is_array()) {
+                sampleDoc["annotations"] = itemSample["annotations"];
+            }
+            if (itemSample.contains("split") && itemSample["split"].is_string()) {
+                sampleDoc["split"] = itemSample["split"];
+            }
+            if (itemSample.contains("width") && itemSample["width"].is_number()) {
+                sampleDoc["width"] = itemSample["width"];
+            }
+            if (itemSample.contains("height") && itemSample["height"].is_number()) {
+                sampleDoc["height"] = itemSample["height"];
+            }
+            samples.push_back(std::move(sampleDoc));
             ++idx;
         }
         if (failed) {
@@ -5832,7 +7957,7 @@ bool ControlPlaneServer::handleTrainingAlgorithmRoutes(RequestContext& rc) {
             return true;
         }
         const std::string task = body.value("task", "classification");
-        if (task != "classification") {
+        if (!isValidTaskName(task)) {
             rc.send(makeJsonResp(http::status::bad_request,
                                  {{"error", "unsupported_task"}, {"detail", task}}, rc.cors));
             return true;
@@ -5959,7 +8084,7 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
         return true;
     }
     static const std::regex jobRe(
-        "^/v1/training-jobs(?:/([^/]+)(?:/(cancel|logs|artifacts))?)?$");
+        "^/v1/training-jobs(?:/([^/]+)(?:/(cancel|logs|artifacts|metrics-history))?)?$");
     std::smatch m;
     if (!std::regex_match(rc.path, m, jobRe)) return false;
     const bool item = m[1].matched;
@@ -5983,6 +8108,31 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             rc.send(makeJsonResp(http::status::ok,
                                  {{"id", enriched.value("id", "")},
                                   {"logs", enriched.value("logs", std::string())}},
+                                 rc.cors));
+            return true;
+        }
+        if (action == "metrics-history") {
+            nlohmann::json history = nlohmann::json::array();
+            const std::string dir = job->value("outputDir", "");
+            std::error_code ec;
+            const auto metricsFile = std::filesystem::path(dir) / "metrics.jsonl";
+            if (!dir.empty() && std::filesystem::is_regular_file(metricsFile, ec)) {
+                std::ifstream ifs(metricsFile);
+                std::string line;
+                while (std::getline(ifs, line)) {
+                    if (line.empty()) continue;
+                    auto obj = nlohmann::json::parse(line, nullptr, false);
+                    if (obj.is_discarded() || !obj.is_object()) continue;
+                    history.push_back(std::move(obj));
+                    if (history.size() >= 5000) break;
+                }
+            }
+            rc.send(makeJsonResp(http::status::ok,
+                                 {{"id", enriched.value("id", "")},
+                                  {"task", enriched.value("task", "classification")},
+                                  {"primaryMetric", enriched.value("primaryMetric",
+                                                                   nlohmann::json::object())},
+                                  {"history", std::move(history)}},
                                  rc.cors));
             return true;
         }
@@ -6053,10 +8203,23 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             }
             datasetVersionId = dsVersion->value("id", "");
         }
+        const std::string dsTask = dsVersion->value("task", "classification");
         const std::string experimentId = body.value("experimentId", "");
         std::string algorithmId = body.value("algorithmId", "");
         std::string algorithmVersion;
         std::string algorithmSourcePath;
+        std::string packId = body.value("packId", "");
+        std::string recipeId = body.value("recipeId", "");
+        std::string packDir;
+        std::string recipeEntry;
+        std::string recipeBinary;
+        std::string framework = body.value("framework", "python");
+        std::string task = dsTask;
+        nlohmann::json primaryMetric = nlohmann::json::object();
+        nlohmann::json metricSpecs = nlohmann::json::array();
+        nlohmann::json exportTargets = nlohmann::json::array();
+        nlohmann::json resolvedExporters = nlohmann::json::array();
+
         const std::string id = body.value("id", "train_" + framedag_auth::randomHex(6));
         if (id.empty() || !std::regex_match(id, std::regex("^[A-Za-z0-9_.-]{1,80}$"))) {
             rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_job_id"}},
@@ -6069,6 +8232,135 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
         }
         nlohmann::json config = body.value("config", nlohmann::json::object());
         if (!config.is_object()) config = nlohmann::json::object();
+
+        std::string trainerRuntime = body.value(
+            "trainerRuntime",
+            config.value("trainerRuntime", config.value("runtime", std::string())));
+
+        if (!packId.empty()) {
+            auto packOpt = m_store.findPack(packId);
+            if (!packOpt) {
+                rc.send(makeJsonResp(http::status::bad_request, {{"error", "pack_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            if (!packOpt->value("enabled", true)) {
+                rc.send(makeJsonResp(http::status::bad_request, {{"error", "pack_disabled"}},
+                                     rc.cors));
+                return true;
+            }
+            packDir = packOpt->value("installDir", "");
+            const auto& manifest = (*packOpt)["manifest"];
+            nlohmann::json chosenRecipe;
+            if (manifest.contains("recipes") && manifest["recipes"].is_array()) {
+                for (const auto& rec : manifest["recipes"]) {
+                    if (!rec.is_object()) continue;
+                    if (recipeId.empty() || rec.value("id", "") == recipeId) {
+                        chosenRecipe = rec;
+                        break;
+                    }
+                }
+            }
+            if (!chosenRecipe.is_object() && manifest.contains("trainer") &&
+                manifest["trainer"].is_object() &&
+                (recipeId.empty() || recipeId == "default_classifier")) {
+                const auto& tr = manifest["trainer"];
+                chosenRecipe = {
+                    {"id", "default_classifier"},
+                    {"task", "classification"},
+                    {"binary", tr.value("binary", "")},
+                    {"runtime", tr.value("runtime", "libtorch")},
+                    {"framework", tr.value("framework", tr.value("runtime", "libtorch"))},
+                    {"primaryMetric", {{"key", "valAccuracy"}, {"label", "Val Accuracy"},
+                                       {"direction", "max"}}},
+                    {"configSchema", nlohmann::json::array()},
+                };
+            }
+            if (!chosenRecipe.is_object()) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "recipe_not_found"}, {"detail", recipeId}},
+                                     rc.cors));
+                return true;
+            }
+            recipeId = chosenRecipe.value("id", recipeId);
+            const std::string recTask = chosenRecipe.value("task", dsTask);
+            if (recTask != "any" && recTask != "custom" && recTask != dsTask) {
+                rc.send(makeJsonResp(http::status::bad_request,
+                                     {{"error", "recipe_task_mismatch"},
+                                      {"detail", "recipe expects " + recTask + ", dataset is " + dsTask}},
+                                     rc.cors));
+                return true;
+            }
+            recipeEntry = chosenRecipe.value("entry", "");
+            recipeBinary = chosenRecipe.value("binary", "");
+            framework = chosenRecipe.value("framework", "python");
+            trainerRuntime = chosenRecipe.value("runtime",
+                                                recipeBinary.empty() ? std::string("python_pack")
+                                                                     : framework);
+            if (chosenRecipe.contains("primaryMetric") && chosenRecipe["primaryMetric"].is_object()) {
+                primaryMetric = chosenRecipe["primaryMetric"];
+            }
+            if (chosenRecipe.contains("metricSpecs") && chosenRecipe["metricSpecs"].is_array()) {
+                metricSpecs = chosenRecipe["metricSpecs"];
+            }
+            // Merge defaultConfig (inline object or pack-relative JSON file)
+            if (chosenRecipe.contains("defaultConfig")) {
+                nlohmann::json defaultsObj;
+                if (chosenRecipe["defaultConfig"].is_object()) {
+                    defaultsObj = chosenRecipe["defaultConfig"];
+                } else if (chosenRecipe["defaultConfig"].is_string() && !packDir.empty()) {
+                    const std::string relCfg = chosenRecipe["defaultConfig"].get<std::string>();
+                    std::error_code cfgEc;
+                    const auto base = std::filesystem::weakly_canonical(packDir, cfgEc);
+                    const auto target = std::filesystem::weakly_canonical(
+                        std::filesystem::path(packDir) / relCfg, cfgEc);
+                    if (!cfgEc && target.string().rfind(base.string(), 0) == 0) {
+                        defaultsObj = readJsonObjectFile(target);
+                    }
+                }
+                if (defaultsObj.is_object()) {
+                    for (const auto& [dk, dv] : defaultsObj.items()) {
+                        if (!config.contains(dk)) config[dk] = dv;
+                    }
+                }
+            }
+            if (chosenRecipe.contains("configSchema") && chosenRecipe["configSchema"].is_array()) {
+                for (const auto& field : chosenRecipe["configSchema"]) {
+                    if (!field.is_object()) continue;
+                    const std::string key = field.value("key", "");
+                    if (key.empty()) continue;
+                    if (!config.contains(key) && field.contains("default")) {
+                        config[key] = field["default"];
+                    }
+                    if (!config.contains(key) && field.value("required", false)) {
+                        rc.send(makeJsonResp(http::status::bad_request,
+                                             {{"error", "missing_config_field"}, {"detail", key}},
+                                             rc.cors));
+                        return true;
+                    }
+                }
+            }
+            const bool autoExport = body.value("autoExport", true);
+            if (body.contains("exportTargets") && body["exportTargets"].is_array()) {
+                exportTargets = body["exportTargets"];
+            } else if (autoExport && chosenRecipe.contains("exporters") &&
+                       chosenRecipe["exporters"].is_array()) {
+                exportTargets = chosenRecipe["exporters"];
+            }
+            if (manifest.contains("exporters") && manifest["exporters"].is_array()) {
+                for (const auto& targetIdVal : exportTargets) {
+                    if (!targetIdVal.is_string()) continue;
+                    const std::string tid = targetIdVal.get<std::string>();
+                    for (const auto& exp : manifest["exporters"]) {
+                        if (exp.is_object() && exp.value("id", "") == tid) {
+                            resolvedExporters.push_back(exp);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         std::optional<nlohmann::json> algorithmDoc;
         if (!algorithmId.empty()) {
             algorithmDoc = m_store.findTrainingAlgorithm(algorithmId);
@@ -6077,8 +8369,8 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
                                      {{"error", "algorithm_not_found"}}, rc.cors));
                 return true;
             }
-            if (algorithmDoc->value("task", "classification") !=
-                dsVersion->value("task", "classification")) {
+            const std::string algTask = algorithmDoc->value("task", "classification");
+            if (algTask != "any" && algTask != "custom" && algTask != dsTask) {
                 rc.send(makeJsonResp(http::status::bad_request,
                                      {{"error", "algorithm_task_mismatch"}}, rc.cors));
                 return true;
@@ -6098,16 +8390,13 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
                     return true;
                 }
             }
+            trainerRuntime = "python_algorithm";
         }
         nlohmann::json workflow = body.contains("workflow") && body["workflow"].is_object()
                                       ? body["workflow"]
                                       : buildDefaultTrainingWorkflow(config);
         const std::string modelName =
-            body.value("modelName", config.value("modelName", std::string("trained-classifier")));
-        std::string trainerRuntime = body.value(
-            "trainerRuntime",
-            config.value("trainerRuntime", config.value("runtime", std::string())));
-        if (!algorithmId.empty()) trainerRuntime = "python_algorithm";
+            body.value("modelName", config.value("modelName", std::string("trained-model")));
         const std::string name = body.value("name", "Training Job " + id);
         const auto outDir = std::filesystem::absolute(
             std::filesystem::path(m_cfg.dataDir) / "training_jobs" / id);
@@ -6135,15 +8424,27 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"name", name},
             {"outputDir", outDir.string()},
             {"modelName", modelName},
+            {"task", task},
+            {"framework", framework},
             {"trainerRuntime", trainerRuntime},
             {"datasetId", datasetId},
             {"datasetVersionId", datasetVersionId},
             {"experimentId", experimentId},
+            {"packId", packId},
+            {"packDir", packDir},
+            {"recipeId", recipeId},
+            {"recipeEntry", recipeEntry},
+            {"recipeBinary", recipeBinary},
+            {"primaryMetric", primaryMetric},
+            {"metricSpecs", metricSpecs},
+            {"exporters", resolvedExporters},
             {"algorithmId", algorithmId},
             {"algorithmVersion", algorithmVersion},
             {"algorithmSourcePath", algorithmSourcePath},
-            {"dataset", {{"labels", dsVersion->value("labels", nlohmann::json::array())},
-                         {"samples", dsVersion->value("samples", nlohmann::json::array())}}},
+            {"dataset", {{"task", dsTask},
+                         {"labels", dsVersion->value("labels", nlohmann::json::array())},
+                         {"samples", dsVersion->value("samples", nlohmann::json::array())},
+                         {"metadata", dsVersion->value("metadata", nlohmann::json::object())}}},
             {"config", config},
             {"workflow", workflow},
         };
@@ -6160,6 +8461,12 @@ bool ControlPlaneServer::handleTrainingRoutes(RequestContext& rc) {
             {"datasetId", datasetId},
             {"datasetVersionId", datasetVersionId},
             {"experimentId", experimentId},
+            {"packId", packId},
+            {"recipeId", recipeId},
+            {"task", task},
+            {"primaryMetric", primaryMetric},
+            {"exportTargets", exportTargets},
+            {"checkpoints", nlohmann::json::array()},
             {"trainerRuntime", trainerRuntime},
             {"algorithmId", algorithmId},
             {"algorithmVersion", algorithmVersion},
@@ -6321,6 +8628,12 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
         const auto initEval = m_policyEngine.evaluate(
             depId, polDoc, true, nlohmann::json::object(), nowMs());
 
+        const std::string executionProfile =
+            body.value("executionProfile",
+                       dag.value("executionProfile", std::string("auto_best")));
+        if (dag.is_object()) {
+            dag["executionProfile"] = executionProfile;
+        }
         nlohmann::json doc = {
             {"id", depId},
             {"name", body.value("name", pipe->value("name", depId))},
@@ -6328,6 +8641,7 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             {"pipelineVersionId", pipelineVersionId},
             {"workerId", w->id},
             {"status", "stopped"},
+            {"executionProfile", executionProfile},
             {"dag", dag},
             {"streamId", streamId},
             {"inputs", inputsJson},
@@ -6346,7 +8660,7 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             dreq.set_deployment_id(depId);
             dreq.set_pipeline_id(pipeId);
             dreq.set_pipeline_json(
-                injectCustomOperators(applyModelMetadata(dag, m_store), m_store).dump());
+                prepareDagForExecution(dag, m_store, w ? &(*w) : nullptr, executionProfile).dump());
             for (const auto& [mid, mp] : collectModelPaths()) {
                 (*dreq.mutable_model_paths())[mid] = mp;
             }
@@ -6453,11 +8767,19 @@ bool ControlPlaneServer::handleDeploymentRoutes(RequestContext& rc) {
             framedag::common::StatusReply rep;
             grpc::Status st;
             if (act == "start") {
+                auto wOpt = m_store.findWorker(checkedWorkerId);
+                const std::string depProfile =
+                    d->value("executionProfile",
+                             (*d)["dag"].is_object()
+                                 ? (*d)["dag"].value("executionProfile", std::string("auto_best"))
+                                 : std::string("auto_best"));
                 framedag::worker::DeployRequest dreq;
                 dreq.set_deployment_id(depId);
                 dreq.set_pipeline_id(d->value("pipelineId", ""));
                 dreq.set_pipeline_json(
-                    injectCustomOperators(applyModelMetadata((*d)["dag"], m_store), m_store).dump());
+                    prepareDagForExecution((*d)["dag"], m_store,
+                                           wOpt ? &(*wOpt) : nullptr, depProfile)
+                        .dump());
                 for (const auto& [mid, mp] : collectModelPaths()) {
                     (*dreq.mutable_model_paths())[mid] = mp;
                 }
@@ -7118,6 +9440,318 @@ bool ControlPlaneServer::handleHardExampleExportRoutes(RequestContext& rc) {
         std::string body(reinterpret_cast<const char*>(zipBytes.data()), zipBytes.size());
         rc.send(makeBinaryResp(http::status::ok, "application/zip", std::move(body),
                             "attachment; filename=\"framedag_" + fmt + ".zip\"", rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/hard-examples/auto-collect") {
+        if (!rc.requireScope("datasets:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        if (!body.is_object()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_json"}}, rc.cors));
+            return true;
+        }
+        const std::string datasetId = body.value("datasetId", "");
+        if (datasetId.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "dataset_id_required"}},
+                                 rc.cors));
+            return true;
+        }
+        auto ds = m_store.findDataset(datasetId);
+        if (!ds) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "dataset_not_found"}},
+                                 rc.cors));
+            return true;
+        }
+
+        const std::string reqVersionId = body.value("versionId", "");
+        nlohmann::json version;
+        if (!reqVersionId.empty()) {
+            auto v = m_store.findDatasetVersion(reqVersionId, true);
+            if (!v || v->value("datasetId", "") != datasetId) {
+                rc.send(makeJsonResp(http::status::not_found, {{"error", "version_not_found"}},
+                                     rc.cors));
+                return true;
+            }
+            if (v->value("status", "") != "draft") {
+                rc.send(makeJsonResp(http::status::conflict, {{"error", "version_frozen"}},
+                                     rc.cors));
+                return true;
+            }
+            version = *v;
+        } else {
+            auto existingVers = m_store.listDatasetVersions(datasetId);
+            int maxVer = 0;
+            bool foundDraft = false;
+            for (const auto& ev : existingVers) {
+                if (!ev.is_object()) continue;
+                maxVer = std::max(maxVer, ev.value("version", 0));
+                if (!foundDraft && ev.value("status", "") == "draft") {
+                    auto full = m_store.findDatasetVersion(ev.value("id", ""), true);
+                    if (full) {
+                        version = *full;
+                        foundDraft = true;
+                    }
+                }
+            }
+            if (!foundDraft) {
+                version = nlohmann::json({
+                    {"id", "dsv_" + framedag_auth::randomHex(12)},
+                    {"datasetId", datasetId},
+                    {"version", maxVer + 1},
+                    {"status", "draft"},
+                    {"task", ds->value("task", "detection")},
+                    {"labels", ds->value("labels", nlohmann::json::array())},
+                    {"samples", nlohmann::json::array()},
+                    {"source", "hard_example_loop"},
+                    {"note", "Auto-collected hard examples"},
+                    {"createdAt", nowMs()},
+                });
+            }
+        }
+
+        const std::string versionId = version.value("id", "");
+        const std::filesystem::path samplesDir = std::filesystem::absolute(
+            std::filesystem::path(m_cfg.dataDir) / "datasets" / datasetId / versionId / "samples");
+        std::error_code ec;
+        std::filesystem::create_directories(samplesDir, ec);
+        if (ec) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "dataset_dir_failed"}}, rc.cors));
+            return true;
+        }
+
+        nlohmann::json labels = version.value("labels", nlohmann::json::array());
+        nlohmann::json samples = version.value("samples", nlohmann::json::array());
+        std::unordered_set<std::string> labelSet;
+        for (const auto& l : labels) {
+            if (l.is_string()) labelSet.insert(l.get<std::string>());
+        }
+
+        std::unordered_set<std::string> filterIds;
+        if (body.contains("hardExampleIds") && body["hardExampleIds"].is_array()) {
+            for (const auto& idv : body["hardExampleIds"]) {
+                if (idv.is_string()) filterIds.insert(idv.get<std::string>());
+            }
+        }
+        const bool autoLabel = body.value("autoLabel", true);
+        const std::string statusFilter =
+            body.value("status", filterIds.empty() ? "pending" : "");
+        const bool hasMinConf = body.contains("minConfidence") && body["minConfidence"].is_number();
+        const bool hasMaxConf = body.contains("maxConfidence") && body["maxConfidence"].is_number();
+        const double minConf = hasMinConf ? body["minConfidence"].get<double>() : 0.0;
+        const double maxConf = hasMaxConf ? body["maxConfidence"].get<double>() : 1.0;
+
+        auto allHx = m_store.listHardExamples(statusFilter, 500);
+        int imported = 0;
+        int skipped = 0;
+        for (const auto& item : allHx) {
+            if (!item.is_object()) continue;
+            const std::string hxId = item.value("id", "");
+            if (!filterIds.empty() && !filterIds.count(hxId)) continue;
+            const double conf = item.value("confidence", 0.5);
+            if (hasMinConf && conf < minConf) continue;
+            if (hasMaxConf && conf > maxConf) continue;
+            auto full = m_store.findHardExample(hxId);
+            if (!full) {
+                ++skipped;
+                continue;
+            }
+            const std::string bytes = readFileBytes(full->value("imagePath", ""));
+            if (bytes.empty()) {
+                ++skipped;
+                continue;
+            }
+            const size_t idx = samples.size();
+            const auto dst = samplesDir / ("sample_" + std::to_string(idx) + ".img");
+            if (!writeFileBytes(dst.string(), bytes.data(), bytes.size())) {
+                ++skipped;
+                continue;
+            }
+            std::string lbl = autoLabel ? full->value("label", "") : "unlabeled";
+            if (lbl.empty() && autoLabel && full->contains("annotations") &&
+                full->at("annotations").is_array() && !full->at("annotations").empty() &&
+                full->at("annotations")[0].is_object()) {
+                lbl = full->at("annotations")[0].value("label", "");
+            }
+            if (lbl.empty()) {
+                lbl = labels.empty() ? "hard_example" : labels[0].get<std::string>();
+            }
+            if (!labelSet.count(lbl)) {
+                labelSet.insert(lbl);
+                labels.push_back(lbl);
+            }
+            nlohmann::json sampleDoc = {
+                {"id", "s_" + std::to_string(idx)},
+                {"imagePath", dst.string()},
+                {"label", lbl},
+                {"sourceType", "hard_example"},
+                {"sourceId", hxId},
+                {"autoLabeled", autoLabel},
+                {"confidence", conf},
+            };
+            if (full->contains("annotations") && full->at("annotations").is_array()) {
+                sampleDoc["annotations"] = full->at("annotations");
+            }
+            if (full->contains("imageWidth")) sampleDoc["width"] = (*full)["imageWidth"];
+            if (full->contains("imageHeight")) sampleDoc["height"] = (*full)["imageHeight"];
+            samples.push_back(std::move(sampleDoc));
+            m_store.updateHardExampleStatus(hxId, "imported");
+            ++imported;
+        }
+
+        version["labels"] = labels;
+        version["samples"] = samples;
+        if (!m_store.upsertDatasetVersion(version)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        auto saved = m_store.findDatasetVersion(versionId, false);
+        rc.send(makeJsonResp(http::status::ok,
+                             {{"datasetId", datasetId},
+                              {"versionId", versionId},
+                              {"imported", imported},
+                              {"skipped", skipped},
+                              {"version", saved ? *saved : version}},
+                             rc.cors));
+        return true;
+    }
+    if (rc.req.method() == http::verb::post && rc.path == "/v1/hard-examples/from-debug") {
+        if (!rc.requireScope("datasets:write")) return true;
+        nlohmann::json body;
+        if (!rc.parseBody(body)) return true;
+        if (!body.is_object()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_json"}}, rc.cors));
+            return true;
+        }
+        const std::string datasetId = body.value("datasetId", "");
+        const std::string b64 = body.value("imageBase64", "");
+        if (datasetId.empty() || b64.empty()) {
+            rc.send(makeJsonResp(http::status::bad_request,
+                                 {{"error", "dataset_and_image_required"}}, rc.cors));
+            return true;
+        }
+        auto ds = m_store.findDataset(datasetId);
+        if (!ds) {
+            rc.send(makeJsonResp(http::status::not_found, {{"error", "dataset_not_found"}},
+                                 rc.cors));
+            return true;
+        }
+        auto decoded = framedag_auth::base64Decode(b64);
+        if (!decoded || decoded->empty()) {
+            rc.send(makeJsonResp(http::status::bad_request, {{"error", "invalid_base64"}},
+                                 rc.cors));
+            return true;
+        }
+
+        // Find or create draft dataset version
+        nlohmann::json version;
+        int maxVer = 0;
+        bool foundDraft = false;
+        for (const auto& ev : m_store.listDatasetVersions(datasetId)) {
+            if (!ev.is_object()) continue;
+            maxVer = std::max(maxVer, ev.value("version", 0));
+            if (!foundDraft && ev.value("status", "") == "draft") {
+                auto full = m_store.findDatasetVersion(ev.value("id", ""), true);
+                if (full) {
+                    version = *full;
+                    foundDraft = true;
+                }
+            }
+        }
+        if (!foundDraft) {
+            version = nlohmann::json({
+                {"id", "dsv_" + framedag_auth::randomHex(12)},
+                {"datasetId", datasetId},
+                {"version", maxVer + 1},
+                {"status", "draft"},
+                {"task", ds->value("task", "detection")},
+                {"labels", ds->value("labels", nlohmann::json::array())},
+                {"samples", nlohmann::json::array()},
+                {"source", "debug_feedback"},
+                {"note", "Collected from Step Debug"},
+                {"createdAt", nowMs()},
+            });
+        }
+
+        const std::string versionId = version.value("id", "");
+        const std::filesystem::path samplesDir = std::filesystem::absolute(
+            std::filesystem::path(m_cfg.dataDir) / "datasets" / datasetId / versionId / "samples");
+        const std::filesystem::path hxDir =
+            std::filesystem::absolute(std::filesystem::path(m_cfg.dataDir) / "hard_examples");
+        std::error_code ec;
+        std::filesystem::create_directories(samplesDir, ec);
+        std::filesystem::create_directories(hxDir, ec);
+
+        const std::string hxId = "hx_" + framedag_auth::randomHex(12);
+        const std::filesystem::path hxImg = hxDir / (hxId + ".jpg");
+        writeFileBytes(hxImg.string(), decoded->data(), decoded->size());
+
+        nlohmann::json labels = version.value("labels", nlohmann::json::array());
+        nlohmann::json samples = version.value("samples", nlohmann::json::array());
+        std::string lbl = body.value("label", "");
+        nlohmann::json anns = body.contains("annotations") && body["annotations"].is_array()
+                                  ? body["annotations"]
+                                  : nlohmann::json::array();
+        if (lbl.empty() && !anns.empty() && anns[0].is_object()) {
+            lbl = anns[0].value("label", "");
+        }
+        if (lbl.empty()) {
+            lbl = labels.empty() ? "hard_example" : labels[0].get<std::string>();
+        }
+        bool hasLbl = false;
+        for (const auto& l : labels) {
+            if (l.is_string() && l.get<std::string>() == lbl) hasLbl = true;
+        }
+        if (!hasLbl) labels.push_back(lbl);
+
+        const size_t idx = samples.size();
+        const auto dst = samplesDir / ("sample_" + std::to_string(idx) + ".img");
+        if (!writeFileBytes(dst.string(), decoded->data(), decoded->size())) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "write_sample_failed"}}, rc.cors));
+            return true;
+        }
+
+        m_store.insertHardExample({
+            {"id", hxId},
+            {"eventId", ""},
+            {"pipelineId", body.value("pipelineId", "")},
+            {"deploymentId", ""},
+            {"label", lbl},
+            {"confidence", body.value("confidence", 0.5)},
+            {"imagePath", hxImg.string()},
+            {"imageWidth", body.value("width", 640)},
+            {"imageHeight", body.value("height", 360)},
+            {"annotations", anns},
+            {"status", "imported"},
+            {"createdAt", nowMs()},
+        });
+
+        samples.push_back({
+            {"id", "s_" + std::to_string(idx)},
+            {"imagePath", dst.string()},
+            {"label", lbl},
+            {"annotations", anns},
+            {"sourceType", "debug_feedback"},
+            {"sourceId", hxId},
+            {"autoLabeled", true},
+        });
+        version["labels"] = labels;
+        version["samples"] = samples;
+        if (!m_store.upsertDatasetVersion(version)) {
+            rc.send(makeJsonResp(http::status::internal_server_error,
+                                 {{"error", "persist_failed"}}, rc.cors));
+            return true;
+        }
+        auto saved = m_store.findDatasetVersion(versionId, false);
+        rc.send(makeJsonResp(http::status::created,
+                             {{"hardExampleId", hxId},
+                              {"datasetId", datasetId},
+                              {"versionId", versionId},
+                              {"imported", 1},
+                              {"version", saved ? *saved : version}},
+                             rc.cors));
         return true;
     }
     return false;

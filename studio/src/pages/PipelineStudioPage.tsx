@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import {
   Background,
   BaseEdge,
@@ -24,9 +24,32 @@ import {
   type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { ArrowRight, Bug, Gauge, History, Play, Plus, Save, Trash2, Upload, X } from 'lucide-react'
+import {
+  ArrowRight,
+  Box,
+  Bug,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FileCode2,
+  Gauge,
+  History,
+  Package,
+  Play,
+  Plug,
+  Plus,
+  Save,
+  Trash2,
+  Upload,
+  Workflow,
+  X,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/PageHeader'
+import { DebugOverlayPreview } from '@/components/studio/DebugOverlayPreview'
+import { ModelPickerControl } from '@/components/studio/ModelPickerControl'
+import { dagSpecToYaml, yamlToDagSpec } from '@/lib/pipelineYaml'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -59,6 +82,7 @@ import {
   fetchDatasetVersions,
   fetchDatasets,
   fetchEvaluation,
+  fetchModels,
   fetchOperators,
   fetchPipelineVersions,
   fetchPipelines,
@@ -66,6 +90,7 @@ import {
   fetchStreams,
   importEventsToDatasetVersion,
   saveCustomOperator,
+  sendDebugFrameToDataset,
   updatePipeline,
 } from '@/lib/api'
 import { useI18n } from '@/i18n/I18nContext'
@@ -81,6 +106,7 @@ import type {
   EvaluationInfo,
   GroupInputSpec,
   GroupOutputSpec,
+  ModelInfo,
   NodeDebugOutput,
   NodeGroupDef,
   OperatorDescriptor,
@@ -92,6 +118,30 @@ import type { PipelineVersionInfo } from '@/lib/api'
 
 type PortDirection = 'input' | 'output'
 
+const StudioModelsContext = createContext<Map<string, ModelInfo>>(new Map())
+
+const DATA_PORT_TYPES = new Set([
+  'Frame',
+  'Mask',
+  'Transform2D',
+  'Detections',
+  'Classifications',
+  'Keypoints',
+  'Polygons',
+  'FrameBatch',
+  'EventList',
+])
+
+const LOW_LEVEL_CATEGORIES = new Set([
+  'image.color',
+  'image.geometry',
+  'image',
+  'image.mask',
+  'image.filter',
+  'value',
+  'preprocess',
+])
+
 interface FlowNodeData extends Record<string, unknown> {
   label: string
   typeId: string
@@ -99,6 +149,11 @@ interface FlowNodeData extends Record<string, unknown> {
   category: string
   description?: string
   spatialEffect?: string
+  packId?: string
+  packName?: string
+  packVersion?: string
+  task?: string
+  exposedPorts?: string[]
   inputPorts: OperatorPort[]
   outputPorts: OperatorPort[]
   inputs: Record<string, unknown>
@@ -123,25 +178,36 @@ const CATEGORY_COLORS: Record<string, string> = {
   sink: 'border-zinc-500/70',
 }
 
+const EXECUTION_PROFILES = [
+  { id: 'auto_best', label: 'Auto Best' },
+  { id: 'nvidia_trt_fp16', label: 'TensorRT FP16' },
+  { id: 'intel_ov', label: 'OpenVINO' },
+  { id: 'cpu_ort', label: 'ONNX Runtime' },
+  { id: 'python_debug', label: 'Python Sandbox' },
+]
+
 const CATEGORY_ORDER = [
   'source',
+  'ai_infer',
+  'vision.cascade',
+  'cv_classic',
+  'postprocess',
+  'logic',
+  'sink',
+  'group',
+  'image.custom',
   'image.color',
   'image.geometry',
   'image',
   'image.mask',
   'image.filter',
-  'image.custom',
   'value',
   'preprocess',
-  'ai_infer',
-  'cv_classic',
-  'postprocess',
-  'logic',
-  'sink',
 ]
 
 const CATEGORY_LABELS: Record<string, string> = {
   source: 'Source',
+  'vision.cascade': 'Vision Cascade',
   'image.color': 'Image · Color/Exposure',
   'image.geometry': 'Image · Geometry',
   image: 'Image',
@@ -160,7 +226,13 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 const TYPE_STYLE: Record<string, { color: string; shape: string; label: string }> = {
   Frame: { color: '#3b82f6', shape: 'rounded-[3px]', label: 'Frame' },
+  FrameBatch: { color: '#2563eb', shape: 'rounded-[3px]', label: 'Batch' },
   Mask: { color: '#a855f7', shape: 'rotate-45 rounded-[2px]', label: 'Mask' },
+  Detections: { color: '#10b981', shape: 'rounded-[3px]', label: 'Detections' },
+  Classifications: { color: '#06b6d4', shape: 'rounded-[3px]', label: 'Classes' },
+  Keypoints: { color: '#14b8a6', shape: 'rounded-[3px]', label: 'Keypoints' },
+  Polygons: { color: '#8b5cf6', shape: 'rounded-[3px]', label: 'Polygons' },
+  EventList: { color: '#f97316', shape: 'rounded-[3px]', label: 'Events' },
   Float: { color: '#94a3b8', shape: 'rounded-full', label: 'Float' },
   Int: { color: '#64748b', shape: 'rounded-full', label: 'Int' },
   Bool: { color: '#ef4444', shape: 'rounded-full', label: 'Bool' },
@@ -189,7 +261,11 @@ function defaultLiteralValue(port: OperatorPort): unknown {
 }
 
 function isEditableLiteral(port: OperatorPort) {
-  return Boolean(port.literal) && !['Frame', 'Mask', 'Transform2D'].includes(port.type)
+  return Boolean(port.literal) && !DATA_PORT_TYPES.has(port.type)
+}
+
+function isDataPort(port: OperatorPort) {
+  return DATA_PORT_TYPES.has(port.type) || !port.literal
 }
 
 function JsonLiteralControl({
@@ -319,11 +395,9 @@ function LiteralControl({
 function InputPortRow({
   nodeId,
   port,
-  inputs,
 }: {
   nodeId: string
   port: OperatorPort
-  inputs: Record<string, unknown>
 }) {
   const { t } = useI18n()
   const connections = useNodeConnections({
@@ -331,13 +405,10 @@ function InputPortRow({
     handleType: 'target',
     handleId: port.name,
   })
-  const rf = useReactFlow<Node<FlowNodeData>>()
   const connected = connections.length > 0
   const style = portStyle(port.type)
-  const value = inputs[port.name] ?? port.defaultValue
-  const editable = isEditableLiteral(port) && !connected
   return (
-    <div className="relative flex min-h-[22px] items-center gap-1.5 pl-2 pr-1">
+    <div className="relative flex min-h-[22px] items-center gap-1.5 pl-2.5 pr-2">
       <Handle
         type="target"
         position={Position.Left}
@@ -345,30 +416,15 @@ function InputPortRow({
         className={`!h-2.5 !w-2.5 !border-0 ${style.shape}`}
         style={{ background: style.color, left: -5 }}
       />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1">
-          <span className="truncate text-[10px] text-muted-foreground" title={port.name}>
-            {t(port.label ?? port.name)}
-          </span>
-          {port.required && !connected && !editable ? (
-            <span className="text-[9px] text-destructive">*</span>
-          ) : null}
-        </div>
-        {editable ? (
-          <div className="mt-0.5">
-            <LiteralControl
-              port={port}
-              value={value}
-              compact
-              onChange={(next) => {
-                const current = (rf.getNode(nodeId)?.data as FlowNodeData | undefined)?.inputs ?? {}
-                rf.updateNodeData(nodeId, { inputs: { ...current, [port.name]: next } })
-              }}
-            />
-          </div>
+      <div className="flex min-w-0 flex-1 items-center gap-1">
+        <span className="truncate text-[10.5px] text-ink-2" title={port.name}>
+          {t(port.label ?? port.name)}
+        </span>
+        {port.required && !connected && !port.literal ? (
+          <span className="text-[9px] text-destructive">*</span>
         ) : null}
       </div>
-      <span className="shrink-0 text-[9px] font-mono text-muted-foreground/70">{port.type}</span>
+      <span className="shrink-0 font-mono text-[9px] text-muted-foreground/70">{style.label}</span>
     </div>
   )
 }
@@ -377,11 +433,11 @@ function OutputPortRow({ port }: { port: OperatorPort }) {
   const { t } = useI18n()
   const style = portStyle(port.type)
   return (
-    <div className="relative flex min-h-[20px] items-center justify-end gap-1.5 pl-2 pr-2">
-      <span className="truncate text-right text-[10px] text-muted-foreground" title={port.name}>
+    <div className="relative flex min-h-[20px] items-center justify-end gap-1.5 pl-2 pr-2.5">
+      <span className="truncate text-right text-[10.5px] text-ink-2" title={port.name}>
         {t(port.label ?? port.name)}
       </span>
-      <span className="shrink-0 text-[9px] font-mono text-muted-foreground/70">{port.type}</span>
+      <span className="shrink-0 font-mono text-[9px] text-muted-foreground/70">{style.label}</span>
       <Handle
         type="source"
         position={Position.Right}
@@ -395,12 +451,47 @@ function OutputPortRow({ port }: { port: OperatorPort }) {
 
 function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
   const { t } = useI18n()
+  const modelsMap = useContext(StudioModelsContext)
+  const targetConns = useNodeConnections({ id, handleType: 'target' })
+  const connectedSet = useMemo(
+    () => new Set(targetConns.map((c) => c.targetHandle ?? 'frame')),
+    [targetConns],
+  )
+  const exposedSet = useMemo(() => new Set(data.exposedPorts ?? []), [data.exposedPorts])
+
   const accent = CATEGORY_COLORS[data.category] ?? 'border-border'
   const inputs = data.inputPorts?.length ? data.inputPorts : FALLBACK_IN
   const outputs = data.outputPorts?.length ? data.outputPorts : FALLBACK_OUT
+  const visibleInputs = inputs.filter(
+    (p) => isDataPort(p) || exposedSet.has(p.name) || connectedSet.has(p.name),
+  )
+
+  const nodeInputs = data.inputs ?? {}
+  const modelId =
+    typeof nodeInputs.model_id === 'string' && nodeInputs.model_id
+      ? nodeInputs.model_id
+      : typeof nodeInputs.model === 'string' && nodeInputs.model
+        ? nodeInputs.model
+        : ''
+  const boundModel = modelId ? modelsMap.get(modelId) : undefined
+
+  const summaryPills = useMemo(() => {
+    const pills: string[] = []
+    for (const p of inputs) {
+      if (isDataPort(p) || p.name === 'model_id' || p.name === 'model') continue
+      if (p.ui?.group === 'advanced' || p.type === 'Json') continue
+      const val = nodeInputs[p.name] ?? p.defaultValue
+      if (val === undefined || val === null || val === '') continue
+      const label = p.name.replace(/_/g, ' ')
+      pills.push(`${label}: ${typeof val === 'number' ? Number(val.toFixed(3)) : String(val)}`)
+      if (pills.length >= 3) break
+    }
+    return pills
+  }, [inputs, nodeInputs])
+
   return (
     <div
-      className={`min-w-[230px] max-w-[270px] rounded-control border bg-card pb-1.5 shadow-card transition-shadow ${accent} ${
+      className={`min-w-[215px] max-w-[265px] rounded-control border bg-card pb-1.5 shadow-card transition-shadow ${accent} ${
         selected ? 'ring-2 ring-brand/50 ring-offset-2 ring-offset-canvas' : ''
       }`}
     >
@@ -408,20 +499,66 @@ function OperatorNode({ id, data, selected }: NodeProps<Node<FlowNodeData>>) {
         <span className="truncate text-[11.5px] font-semibold text-ink" title={t(data.description ?? data.label)}>
           {t(data.label)}
         </span>
-        <Badge variant={data.runtime === 'python' ? 'info' : 'secondary'} className="shrink-0 px-1.5 py-0 text-[9px]">
-          {data.runtime === 'python' ? 'Py' : data.category === 'group' ? 'G' : 'C++'}
+        <Badge
+          variant={data.packId ? 'success' : data.runtime === 'python' ? 'info' : 'secondary'}
+          className="shrink-0 px-1.5 py-0 text-[9px]"
+        >
+          {data.packId ? 'Pack' : data.runtime === 'python' ? 'Py' : data.category === 'group' ? 'G' : 'C++'}
         </Badge>
       </div>
-      <div className="pt-1">
-        {inputs.map((p) => (
-          <InputPortRow
-            key={p.name}
-            nodeId={id}
-            port={p}
-            inputs={data.inputs ?? {}}
-          />
-        ))}
-      </div>
+
+      {data.packId && (
+        <div className="flex items-center gap-1 px-2.5 pt-1 text-[9.5px] text-ink-3">
+          <Package className="size-2.5 shrink-0" />
+          <span className="truncate">{data.packName || data.packId}</span>
+        </div>
+      )}
+
+      {(modelId || summaryPills.length > 0) && (
+        <div className="space-y-1 px-2.5 pt-1.5">
+          {modelId && (
+            <div className="flex items-center gap-1 rounded bg-inset px-1.5 py-0.5 text-[9.5px] shadow-hairline">
+              <Box className="size-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span className="min-w-0 flex-1 truncate font-medium text-ink">
+                {boundModel
+                  ? `${boundModel.name} v${boundModel.versionSeq ?? 1}`
+                  : modelId}
+              </span>
+              {boundModel?.stage && (
+                <span
+                  className={`shrink-0 rounded px-1 font-mono text-[8px] uppercase ${
+                    boundModel.stage === 'production'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-muted text-ink-3'
+                  }`}
+                >
+                  {boundModel.stage === 'production' ? 'PROD' : boundModel.stage.slice(0, 4)}
+                </span>
+              )}
+            </div>
+          )}
+          {summaryPills.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {summaryPills.map((pill) => (
+                <span
+                  key={pill}
+                  className="max-w-full truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[9px] text-ink-2"
+                >
+                  {pill}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {visibleInputs.length > 0 && (
+        <div className="pt-1.5">
+          {visibleInputs.map((p) => (
+            <InputPortRow key={p.name} nodeId={id} port={p} />
+          ))}
+        </div>
+      )}
       <div className="mt-1 border-t border-dashed border-line pt-1">
         {outputs.map((p) => (
           <OutputPortRow key={p.name} port={p} />
@@ -551,6 +688,7 @@ function makeFlowNode(
   n: DagNodeSpec,
   desc: OperatorDescriptor | undefined,
   position: { x: number; y: number },
+  exposedPorts?: string[],
 ): Node<FlowNodeData> {
   const { inputPorts, outputPorts } = portsForDescriptor(desc)
   return {
@@ -564,9 +702,14 @@ function makeFlowNode(
       category: desc?.category ?? (n.type.startsWith('group.') ? 'group' : 'cv_classic'),
       description: desc?.description,
       spatialEffect: desc?.spatialEffect,
+      packId: desc?.packId,
+      packName: desc?.packName,
+      packVersion: desc?.packVersion,
+      task: desc?.task,
+      exposedPorts: exposedPorts ?? [],
       inputPorts,
       outputPorts,
-      inputs: { ...(n.inputs ?? {}) },
+      inputs: { ...n.inputs },
     },
   }
 }
@@ -577,6 +720,7 @@ function dagToFlow(
 ): { nodes: Node<FlowNodeData>[]; edges: Edge[] } {
   const cols = 4
   const savedPositions = dag.ui?.positions ?? {}
+  const savedExposed = dag.ui?.exposedPorts ?? {}
   const nodes: Node<FlowNodeData>[] = (dag.nodes ?? []).map((n, idx) => {
     const desc = opsMap.get(n.type)
     const row = Math.floor(idx / cols)
@@ -594,9 +738,14 @@ function dagToFlow(
         category: desc?.category ?? 'cv_classic',
         description: desc?.description,
         spatialEffect: desc?.spatialEffect,
+        packId: desc?.packId,
+        packName: desc?.packName,
+        packVersion: desc?.packVersion,
+        task: desc?.task,
+        exposedPorts: savedExposed[n.id] ?? [],
         inputPorts,
         outputPorts,
-        inputs: { ...(n.inputs ?? {}) },
+        inputs: { ...n.inputs },
       },
     }
   })
@@ -629,11 +778,18 @@ function typeCompatible(source: string, target: string) {
 
 interface Props {
   onDeployed: (deploymentId: string) => void
+  initialModelId?: string
+  onConsumedInitialModel?: () => void
 }
 
-export function PipelineStudioPage({ onDeployed }: Props) {
+export function PipelineStudioPage({
+  onDeployed,
+  initialModelId,
+  onConsumedInitialModel,
+}: Props) {
   const { t } = useI18n()
   const [operators, setOperators] = useState<OperatorDescriptor[]>([])
+  const [models, setModels] = useState<ModelInfo[]>([])
   const [pipelines, setPipelines] = useState<PipelineInfo[]>([])
   const [streams, setStreams] = useState<StreamInfo[]>([])
   const [policies, setPolicies] = useState<ActivationPolicyInfo[]>([])
@@ -649,6 +805,10 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const [activeDebugPort, setActiveDebugPort] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [jsonDraft, setJsonDraft] = useState('')
+  const [showRawJson, setShowRawJson] = useState(false)
+  const [showAdvancedParams, setShowAdvancedParams] = useState(false)
+  const [showLowLevelPalette, setShowLowLevelPalette] = useState(false)
+  const [dataLoaded, setDataLoaded] = useState(false)
   const [customImageB64, setCustomImageB64] = useState<string | undefined>(undefined)
   const [paletteSearch, setPaletteSearch] = useState('')
   const [customOperators, setCustomOperators] = useState<CustomOperatorInfo[]>([])
@@ -684,6 +844,16 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   const [evalBusy, setEvalBusy] = useState(false)
   const [evalResult, setEvalResult] = useState<EvaluationInfo | null>(null)
   const [evalHistory, setEvalHistory] = useState<EvaluationInfo[]>([])
+  const [feedbackDatasetId, setFeedbackDatasetId] = useState('')
+  const [sendingFeedback, setSendingFeedback] = useState(false)
+
+  // Execution Profile & bidirectional YAML editor state
+  const [executionProfile, setExecutionProfile] = useState<string>('auto_best')
+  const [viewMode, setViewMode] = useState<'canvas' | 'yaml'>('canvas')
+  const [yamlDraft, setYamlDraft] = useState<string>('')
+  const [yamlError, setYamlError] = useState<string>('')
+
+  const modelsMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models])
 
   const groupOperators = useMemo(
     () => Object.entries(groups).map(([key, def]) => groupToDescriptor(key, def)),
@@ -696,6 +866,8 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     (pipe: PipelineInfo, baseOps: OperatorDescriptor[]) => {
       const pipeGroups = pipe.dag.groups ?? {}
       setGroups(pipeGroups)
+      setExecutionProfile(pipe.dag.executionProfile || 'auto_best')
+      setYamlError('')
       const map = dagOpsMap(baseOps, pipeGroups)
       const f = dagToFlow(pipe.dag, map)
       const initialNodeId = f.nodes[0]?.id ?? null
@@ -721,29 +893,126 @@ export function PipelineStudioPage({ onDeployed }: Props) {
   useEffect(() => {
     void (async () => {
       try {
-        const [ops, pipes, strms, pols, customOps] = await Promise.all([
+        const [ops, pipes, strms, pols, customOps, mdls] = await Promise.all([
           fetchOperators(),
           fetchPipelines(),
           fetchStreams().catch(() => [] as StreamInfo[]),
           fetchPolicies().catch(() => [] as ActivationPolicyInfo[]),
           fetchCustomOperators().catch(() => [] as CustomOperatorInfo[]),
+          fetchModels().catch(() => [] as ModelInfo[]),
         ])
         setOperators(ops)
         setPipelines(pipes)
         setStreams(strms)
         setPolicies(pols)
         setCustomOperators(customOps)
+        setModels(mdls)
         if (strms.length > 0) setDeployStreamId(strms[0].id)
         if (pols.length > 0) setDeployPolicyId(pols[0].id)
-        if (pipes.length > 0) {
+        if (pipes.length > 0 && !initialModelId) {
           setSelectedPipeId(pipes[0].id)
           loadPipelineIntoCanvas(pipes[0], ops)
+        } else if (pipes.length > 0) {
+          setSelectedPipeId(pipes[0].id)
         }
+        setDataLoaded(true)
       } catch (err) {
         toast.error(err instanceof Error ? err.message : t('Failed to load operators / pipelines'))
       }
     })()
-  }, [loadPipelineIntoCanvas, t])
+  }, [initialModelId, loadPipelineIntoCanvas, t])
+
+  // 1-Click Train / Model Library -> Inference Orchestration handoff.
+  useEffect(() => {
+    if (!dataLoaded || !initialModelId) return
+    const mdl = models.find((m) => m.id === initialModelId)
+    if (!mdl) {
+      onConsumedInitialModel?.()
+      return
+    }
+    const matchedOp =
+      operators.find(
+        (op) =>
+          mdl.packId &&
+          op.packId === mdl.packId &&
+          (!mdl.task || !op.task || op.task === mdl.task),
+      ) ??
+      operators.find((op) => mdl.task && op.task === mdl.task) ??
+      operators.find((op) =>
+        op.inputPorts.some((p) => p.ui?.widget === 'model_select' || p.name === 'model_id'),
+      )
+    if (!matchedOp) {
+      toast.error(t('No compatible inference operator found for model {name}', { name: mdl.name }))
+      onConsumedInitialModel?.()
+      return
+    }
+    const srcOp = operators.find((op) => op.typeId === 'source.test_pattern')
+    const sinkOp = operators.find((op) => op.typeId === 'sink.event')
+    const map = dagOpsMap(operators, {})
+    const inferDefaults: Record<string, unknown> = { model_id: mdl.id }
+    for (const p of matchedOp.inputPorts) {
+      if (isEditableLiteral(p) && p.name !== 'model_id' && p.defaultValue !== undefined) {
+        inferDefaults[p.name] = p.defaultValue
+      }
+    }
+    const srcNode = makeFlowNode(
+      'src',
+      { id: 'src', type: srcOp?.typeId ?? 'source.test_pattern', inputs: { width: 640, height: 360, target_fps: 15 } },
+      srcOp ?? map.get('source.test_pattern'),
+      { x: 40, y: 120 },
+    )
+    const inferNode = makeFlowNode(
+      'infer',
+      { id: 'infer', type: matchedOp.typeId, inputs: inferDefaults },
+      matchedOp,
+      { x: 340, y: 120 },
+    )
+    const sinkNode = makeFlowNode(
+      'sink',
+      { id: 'sink', type: sinkOp?.typeId ?? 'sink.event', inputs: {} },
+      sinkOp ?? map.get('sink.event'),
+      { x: 660, y: 120 },
+    )
+    const newNodes = [srcNode, { ...inferNode, selected: true }, sinkNode]
+    const newEdges: Edge[] = [
+      {
+        id: 'handoff-src-infer',
+        source: 'src',
+        target: 'infer',
+        sourceHandle: srcNode.data.outputPorts[0]?.name ?? 'frame',
+        targetHandle: inferNode.data.inputPorts.find((p) => isDataPort(p))?.name ?? 'frame',
+        type: 'deletable',
+        animated: true,
+        style: { stroke: portStyle('Frame').color },
+      },
+      {
+        id: 'handoff-infer-sink',
+        source: 'infer',
+        target: 'sink',
+        sourceHandle: inferNode.data.outputPorts[0]?.name ?? 'frame',
+        targetHandle: sinkNode.data.inputPorts.find((p) => isDataPort(p))?.name ?? 'frame',
+        type: 'deletable',
+        animated: true,
+        style: { stroke: portStyle('Frame').color },
+      },
+    ]
+    setGroups({})
+    setNodes(newNodes)
+    setEdges(newEdges)
+    setSelectedNodeId('infer')
+    setSelectedNodeIds(['infer'])
+    setSelectedEdgeIds([])
+    setDebugRes(null)
+    setActiveDebugNode(null)
+    setActiveDebugPort(null)
+    toast.success(
+      t('Loaded {model} with {op}. Click Step Debug Single Frame or Save to continue.', {
+        model: mdl.name,
+        op: matchedOp.displayName,
+      }),
+    )
+    onConsumedInitialModel?.()
+  }, [dataLoaded, initialModelId, models, onConsumedInitialModel, operators, setEdges, setNodes, t])
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -878,11 +1147,18 @@ export function PipelineStudioPage({ onDeployed }: Props) {
 
   const buildDag = useCallback((): DagSpec => {
     const positions: Record<string, { x: number; y: number }> = {}
-    for (const n of nodes) positions[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) }
+    const exposedPorts: Record<string, string[]> = {}
+    for (const n of nodes) {
+      positions[n.id] = { x: Math.round(n.position.x), y: Math.round(n.position.y) }
+      if (n.data.exposedPorts && n.data.exposedPorts.length > 0) {
+        exposedPorts[n.id] = [...n.data.exposedPorts]
+      }
+    }
     return {
       id: selectedPipeId,
       name: currentPipe?.name ?? selectedPipeId,
       execution_mode: currentPipe?.dag.execution_mode ?? 'realtime_stream',
+      executionProfile,
       queue_capacity: currentPipe?.dag.queue_capacity ?? 4,
       nodes: nodes.map((n) => {
         const connected = new Set(
@@ -901,9 +1177,12 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         to: e.targetHandle ? `${e.target}:${e.targetHandle}` : e.target,
       })),
       ...(Object.keys(groups).length > 0 ? { groups } : {}),
-      ui: { positions },
+      ui: {
+        positions,
+        ...(Object.keys(exposedPorts).length > 0 ? { exposedPorts } : {}),
+      },
     }
-  }, [currentPipe, edges, groups, nodes, selectedPipeId])
+  }, [currentPipe, edges, executionProfile, groups, nodes, selectedPipeId])
 
   const findPort = useCallback(
     (nodeId: string | null | undefined, handleId: string | null | undefined, dir: PortDirection) => {
@@ -986,6 +1265,11 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         category: op.category,
         description: op.description,
         spatialEffect: op.spatialEffect,
+        packId: op.packId,
+        packName: op.packName,
+        packVersion: op.packVersion,
+        task: op.task,
+        exposedPorts: [],
         inputPorts,
         outputPorts,
         inputs: defaultInputs,
@@ -999,6 +1283,20 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     setSelectedNodeIds([id])
     setSelectedEdgeIds([])
     setJsonDraft(JSON.stringify(defaultInputs, null, 2))
+  }
+
+  const toggleExposedPort = (portName: string) => {
+    if (!selectedNodeId) return
+    setNodes((ns) =>
+      ns.map((n) => {
+        if (n.id !== selectedNodeId) return n
+        const current = n.data.exposedPorts ?? []
+        const next = current.includes(portName)
+          ? current.filter((p) => p !== portName)
+          : [...current, portName]
+        return { ...n, data: { ...n.data, exposedPorts: next } }
+      }),
+    )
   }
 
 
@@ -1569,11 +1867,66 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     }
   }
 
+  const handleSwitchViewMode = (mode: 'canvas' | 'yaml') => {
+    if (mode === 'yaml') {
+      setYamlDraft(dagSpecToYaml(buildDag(), { name: currentPipe?.name, executionProfile }))
+      setYamlError('')
+    }
+    setViewMode(mode)
+  }
+
+  const handleApplyYaml = () => {
+    const parsed = yamlToDagSpec(yamlDraft)
+    if (parsed.error || !parsed.dag) {
+      setYamlError(parsed.error || t('Invalid pipeline YAML'))
+      return
+    }
+    const nextGroups = parsed.dag.groups ?? {}
+    setGroups(nextGroups)
+    if (parsed.executionProfile) {
+      setExecutionProfile(parsed.executionProfile)
+    }
+    const map = dagOpsMap(operators, nextGroups)
+    const f = dagToFlow(parsed.dag, map)
+    setNodes(f.nodes)
+    setEdges(f.edges)
+    setSelectedNodeId(f.nodes[0]?.id ?? null)
+    setYamlError('')
+    setViewMode('canvas')
+    toast.success(t('YAML applied to canvas'))
+  }
+
+  const handleCopyYaml = async () => {
+    const content = viewMode === 'yaml' ? yamlDraft : dagSpecToYaml(buildDag(), { name: currentPipe?.name, executionProfile })
+    try {
+      await navigator.clipboard.writeText(content)
+      toast.success(t('YAML copied'))
+    } catch {
+      toast.error(t('Failed to copy YAML'))
+    }
+  }
+
+  const handleDownloadYaml = () => {
+    const content = viewMode === 'yaml' ? yamlDraft : dagSpecToYaml(buildDag(), { name: currentPipe?.name, executionProfile })
+    const blob = new Blob([content], { type: 'application/x-yaml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${selectedPipeId || 'pipeline'}.pipeline.yaml`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
   const handleDebugFrame = async () => {
     if (!selectedPipeId) return
     setBusy(true)
     try {
-      const res = await debugPipelineFrame(selectedPipeId, buildDag(), customImageB64)
+      const res = await debugPipelineFrame(
+        selectedPipeId,
+        buildDag(),
+        customImageB64,
+        executionProfile,
+      )
       setDebugRes(res)
       setActiveDebugNode(res.nodes[res.nodes.length - 1] ?? null)
       setActiveDebugPort(null)
@@ -1610,6 +1963,7 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         name: deployName.trim() || t('{name} Instance', { name: currentPipe.name }),
         streamId: deployStreamId === '__builtin__' ? undefined : deployStreamId,
         policyId: deployPolicyId === '__none__' ? undefined : deployPolicyId,
+        executionProfile,
         autoStart: true,
       })
       toast.success(t('Deployed and started: {name}', { name: dep.name }))
@@ -1643,31 +1997,54 @@ export function PipelineStudioPage({ onDeployed }: Props) {
     )
   }, [edges, selectedNodeId])
 
-  const groupedOperators = useMemo(() => {
+  const { packOperatorGroups, coreOperatorGroups, lowLevelOperatorGroups } = useMemo(() => {
     const q = paletteSearch.trim().toLowerCase()
     const filtered = allOperators.filter((op) => {
       if (!q) return true
       return (
         t(op.displayName).toLowerCase().includes(q) ||
         op.typeId.toLowerCase().includes(q) ||
-        t(op.description).toLowerCase().includes(q)
+        t(op.description).toLowerCase().includes(q) ||
+        (op.packName ?? '').toLowerCase().includes(q) ||
+        (op.packId ?? '').toLowerCase().includes(q) ||
+        (op.task ?? '').toLowerCase().includes(q)
       )
     })
-    const groups = new Map<string, OperatorDescriptor[]>()
+    const packMap = new Map<string, { label: string; version: string; ops: OperatorDescriptor[] }>()
+    const coreMap = new Map<string, OperatorDescriptor[]>()
+    const lowMap = new Map<string, OperatorDescriptor[]>()
     for (const op of filtered) {
+      if (op.packId) {
+        const cur = packMap.get(op.packId) ?? {
+          label: op.packName || op.packId,
+          version: op.packVersion || '',
+          ops: [],
+        }
+        cur.ops.push(op)
+        packMap.set(op.packId, cur)
+        continue
+      }
       const cat = op.category || 'other'
-      const list = groups.get(cat) ?? []
+      const target = LOW_LEVEL_CATEGORIES.has(cat) ? lowMap : coreMap
+      const list = target.get(cat) ?? []
       list.push(op)
-      groups.set(cat, list)
+      target.set(cat, list)
     }
-    const ordered: Array<[string, OperatorDescriptor[]]> = []
-    for (const cat of CATEGORY_ORDER) {
-      if (groups.has(cat)) ordered.push([cat, groups.get(cat)!])
+    const orderMap = (mp: Map<string, OperatorDescriptor[]>) => {
+      const ordered: Array<[string, OperatorDescriptor[]]> = []
+      for (const cat of CATEGORY_ORDER) {
+        if (mp.has(cat)) ordered.push([cat, mp.get(cat)!])
+      }
+      for (const [cat, list] of mp) {
+        if (!CATEGORY_ORDER.includes(cat)) ordered.push([cat, list])
+      }
+      return ordered
     }
-    for (const [cat, list] of groups) {
-      if (!CATEGORY_ORDER.includes(cat)) ordered.push([cat, list])
+    return {
+      packOperatorGroups: Array.from(packMap.entries()),
+      coreOperatorGroups: orderMap(coreMap),
+      lowLevelOperatorGroups: orderMap(lowMap),
     }
-    return ordered
   }, [allOperators, paletteSearch, t])
 
   const activeDebugPortData = useMemo(() => {
@@ -1697,6 +2074,18 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 {pipelines.map((p) => (
                   <SelectItem key={p.id} value={p.id}>
                     {p.name} (v{p.version})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select value={executionProfile} onValueChange={setExecutionProfile}>
+              <SelectTrigger className="h-8 w-[150px] text-xs" title={t('Execution Profile')}>
+                <SelectValue placeholder={t('Execution Profile')} />
+              </SelectTrigger>
+              <SelectContent>
+                {EXECUTION_PROFILES.map((ep) => (
+                  <SelectItem key={ep.id} value={ep.id}>
+                    {t(ep.label)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -1768,7 +2157,83 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           <CardContent className="min-h-0 flex-1 p-0">
             <ScrollArea className="h-full px-3 pb-3 pt-2">
               <div className="space-y-3">
-                {groupedOperators.map(([category, ops]) => (
+                {packOperatorGroups.length > 0 && (
+                  <div className="space-y-2 rounded-control border border-emerald-500/25 bg-emerald-500/5 p-2">
+                    <div className="flex items-center gap-1.5 px-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-emerald-700 dark:text-emerald-300">
+                      <Package className="size-3" />
+                      {t('Installed Algorithm Packs')}
+                    </div>
+                    {packOperatorGroups.map(([packId, group]) => (
+                      <div key={packId} className="space-y-1">
+                        <div className="flex items-center justify-between gap-1 px-0.5 text-[10px] text-ink-2">
+                          <span className="truncate font-medium">{group.label}</span>
+                          {group.version && (
+                            <span className="shrink-0 font-mono text-[9px] text-ink-3">
+                              v{group.version}
+                            </span>
+                          )}
+                        </div>
+                        {group.ops.map((op) => (
+                          <button
+                            key={op.typeId}
+                            type="button"
+                            onClick={() => addOperatorNode(op)}
+                            className="group w-full overflow-hidden rounded-control border border-line/80 bg-surface p-2 text-left shadow-hairline transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-hover hover:shadow-btn active:scale-[0.99]"
+                          >
+                            <div className="flex min-w-0 items-center justify-between gap-1">
+                              <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink" title={t(op.displayName)}>
+                                {t(op.displayName)}
+                              </span>
+                              <Plus className="h-3 w-3 shrink-0 text-ink-3 transition-colors group-hover:text-ink" />
+                            </div>
+                            <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
+                              <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-3">
+                                {op.typeId}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {op.implementations && op.implementations.length > 0 && (
+                                  <div className="flex items-center gap-0.5">
+                                    {op.implementations.slice(0, 3).map((impl) => {
+                                      const b = impl.backend.toLowerCase()
+                                      const shortLabel = b.includes('tensorrt') || b === 'trt'
+                                        ? 'TRT'
+                                        : b.includes('openvino') || b === 'ov'
+                                          ? 'OV'
+                                          : b.includes('onnx') || b === 'ort'
+                                            ? 'ORT'
+                                            : b.includes('python')
+                                              ? 'PY'
+                                              : impl.backend.slice(0, 3).toUpperCase()
+                                      return (
+                                        <Badge
+                                          key={`${op.typeId}-${impl.backend}-${impl.symbol ?? ''}`}
+                                          variant="secondary"
+                                          className="px-1 py-0 font-mono text-[8px]"
+                                        >
+                                          {shortLabel}
+                                        </Badge>
+                                      )
+                                    })}
+                                  </div>
+                                )}
+                                {op.task && (
+                                  <Badge variant="outline" className="px-1 py-0 text-[8.5px]">
+                                    {t(op.task)}
+                                  </Badge>
+                                )}
+                                <Badge variant="success" className="px-1 py-0 text-[9px]">
+                                  Pack
+                                </Badge>
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {coreOperatorGroups.map(([category, ops]) => (
                   <div key={category}>
                     <div className="mb-1 px-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">
                       {t(CATEGORY_LABELS[category] ?? category)}
@@ -1800,19 +2265,119 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                     </div>
                   </div>
                 ))}
+
+                {lowLevelOperatorGroups.length > 0 && (
+                  <div className="border-t border-line pt-2">
+                    <button
+                      type="button"
+                      className="flex w-full items-center justify-between rounded px-1 py-1 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-ink-3 hover:bg-hover hover:text-ink"
+                      onClick={() => setShowLowLevelPalette((v) => !v)}
+                    >
+                      <span>{t('Basic Image Processing & Values')}</span>
+                      {showLowLevelPalette || paletteSearch.trim() ? (
+                        <ChevronDown className="size-3.5" />
+                      ) : (
+                        <ChevronRight className="size-3.5" />
+                      )}
+                    </button>
+                    {(showLowLevelPalette || paletteSearch.trim().length > 0) && (
+                      <div className="mt-2 space-y-3">
+                        {lowLevelOperatorGroups.map(([category, ops]) => (
+                          <div key={category}>
+                            <div className="mb-1 px-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">
+                              {t(CATEGORY_LABELS[category] ?? category)}
+                            </div>
+                            <div className="space-y-1.5">
+                              {ops.map((op) => (
+                                <button
+                                  key={op.typeId}
+                                  type="button"
+                                  onClick={() => addOperatorNode(op)}
+                                  className="group w-full overflow-hidden rounded-control border border-line/80 bg-surface p-2 text-left shadow-hairline transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-hover hover:shadow-btn active:scale-[0.99]"
+                                >
+                                  <div className="flex min-w-0 items-center justify-between gap-1">
+                                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink" title={t(op.displayName)}>
+                                      {t(op.displayName)}
+                                    </span>
+                                    <Plus className="h-3 w-3 shrink-0 text-ink-3 transition-colors group-hover:text-ink" />
+                                  </div>
+                                  <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
+                                    <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-3">
+                                      {op.typeId}
+                                    </span>
+                                    <Badge variant={op.runtime === 'python' ? 'info' : 'secondary'} className="ml-1 shrink-0 px-1 py-0 text-[9px]">
+                                      {op.runtime === 'python' ? 'Py' : op.category === 'group' ? 'G' : 'C++'}
+                                    </Badge>
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </ScrollArea>
           </CardContent>
         </Card>
 
-        {/* React Flow Canvas */}
+        {/* React Flow Canvas / YAML View */}
         <Card className="min-h-0 gap-0 overflow-hidden py-0 lg:col-span-6">
-          <div className="surface-grid relative h-full w-full">
-            <div className="absolute top-3 right-3 z-10 flex items-center gap-1.5">
-              <span className="rounded-full bg-surface/90 px-2.5 py-1 text-[10.5px] font-medium text-ink-3 shadow-hairline backdrop-blur">
+          <div className="flex h-10 shrink-0 items-center justify-between border-b border-line/80 bg-surface/90 px-3">
+            <div className="flex items-center gap-1 rounded-control border border-line/80 bg-bg p-0.5">
+              <Button
+                variant={viewMode === 'canvas' ? 'default' : 'ghost'}
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => handleSwitchViewMode('canvas')}
+              >
+                <Workflow className="mr-1 size-3" />
+                {t('Canvas')}
+              </Button>
+              <Button
+                variant={viewMode === 'yaml' ? 'default' : 'ghost'}
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => handleSwitchViewMode('yaml')}
+              >
+                <FileCode2 className="mr-1 size-3" />
+                YAML
+              </Button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="rounded-full bg-bg px-2 py-0.5 text-[10.5px] font-medium text-ink-3">
                 {t('{nodes} nodes · {edges} edges', { nodes: nodes.length, edges: edges.length })}
               </span>
-              {selectedCount > 0 && (
+              {viewMode === 'yaml' && (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => void handleCopyYaml()}
+                    title={t('Copy YAML')}
+                  >
+                    <Copy className="mr-1 size-3" />
+                    {t('Copy')}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={handleDownloadYaml}
+                    title={t('Download .pipeline.yaml')}
+                  >
+                    <Download className="mr-1 size-3" />
+                    {t('Export')}
+                  </Button>
+                  <Button size="sm" className="h-7 px-2.5 text-[11px]" onClick={handleApplyYaml}>
+                    {t('Apply to Canvas')}
+                  </Button>
+                </>
+              )}
+              {viewMode === 'canvas' && selectedCount > 0 && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -1825,38 +2390,60 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 </Button>
               )}
             </div>
-            <ReactFlow
-              nodes={nodes}
-              edges={edges}
-              nodeTypes={nodeTypes}
-              edgeTypes={edgeTypes}
-              deleteKeyCode={null}
-              defaultEdgeOptions={{ type: 'deletable' }}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
-              onConnect={onConnect}
-              isValidConnection={isValidConnection}
-              onSelectionChange={handleSelectionChange}
-              onNodeClick={(_, n) => {
-                setSelectedNodeId(n.id)
-                setSelectedEdgeIds([])
-              }}
-              onEdgeClick={(_, edge) => {
-                setSelectedNodeId(null)
-                setSelectedNodeIds([])
-                setSelectedEdgeIds([edge.id])
-              }}
-              onPaneClick={() => {
-                setSelectedNodeId(null)
-                setSelectedNodeIds([])
-                setSelectedEdgeIds([])
-              }}
-              fitView
-            >
-              <Background gap={18} size={1} color="var(--line-strong)" />
-              <Controls />
-            </ReactFlow>
           </div>
+          {viewMode === 'yaml' ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-2 bg-bg/40 p-3">
+              {yamlError && (
+                <div className="rounded-control border border-red/30 bg-red-tint px-3 py-1.5 text-xs text-red">
+                  {yamlError}
+                </div>
+              )}
+              <Textarea
+                value={yamlDraft}
+                onChange={(e) => setYamlDraft(e.target.value)}
+                spellCheck={false}
+                className="min-h-0 flex-1 resize-none font-mono text-[11.5px] leading-relaxed"
+              />
+            </div>
+          ) : (
+            <div className="surface-grid relative min-h-0 flex-1 w-full">
+              <StudioModelsContext.Provider value={modelsMap}>
+                <ReactFlow
+                  nodes={nodes}
+                  edges={edges}
+                  nodeTypes={nodeTypes}
+                  edgeTypes={edgeTypes}
+                  deleteKeyCode={null}
+                  defaultEdgeOptions={{ type: 'deletable' }}
+                  onNodesChange={onNodesChange}
+                  onEdgesChange={onEdgesChange}
+                  onConnect={onConnect}
+                  isValidConnection={isValidConnection}
+                  onSelectionChange={handleSelectionChange}
+                  onNodeClick={(_, n) => {
+                    setSelectedNodeId(n.id)
+                    setSelectedEdgeIds([])
+                  }}
+                  onEdgeClick={(_, edge) => {
+                    setSelectedNodeId(null)
+                    setSelectedNodeIds([])
+                    setSelectedEdgeIds([edge.id])
+                  }}
+                  onPaneClick={() => {
+                    setSelectedNodeId(null)
+                    setSelectedNodeIds([])
+                    setSelectedEdgeIds([])
+                  }}
+                  fitView
+                  minZoom={0.25}
+                  fitViewOptions={{ padding: 0.16 }}
+                >
+                  <Background gap={18} size={1} color="var(--line-strong)" />
+                  <Controls />
+                </ReactFlow>
+              </StudioModelsContext.Provider>
+            </div>
+          )}
         </Card>
 
         {/* Schema Inspector */}
@@ -1937,65 +2524,150 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                 <p className="py-6 text-xs text-ink-3">
                   {t('Select a node or connection on the canvas to inspect or delete it')}
                 </p>
-              ) : (
-                <div className="space-y-6">
-                  <div className="rounded-md bg-muted/60 p-2.5">
-                    <div className="text-xs font-semibold">{t(selectedNode.data.label)}</div>
-                    <div className="text-[11px] font-mono text-muted-foreground mt-0.5">
-                      {selectedNode.id} · {selectedNode.data.typeId}
+              ) : (() => {
+                const paramPorts = selectedNode.data.inputPorts.filter((p) => !isDataPort(p))
+                const basicParams = paramPorts.filter((p) => p.ui?.group !== 'advanced')
+                const advancedParams = paramPorts.filter((p) => p.ui?.group === 'advanced')
+                const exposedSet = new Set(selectedNode.data.exposedPorts ?? [])
+                const renderParam = (p: OperatorPort) => {
+                  const connected = selectedConnectedInputs.has(p.name)
+                  const exposed = exposedSet.has(p.name)
+                  const val = selectedNode.data.inputs[p.name] ?? p.defaultValue
+                  const isModelSelect =
+                    p.ui?.widget === 'model_select' || p.name === 'model_id'
+                  return (
+                    <div key={p.name} className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <Label className="min-w-0 truncate text-xs">
+                          {t(p.label ?? p.name)}
+                          <span className="ml-1 font-mono text-[9.5px] text-muted-foreground">
+                            {isModelSelect ? 'ModelRef' : p.type}
+                          </span>
+                        </Label>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {connected && (
+                            <span className="text-[9.5px] text-sky-600 dark:text-sky-400">
+                              {t('Driven by connection')}
+                            </span>
+                          )}
+                          <Button
+                            type="button"
+                            variant={exposed ? 'secondary' : 'ghost'}
+                            size="icon-sm"
+                            className="size-5 text-ink-3 hover:text-ink"
+                            disabled={connected}
+                            title={exposed ? t('Hide port from canvas') : t('Expose as port on canvas')}
+                            onClick={() => toggleExposedPort(p.name)}
+                          >
+                            <Plug className="size-3" />
+                          </Button>
+                        </div>
+                      </div>
+                      {p.ui?.description && (
+                        <p className="text-[10px] text-ink-3">{t(p.ui.description)}</p>
+                      )}
+                      {isModelSelect ? (
+                        <ModelPickerControl
+                          models={models}
+                          value={String(val ?? '')}
+                          taskFilter={p.ui?.task || selectedNode.data.task}
+                          packIdFilter={p.ui?.packId}
+                          disabled={connected}
+                          onChange={(v) => updateSelectedInput(p.name, v)}
+                        />
+                      ) : (
+                        <LiteralControl
+                          port={p}
+                          value={val}
+                          disabled={connected || !isEditableLiteral(p)}
+                          onChange={(v) => updateSelectedInput(p.name, v)}
+                        />
+                      )}
                     </div>
-                    {selectedNode.data.description && (
-                      <div className="mt-1 text-[10px] text-muted-foreground">
-                        {t(selectedNode.data.description)}
+                  )
+                }
+                return (
+                  <div className="space-y-5 py-1">
+                    <div className="rounded-md bg-muted/60 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="truncate text-xs font-semibold">{t(selectedNode.data.label)}</div>
+                        {selectedNode.data.packId && (
+                          <Badge variant="success" className="shrink-0 px-1.5 py-0 text-[9px]">
+                            Pack
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
+                        {selectedNode.id} · {selectedNode.data.typeId}
+                      </div>
+                      {selectedNode.data.packId && (
+                        <div className="mt-0.5 text-[10px] text-ink-3">
+                          {selectedNode.data.packName || selectedNode.data.packId}
+                          {selectedNode.data.packVersion ? ` v${selectedNode.data.packVersion}` : ''}
+                        </div>
+                      )}
+                      {selectedNode.data.description && (
+                        <div className="mt-1 text-[10px] text-muted-foreground">
+                          {t(selectedNode.data.description)}
+                        </div>
+                      )}
+                    </div>
+
+                    {basicParams.length > 0 && (
+                      <div className="space-y-4">{basicParams.map(renderParam)}</div>
+                    )}
+
+                    {advancedParams.length > 0 && (
+                      <div className="border-t border-line pt-2">
+                        <button
+                          type="button"
+                          className="flex w-full items-center justify-between py-1 text-[11px] font-medium text-ink-2 hover:text-ink"
+                          onClick={() => setShowAdvancedParams((v) => !v)}
+                        >
+                          <span>{t('Advanced Parameters')} ({advancedParams.length})</span>
+                          {showAdvancedParams ? (
+                            <ChevronDown className="size-3.5" />
+                          ) : (
+                            <ChevronRight className="size-3.5" />
+                          )}
+                        </button>
+                        {showAdvancedParams && (
+                          <div className="mt-3 space-y-4">{advancedParams.map(renderParam)}</div>
+                        )}
                       </div>
                     )}
-                  </div>
 
-                  {selectedNode.data.inputPorts
-                    .filter((p) => p.type !== 'Frame' && p.type !== 'Mask' && p.type !== 'Transform2D')
-                    .map((p) => {
-                      const connected = selectedConnectedInputs.has(p.name)
-                      const val = selectedNode.data.inputs[p.name] ?? p.defaultValue
-                      return (
-                        <div key={p.name} className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <Label className="text-xs">
-                              {t(p.label ?? p.name)}
-                              <span className="ml-1 font-mono text-[10px] text-muted-foreground">
-                                {p.type}
-                              </span>
-                            </Label>
-                            {connected && (
-                              <span className="text-[10px] text-sky-600 dark:text-sky-400">{t('Driven by connection')}</span>
-                            )}
+                    <div className="space-y-1.5 border-t border-line pt-2">
+                      <button
+                        type="button"
+                        className="flex w-full items-center justify-between py-1 text-[11px] font-medium text-ink-3 hover:text-ink"
+                        onClick={() => setShowRawJson((v) => !v)}
+                      >
+                        <span>{t('Raw Input JSON')}</span>
+                        {showRawJson ? (
+                          <ChevronDown className="size-3.5" />
+                        ) : (
+                          <ChevronRight className="size-3.5" />
+                        )}
+                      </button>
+                      {showRawJson && (
+                        <div className="space-y-2 pt-1">
+                          <div className="flex justify-end">
+                            <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={applyJsonDraft}>
+                              {t('Apply JSON')}
+                            </Button>
                           </div>
-                          <LiteralControl
-                            port={p}
-                            value={val}
-                            disabled={connected || !isEditableLiteral(p)}
-                            onChange={(v) => updateSelectedInput(p.name, v)}
+                          <Textarea
+                            value={jsonDraft}
+                            onChange={(e) => setJsonDraft(e.target.value)}
+                            className="min-h-[160px] font-mono text-[11px]"
                           />
                         </div>
-                      )
-                    })}
-
-                  <div className="space-y-1.5 pt-2 border-t">
-                    <div className="flex items-center justify-between">
-                      <Label className="text-xs text-muted-foreground">
-                        {t('Raw Input JSON')}
-                      </Label>
-                      <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={applyJsonDraft}>
-                        {t('Apply JSON')}
-                      </Button>
+                      )}
                     </div>
-                    <Textarea
-                      value={jsonDraft}
-                      onChange={(e) => setJsonDraft(e.target.value)}
-                      className="font-mono text-[11px] min-h-[160px]"
-                    />
                   </div>
-                </div>
-              )}
+                )
+              })()}
             </ScrollArea>
           </CardContent>
         </Card>
@@ -2006,12 +2678,24 @@ export function PipelineStudioPage({ onDeployed }: Props) {
         <Card>
           <CardHeader className="py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="text-sm">
-                {t('Single-Frame Step Debug Result · Total')}{' '}
-                <span className="font-mono tabular-nums">
-                  {(debugRes.totalDurationUs / 1000).toFixed(2)} ms
-                </span>{' '}
-                ({debugRes.imageWidth}×{debugRes.imageHeight})
+              <CardTitle className="flex flex-wrap items-center gap-2 text-sm">
+                <span>
+                  {t('Single-Frame Step Debug Result · Total')}{' '}
+                  <span className="font-mono tabular-nums">
+                    {(debugRes.totalDurationUs / 1000).toFixed(2)} ms
+                  </span>{' '}
+                  ({debugRes.imageWidth}×{debugRes.imageHeight})
+                </span>
+                {(debugRes.cacheHits ?? 0) > 0 && (
+                  <Badge variant="success" className="text-[10px]">
+                    {t('Cache hits: {count}', { count: debugRes.cacheHits ?? 0 })}
+                  </Badge>
+                )}
+                {debugRes.executionProfile && (
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {debugRes.executionProfile}
+                  </Badge>
+                )}
               </CardTitle>
               <div className="flex flex-wrap gap-1.5">
                 {debugRes.nodes.map((n) => (
@@ -2026,6 +2710,11 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                     }}
                   >
                     {n.nodeId} ({(n.durationUs / 1000).toFixed(1)}ms)
+                    {n.cached && (
+                      <Badge variant="success" className="ml-1.5 px-1 py-0 text-[9px]">
+                        {t('Cached')}
+                      </Badge>
+                    )}
                   </Button>
                 ))}
               </div>
@@ -2033,6 +2722,26 @@ export function PipelineStudioPage({ onDeployed }: Props) {
           </CardHeader>
           {activeDebugNode && (
             <CardContent className="space-y-3">
+              {(() => {
+                const route = debugRes.resolvedRoutes?.find((r) => r.nodeId === activeDebugNode.nodeId)
+                if (!route) return null
+                return (
+                  <div className="flex flex-wrap items-center gap-2 rounded-control border border-line/80 bg-bg/60 px-2.5 py-1.5 text-[11px]">
+                    <span className="font-medium text-ink-2">{t('Backend Route')}:</span>
+                    <code className="font-mono text-ink">{route.logicalType}</code>
+                    <ArrowRight className="size-3 text-ink-3" />
+                    <code className="font-mono text-ink">{route.resolvedType}</code>
+                    <Badge variant="info" className="font-mono text-[10px]">
+                      {route.backend}
+                    </Badge>
+                    {route.artifactFormat && (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        {route.artifactFormat}
+                      </Badge>
+                    )}
+                  </div>
+                )
+              })()}
               {activeDebugNode.ports && activeDebugNode.ports.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {activeDebugNode.ports.map((p) => (
@@ -2048,24 +2757,74 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                   ))}
                 </div>
               )}
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <div className="overflow-hidden rounded-lg border bg-zinc-950 flex items-center justify-center">
-                  {(activeDebugPortData?.previewJpegBase64 || activeDebugNode.previewJpegBase64) ? (
-                    <img
-                      src={`data:image/jpeg;base64,${activeDebugPortData?.previewJpegBase64 || activeDebugNode.previewJpegBase64}`}
-                      alt={activeDebugNode.nodeId}
-                      className="max-h-[280px] w-auto object-contain"
-                    />
-                  ) : (
-                    <span className="text-xs text-zinc-400 py-12">{t('Scalar / no preview image')}</span>
-                  )}
+              <DebugOverlayPreview
+                node={activeDebugNode}
+                portData={activeDebugPortData}
+                fallbackImageBase64={customImageB64}
+                imageWidth={debugRes.imageWidth}
+                imageHeight={debugRes.imageHeight}
+              />
+              {evalDatasets.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-bg-1 px-2.5 py-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t('Hard-Example Feedback Loop: send this debug frame & predictions to a draft dataset version')}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <select
+                      className="h-7 rounded border border-border bg-bg-0 px-2 text-[11px] text-ink"
+                      value={feedbackDatasetId || evalDatasets[0]?.id || ''}
+                      onChange={(e) => setFeedbackDatasetId(e.target.value)}
+                    >
+                      {evalDatasets.map((ds) => (
+                        <option key={ds.id} value={ds.id}>
+                          {ds.name} ({ds.task || 'classification'})
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-[11px]"
+                      disabled={sendingFeedback}
+                      onClick={async () => {
+                        const targetDsId = feedbackDatasetId || evalDatasets[0]?.id
+                        const imgB64 = activeDebugNode?.previewJpegBase64 || customImageB64
+                        if (!targetDsId || !imgB64) {
+                          toast.error(t('No debug image or target dataset available'))
+                          return
+                        }
+                        setSendingFeedback(true)
+                        try {
+                          const anns = Array.isArray(activeDebugNode?.annotations?.detections)
+                            ? (activeDebugNode.annotations.detections as unknown as Record<string, unknown>[])
+                            : []
+                          const res = await sendDebugFrameToDataset({
+                            datasetId: targetDsId,
+                            imageBase64: imgB64,
+                            annotations: anns,
+                            pipelineId: selectedPipeId || undefined,
+                            width: debugRes.imageWidth,
+                            height: debugRes.imageHeight,
+                          })
+                          toast.success(
+                            t('Sent debug frame to dataset draft version ({versionId})', {
+                              versionId: res.versionId,
+                            }),
+                          )
+                        } catch (err) {
+                          toast.error(
+                            err instanceof Error ? err.message : t('Failed to send debug frame'),
+                          )
+                        } finally {
+                          setSendingFeedback(false)
+                        }
+                      }}
+                    >
+                      {sendingFeedback ? t('Sending...') : t('Send to Dataset')}
+                    </Button>
+                  </div>
                 </div>
-                <ScrollArea className="h-[280px] rounded-lg border bg-muted/40 p-3">
-                  <pre className="text-[11px] font-mono whitespace-pre-wrap break-all">
-                    {JSON.stringify(activeDebugPortData ? activeDebugPortData.summary : activeDebugNode.annotations, null, 2)}
-                  </pre>
-                </ScrollArea>
-              </div>
+              )}
             </CardContent>
           )}
         </Card>
@@ -2516,6 +3275,21 @@ export function PipelineStudioPage({ onDeployed }: Props) {
                   {policies.map((p) => (
                     <SelectItem key={p.id} value={p.id}>
                       {p.name} ({p.action_mode})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">{t('Execution Profile')}</Label>
+              <Select value={executionProfile} onValueChange={setExecutionProfile}>
+                <SelectTrigger>
+                  <SelectValue placeholder={t('Execution Profile')} />
+                </SelectTrigger>
+                <SelectContent>
+                  {EXECUTION_PROFILES.map((ep) => (
+                    <SelectItem key={ep.id} value={ep.id}>
+                      {t(ep.label)}
                     </SelectItem>
                   ))}
                 </SelectContent>

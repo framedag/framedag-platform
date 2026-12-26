@@ -123,13 +123,15 @@ public:
                                  const std::unordered_map<std::string, std::string>& modelPaths,
                                  framedag_core::PluginLoader* plugins,
                                  framedag::worker::DebugFrameReply& replyOut);
+    static void clearDebugMemoCache();
 
 private:
     void sourceLoop(std::stop_token st);
     void processLoop(std::stop_token st);
     void executePacket(framedag_core::FramePacket& pkt,
                        std::vector<framedag::common::NodeDebugOutput>* debugOut,
-                       std::vector<framedag::common::FrameDAGEvent>* eventsOut);
+                       std::vector<framedag::common::FrameDAGEvent>* eventsOut,
+                       typed_graph::DebugMemoCache* debugCache = nullptr);
     NodeInstance& eventNodeFor(const typed_graph::PluginNodeTrace& trace);
 
     std::string m_deploymentId;

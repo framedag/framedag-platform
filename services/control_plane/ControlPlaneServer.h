@@ -106,7 +106,12 @@ private:
     void trainingMonitorLoop(std::stop_token stopToken);
     void evaluationLoop(std::stop_token stopToken);
     void runEvaluation(const std::string& evalId);
-    std::string trainerBinaryPath(const std::string& requestedRuntime = {}) const;
+    std::string trainerBinaryPath(const std::string& requestedRuntime = {});
+    void syncEnvPacks();
+    bool syncPackEnvironment(const std::string& packId,
+                             bool force,
+                             nlohmann::json& packOut,
+                             std::string& errorOut);
     bool startTrainingProcess(const nlohmann::json& job, pid_t& pidOut, std::string& errorOut);
     void reconcileDeployment(const nlohmann::json& dep, bool forcePush = false);
     void fillStreamConfigProto(const nlohmann::json& s,
@@ -167,6 +172,7 @@ private:
     bool handlePublicRoutes(RequestContext& rc);
     bool handleAccountAdminRoutes(RequestContext& rc);
     bool handleSettingsRoutes(RequestContext& rc);
+    bool handlePackRoutes(RequestContext& rc);
     bool handleModelRoutes(RequestContext& rc);
     bool handlePipelineRoutes(RequestContext& rc);
     bool handleDatasetRoutes(RequestContext& rc);
